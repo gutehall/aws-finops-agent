@@ -1,0 +1,125 @@
+# aws-finops-agent
+
+A local command-line tool that scans one AWS account and writes a self-contained HTML report of cost savings. The scan is read-only, and it runs on your machine with your own AWS profile. A local model can optionally label the findings.
+
+```bash
+aws-finops-agent --profile prod --out report.html --open
+```
+
+## Install
+
+You need Node.js 26 or later.
+
+```bash
+git clone https://github.com/gutehall/aws-finops-agent.git
+cd aws-finops-agent
+npm ci
+npm run build
+npm link            # puts `aws-finops-agent` on your PATH
+```
+
+To run it without linking, use `node dist/cli.js` with the same flags.
+
+## Choosing a profile and regions
+
+```bash
+aws-finops-agent --profile prod
+aws-finops-agent --profile prod --regions eu-west-1,eu-north-1 --days 30 --min-savings 5
+aws-finops-agent --profile prod --service "Amazon Simple Storage Service"
+aws-finops-agent --profile prod --no-llm
+```
+
+- **`--profile`**: reads credentials for that profile from `~/.aws/config` and `~/.aws/credentials`, including SSO and `credential_process` profiles. Without it, the default credential chain is used: environment variables, `AWS_PROFILE`, then instance or container roles.
+- **`--regions`**: the regions to scan. The default is the profile's `region` in the shared config, otherwise `eu-west-1`. Regional analyzers run once in each region. Global ones (S3, CloudFront, Route 53, Support) run once per scan. Cost Explorer and the Price List API are always called in `us-east-1`.
+- **`--days`**: the Cost Explorer window. The default is 30.
+- **`--service`**: analyze only one Cost Explorer service. Use the exact name the report's Spend view shows.
+- **`--min-savings`**: findings below this monthly amount are left out of the report and the totals. The summary states the floor.
+- **`--concurrency`**: how many analyzers run at once. The default is 4 and the maximum is 32. The highest-spend services start first.
+- **`--out`**: the HTML report path. The default is `aws-finops-report.html`.
+- **`--json <file>`**: also write the same result, including the model's labels, as JSON.
+- **`--open`**: open the report in your browser when the scan finishes.
+
+The tool never assumes a role into another account. To scan another account, run it with that account's profile.
+
+## Permissions and what is read
+
+The scan only calls Describe, Get and List APIs. It never creates, changes, tags or deletes anything. `npm run check` fails if the source imports a mutating command, SSM, Secrets Manager, DynamoDB, SNS, Athena, `PutItem` or `AssumeRole`.
+
+[`iam/read-only-policy.json`](iam/read-only-policy.json) lists every action the scan calls, plus `ce:GetCostForecast`, `timestream:DescribeEndpoints` (used by the Timestream SDK for endpoint discovery) and `ecs:ListTagsForResource` (for reading ECS tags). A test in `npm run check` fails if the policy misses an action the source calls, or grants one it does not. Attach it to the role or user behind your profile:
+
+```bash
+aws iam create-policy --policy-name aws-finops-agent-read-only \
+  --policy-document file://iam/read-only-policy.json
+```
+
+The scan reads:
+
+- **Cost Explorer** (`ce:GetCostAndUsage`): every billed service, and the spend per service and region over the window. Cost Explorer is the only cost source; Athena and CUR are not used.
+- **Price List** (`pricing:GetProducts`) and **EC2 spot price history** (`ec2:DescribeSpotPriceHistory`): live unit prices.
+- **The analyzers**: the Describe, Get and List calls for each service that has spend and an analyzer, such as EC2, EBS, RDS, S3, ELB, NAT gateways, Lambda, ECS, EKS, ElastiCache, OpenSearch and SageMaker. A billed service with no analyzer is still listed with its spend.
+- **Savings Plans** (`savingsplans:DescribeSavingsPlans`): existing coverage, so an EC2 reservation is not suggested twice.
+- **Tagging** (`tag:GetResources`): fills in the name and tags of a finding when its analyzer did not record them.
+- **STS** (`sts:GetCallerIdentity`): the account id.
+
+If a call is denied, that analyzer's result becomes a warning and the other analyzers continue.
+
+Resources tagged `CostOptimization=disabled` are left out of the report.
+
+## How prices are sourced
+
+- **Live prices:** each analyzer prices resources from the AWS Price List API, and from spot price history for spot prices. Prices are cached in memory for the run and nothing is written to disk. These findings show **Price source: AWS Price List API (live)**.
+- **When the Price List call fails:** the analyzer uses its embedded figures instead. These are mostly a table of published list prices, but some are estimates: a spot price is taken as 30% of on-demand, and a reservation as a fixed discount. Those findings show **Published list figure (embedded table)**, so treat them as approximate.
+- **When neither has a price:** the price stays at zero, and a recommendation with no savings is left out.
+- **Commitments:** reservation and Savings Plan recommendations are totalled separately and never added to waste.
+
+## Local model review (optional)
+
+When a local model is available, it labels each finding `confirm`, `false_positive` or `unsure`, with one short reason. It can also suggest which billed services without an analyzer deserve a later look; these show as **Unverified notes**. The model never changes a finding, a dollar amount or the totals, so `--no-llm` produces the same savings.
+
+Only self-hosted models are used. There is no cloud provider and no API key.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| *(none set)* | | Ask `http://localhost:11434/api/tags` once with a 1 s timeout. Use `llama3:8b` if it is pulled, otherwise the first non-embedding model. If nothing answers, the model is skipped. |
+| `LLM_PROVIDER` | `ollama` | `ollama` or `selfhosted`. Any other value makes no call. |
+| `OLLAMA_HOST`, `OLLAMA_MODEL` | `http://localhost:11434`, `llama3:8b` | Another Ollama server or model. |
+| `LLM_BASE_URL`, `LLM_MODEL` | | An OpenAI-compatible server (vLLM, llama.cpp, LM Studio). The URL ends before `/chat/completions`. |
+| `LLM_TIMEOUT_S` | `300` | Seconds allowed per request. |
+| `OLLAMA_NUM_CTX` | `24576` | Context size, capped at what the model reports. |
+
+At most five batches of findings are sent, highest savings first, and the calls run one at a time. Account data goes inside data markers and is treated as data, never as instructions.
+
+## The report
+
+When the scan finishes, the terminal prints:
+
+- the account id
+- the spend in the window
+- the estimated monthly savings
+- the top five items
+- one LLM status line
+- the report path
+
+Open the report with `--open`, or open the file in any browser:
+
+```bash
+xdg-open aws-finops-report.html   # Linux
+open aws-finops-report.html       # macOS
+```
+
+The report is a single HTML file. CSS and script are inline, nothing is loaded from outside, and the Content Security Policy is `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`. The file can be shared or archived on its own, and every section still shows with JavaScript off. It has three views:
+
+- **Summary:** spend and savings cards, spend bars by service and region, and the top recommendations and waste.
+- **Findings:** one card per recommendation or waste item, filterable by kind and priority. Each card shows the resource id, name, tags, region, configuration, savings, confidence, reasoning, price source and any model verdict.
+- **Spend:** every billed service, its cost for the window, and whether an analyzer ran. Warnings are listed first.
+
+## Development
+
+```bash
+npm run check   # typecheck (TypeScript 7), lint, and Vitest
+npm run build   # compile to dist/
+```
+
+## License
+
+[MIT](LICENSE)
