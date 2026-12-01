@@ -30,10 +30,28 @@ const LEGACY_MESSAGING_PRICING = {
   DATA_TRANSFER: 0.09, // $0.09 per GB for first 10TB
 };
 
+/** Days of CloudWatch metrics read per queue. */
+const METRIC_WINDOW_DAYS = 7;
+
+const sqsPriceCache = new Map<string, Promise<PriceQuote>>();
+
+/** One lookup (and at most one warning) per queue type and region, however many queues there are. */
+function getSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<PriceQuote> {
+  const key = `${queueType}|${region}`;
+  let quote = sqsPriceCache.get(key);
+  if (!quote) {
+    const pending = fetchSqsPricing(queueType, region);
+    pending.catch(() => sqsPriceCache.delete(key)); // a rejected lookup is retried, not cached
+    quote = pending;
+    sqsPriceCache.set(key, quote);
+  }
+  return quote;
+}
+
 /**
  * Get SQS pricing with dynamic pricing support
  */
-async function getSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<PriceQuote> {
+async function fetchSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<PriceQuote> {
   const dynamicPricingEnabled = await getConfig('ENABLE_DYNAMIC_PRICING');
   const useDynamicPricing = dynamicPricingEnabled?.toLowerCase() === 'true';
 
@@ -139,7 +157,7 @@ async function getSqsQueueMetrics(queueUrl: string): Promise<SqsQueueMetrics> {
   const isFifo = queueUrl.endsWith('.fifo');
 
   const endTime = new Date();
-  const startTime = new Date(endTime.getTime() - 7 * 24 * 60 * 60 * 1000); // 7 days
+  const startTime = new Date(endTime.getTime() - METRIC_WINDOW_DAYS * 24 * 60 * 60 * 1000);
 
   const [
     sentMessages,
@@ -169,7 +187,7 @@ async function getSqsQueueMetrics(queueUrl: string): Promise<SqsQueueMetrics> {
   const requestPrice = requestQuote.price;
   const totalRequests = totalSentMessages + totalReceivedMessages + totalDeletedMessages;
   const requestCost = totalRequests * requestPrice;
-  const monthlyCost = requestCost * 2; // Extrapolate to monthly
+  const monthlyCost = (requestCost * 30) / METRIC_WINDOW_DAYS; // Extrapolate the window to 30 days
 
   return {
     queueName,
@@ -241,7 +259,7 @@ async function analyzeSqsQueue(metrics: SqsQueueMetrics): Promise<OptimizationRe
       priceSource: metrics.priceSource,
       confidence: 'HIGH',
       actionType: 'TERMINATE',
-      reasoning: `Queue has processed ${metrics.messagesSent + metrics.messagesReceived} messages in the last 14 days and has ${metrics.approximateNumberOfMessages} messages waiting. Consider removing if no longer needed.`,
+      reasoning: `Queue has processed ${metrics.messagesSent + metrics.messagesReceived} messages in the last ${METRIC_WINDOW_DAYS} days and has ${metrics.approximateNumberOfMessages} messages waiting. Consider removing if no longer needed.`,
       autoExecutable: false,
       tags: metrics.tags,
     };

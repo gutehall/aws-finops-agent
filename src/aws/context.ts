@@ -8,6 +8,7 @@ import { S3Client } from "@aws-sdk/client-s3";
 import { SavingsplansClient } from "@aws-sdk/client-savingsplans";
 import { fromIni, fromNodeProviderChain } from "@aws-sdk/credential-providers";
 import { loadSharedConfigFiles } from "@smithy/core/config";
+import { createInterface } from "node:readline/promises";
 
 type AwsCredentialIdentityProvider = ReturnType<typeof fromIni>;
 
@@ -43,7 +44,7 @@ export class ScanContext {
     this.profile = options.profile;
     this.#region = options.region;
     this.credentials = options.profile
-      ? fromIni({ profile: options.profile })
+      ? shared(fromIni({ profile: options.profile, mfaCodeProvider: promptForMfaCode }))
       : fromNodeProviderChain();
   }
 
@@ -115,6 +116,44 @@ export class ScanContext {
     this.#regional.clear();
     this.#global.clear();
   }
+}
+
+/** Ask for the MFA code on stderr (stdout may be piped). Needed for profiles with `mfa_serial`. */
+export async function promptForMfaCode(serial: string): Promise<string> {
+  if (!process.stdin.isTTY) {
+    throw new Error(`Profile requires MFA (${serial}) but stdin is not a terminal.`);
+  }
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try {
+    return (await rl.question(`Enter MFA code for ${serial}: `)).trim();
+  } finally {
+    rl.close();
+  }
+}
+
+/** Share one in-flight/resolved credential lookup so many clients prompt for MFA only once. */
+function shared(provider: AwsCredentialIdentityProvider): AwsCredentialIdentityProvider {
+  let current: ReturnType<AwsCredentialIdentityProvider> | undefined;
+  let expiresAt = Number.POSITIVE_INFINITY;
+  return async (...args) => {
+    if (!current || Date.now() > expiresAt) {
+      const pending = provider(...args);
+      current = pending;
+      expiresAt = Number.POSITIVE_INFINITY;
+      pending.then(
+        (c) => {
+          if (!c.expiration) return;
+          const remaining = c.expiration.getTime() - Date.now();
+          // Refresh a minute early, but never treat short-lived credentials as already expired.
+          expiresAt = c.expiration.getTime() - Math.min(60_000, Math.max(remaining, 0) / 2);
+        },
+        () => {
+          if (current === pending) current = undefined;
+        },
+      );
+    }
+    return current;
+  };
 }
 
 function create<T extends Destroyable>(

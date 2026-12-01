@@ -146,7 +146,7 @@ export function formatSummary(data: ReportData, htmlPath: string, jsonPath?: str
     `Spend ${data.window.start} to ${data.window.end} (${data.window.days} days): ${money(data.spend, c)}`,
     `Estimated monthly savings: ${money(data.savings.total, c)}/mo${commitment}${floor}`,
   ];
-  const top = data.findings.slice(0, TOP_ITEMS);
+  const top = data.findings.filter((f) => f.monthlySavings > 0).slice(0, TOP_ITEMS);
   if (top.length === 0) {
     lines.push("Top items: none");
   } else {

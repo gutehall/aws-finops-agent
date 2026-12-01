@@ -18,11 +18,21 @@ describe("ScanContext credentials", () => {
 
   it("uses fromIni for a named profile and passes it to every client", async () => {
     const ctx = new ScanContext({ profile: "prod", region: "eu-west-1" });
-    expect(providers.fromIni).toHaveBeenCalledWith({ profile: "prod" });
+    const [init] = providers.fromIni.mock.calls[0] as unknown as [Record<string, unknown>];
+    expect(init.profile).toBe("prod");
+    expect(init.mfaCodeProvider).toBeTypeOf("function");
     expect(providers.fromNodeProviderChain).not.toHaveBeenCalled();
     for (const client of [ctx.ec2(), ctx.costExplorer(), ctx.s3()]) {
       await expect(client.config.credentials()).resolves.toMatchObject({ accessKeyId: "ini-prod" });
     }
+  });
+
+  it("resolves profile credentials once across clients (single MFA prompt)", async () => {
+    const inner = vi.fn(() => Promise.resolve({ accessKeyId: "k", secretAccessKey: "s" }));
+    providers.fromIni.mockReturnValueOnce(inner);
+    const ctx = new ScanContext({ profile: "prod", region: "eu-west-1" });
+    await Promise.all([ctx.ec2().config.credentials(), ctx.costExplorer().config.credentials()]);
+    expect(inner).toHaveBeenCalledTimes(1);
   });
 
   it("uses the default chain without a profile", async () => {

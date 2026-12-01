@@ -327,6 +327,21 @@ export const SERVICE_MAPPINGS: ServiceMapping[] = [
     category: 'networking',
     hasAnalyzer: true
   },
+  // Names Cost Explorer actually returns (the entries above/below use older spellings).
+  {
+    costExplorerName: 'EC2 - Other',
+    friendlyName: 'Network Routing',
+    awsServiceCode: 'ec2-other',
+    category: 'networking',
+    hasAnalyzer: true
+  },
+  {
+    costExplorerName: 'Amazon Elastic Load Balancing',
+    friendlyName: 'ELB',
+    awsServiceCode: 'elb',
+    category: 'networking',
+    hasAnalyzer: true
+  },
   {
     costExplorerName: 'Amazon Elastic Kubernetes Service',
     friendlyName: 'EKS',
@@ -350,6 +365,13 @@ export const SERVICE_MAPPINGS: ServiceMapping[] = [
   },
   {
     costExplorerName: 'Amazon Elastic Container Registry (ECR)',
+    friendlyName: 'ECR',
+    awsServiceCode: 'ecr',
+    category: 'storage',
+    hasAnalyzer: true
+  },
+  {
+    costExplorerName: 'Amazon EC2 Container Registry (ECR)',
     friendlyName: 'ECR',
     awsServiceCode: 'ecr',
     category: 'storage',
@@ -451,6 +473,13 @@ export const SERVICE_MAPPINGS: ServiceMapping[] = [
     hasAnalyzer: true
   },
   // Monitoring Services
+  {
+    costExplorerName: 'AmazonCloudWatch',
+    friendlyName: 'CloudWatch',
+    awsServiceCode: 'cloudwatch',
+    category: 'other',
+    hasAnalyzer: true
+  },
   {
     costExplorerName: 'Amazon CloudWatch',
     friendlyName: 'CloudWatch',

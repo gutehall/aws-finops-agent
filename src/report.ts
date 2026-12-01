@@ -244,8 +244,8 @@ export function renderHtml(data: ReportData): string {
   const count = (pred: (f: ReportFinding) => boolean) => data.findings.filter(pred).length;
   const regionRows = data.byRegion.map((r) => ({ label: `${r.serviceName} · ${r.region}`, value: r.spend }));
   const serviceRows = data.services.map((s) => ({ label: s.serviceName, value: s.spend }));
-  const recs = data.findings.filter((f) => f.kind === "right-size").slice(0, TOP_ITEMS);
-  const waste = data.findings.filter((f) => f.kind === "waste").slice(0, TOP_ITEMS);
+  const recs = data.findings.filter((f) => f.kind === "right-size" && f.monthlySavings > 0).slice(0, TOP_ITEMS);
+  const waste = data.findings.filter((f) => f.kind === "waste" && f.monthlySavings > 0).slice(0, TOP_ITEMS);
   const floor = data.savings.floor > 0 ? ` Findings under ${money(data.savings.floor, c)}/mo are left out.` : "";
 
   const filter = (attr: string, value: string, label: string, n: number, pressed = false) =>
