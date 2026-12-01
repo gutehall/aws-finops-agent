@@ -142,7 +142,10 @@ function shared(provider: AwsCredentialIdentityProvider): AwsCredentialIdentityP
       expiresAt = Number.POSITIVE_INFINITY;
       pending.then(
         (c) => {
-          expiresAt = c.expiration ? c.expiration.getTime() - 60_000 : Number.POSITIVE_INFINITY;
+          if (!c.expiration) return;
+          const remaining = c.expiration.getTime() - Date.now();
+          // Refresh a minute early, but never treat short-lived credentials as already expired.
+          expiresAt = c.expiration.getTime() - Math.min(60_000, Math.max(remaining, 0) / 2);
         },
         () => {
           if (current === pending) current = undefined;

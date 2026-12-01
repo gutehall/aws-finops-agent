@@ -37,7 +37,9 @@ function getSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<
   const key = `${queueType}|${region}`;
   let quote = sqsPriceCache.get(key);
   if (!quote) {
-    quote = fetchSqsPricing(queueType, region);
+    const pending = fetchSqsPricing(queueType, region);
+    pending.catch(() => sqsPriceCache.delete(key)); // a rejected lookup is retried, not cached
+    quote = pending;
     sqsPriceCache.set(key, quote);
   }
   return quote;
