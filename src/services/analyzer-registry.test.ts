@@ -243,3 +243,13 @@ describe("assembleFindings", () => {
     expect(out.recommendations.map((r) => r.resourceId)).toEqual(["five"]);
   });
 });
+
+describe("Cost Explorer service names", () => {
+  it.each(["EC2 - Other", "Amazon Elastic Load Balancing", "AmazonCloudWatch", "Amazon EC2 Container Registry (ECR)"])(
+    "maps %s to an analyzer",
+    async (name) => {
+      const { hasAnalyzerForService } = await import("../types/dynamic-analysis.js");
+      expect(hasAnalyzerForService(name)).toBe(true);
+    },
+  );
+});

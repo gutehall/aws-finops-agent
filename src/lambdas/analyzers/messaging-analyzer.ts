@@ -30,10 +30,23 @@ const LEGACY_MESSAGING_PRICING = {
   DATA_TRANSFER: 0.09, // $0.09 per GB for first 10TB
 };
 
+const sqsPriceCache = new Map<string, Promise<PriceQuote>>();
+
+/** One lookup (and at most one warning) per queue type and region, however many queues there are. */
+function getSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<PriceQuote> {
+  const key = `${queueType}|${region}`;
+  let quote = sqsPriceCache.get(key);
+  if (!quote) {
+    quote = fetchSqsPricing(queueType, region);
+    sqsPriceCache.set(key, quote);
+  }
+  return quote;
+}
+
 /**
  * Get SQS pricing with dynamic pricing support
  */
-async function getSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<PriceQuote> {
+async function fetchSqsPricing(queueType: 'standard' | 'fifo', region: string): Promise<PriceQuote> {
   const dynamicPricingEnabled = await getConfig('ENABLE_DYNAMIC_PRICING');
   const useDynamicPricing = dynamicPricingEnabled?.toLowerCase() === 'true';
 

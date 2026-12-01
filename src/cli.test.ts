@@ -77,6 +77,24 @@ describe("formatSummary", () => {
   });
 });
 
+describe("formatSummary zero-savings items", () => {
+  it("leaves $0.00/mo findings out of the top list", () => {
+    const f = (id: string, monthlySavings: number) => ({
+      id, kind: "waste", commitment: false, serviceName: "S3", resourceId: id, wasteType: "unused", monthlySavings, region: "eu-west-1",
+    });
+    const data = {
+      accountId: "1", currency: "USD", spend: 10, window: { start: "a", end: "b", days: 30 },
+      savings: { total: 1, waste: 1, rightSizing: 0, commitment: 0, floor: 0 },
+      llm: { status: "skipped", reason: "", line: "LLM" }, warnings: [],
+      findings: [f("paid", 1), f("free-1", 0), f("free-2", 0)],
+    } as unknown as ReportData;
+    const text = formatSummary(data, "/tmp/r.html").join("\n");
+    expect(text).toContain("Top 1:");
+    expect(text).toContain("paid");
+    expect(text).not.toContain("free-1");
+  });
+});
+
 describe("Progress", () => {
   it("repeats a step still running after 15 seconds and stops when it ends", () => {
     vi.useFakeTimers();
