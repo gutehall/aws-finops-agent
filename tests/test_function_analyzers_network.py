@@ -13,7 +13,12 @@ from aws_finops_agent.analyzers.backup_analyzer import analyze_backup_services
 from aws_finops_agent.analyzers.directconnect_analyzer import analyze_direct_connect
 from aws_finops_agent.analyzers.ecr_analyzer import analyze_ecr_repositories
 from aws_finops_agent.analyzers.elb_analyzer import analyze_load_balancers
-from aws_finops_agent.analyzers.messaging_analyzer import analyze_messaging_services
+from aws_finops_agent.analyzers import messaging_analyzer
+from aws_finops_agent.analyzers.messaging_analyzer import (
+    METRIC_WINDOW_DAYS,
+    analyze_messaging_services,
+    clear_sqs_price_cache,
+)
 from aws_finops_agent.analyzers.mq_analyzer import analyze_mq_brokers
 from aws_finops_agent.analyzers.msk_analyzer import analyze_msk_clusters
 from aws_finops_agent.analyzers.networking_analyzer import analyze_networking_services
@@ -33,8 +38,10 @@ NOW = datetime.now(timezone.utc)
 @pytest.fixture(autouse=True)
 def _fresh_cache():
     clear_price_cache()
+    clear_sqs_price_cache()
     yield
     clear_price_cache()
+    clear_sqs_price_cache()
 
 
 @pytest.fixture
@@ -344,9 +351,76 @@ def test_messaging_reports_an_unused_queue_with_legacy_pricing(ctx, stubs):
     }
     assert rec.price_source == "legacy-table"
     assert rec.reasoning == (
-        "Queue has processed 0 messages in the last 14 days and has 3 messages waiting. "
+        "Queue has processed 0 messages in the last 7 days and has 3 messages waiting. "
         "Consider removing if no longer needed."
     )
+
+
+def test_messaging_looks_up_the_sqs_price_once_per_queue_type_and_region(ctx, stubs, monkeypatch):
+    sqs, cw = ctx.regional_client("sqs"), ctx.regional_client("cloudwatch")
+    base = "https://sqs.eu-west-1.amazonaws.com/1/"
+    urls = [base + "a", base + "b", base + "c.fifo", base + "d.fifo"]
+    stubs.ok(sqs, "list_queues", {"QueueUrls": urls})
+    for _ in urls:
+        stubs.ok(sqs, "get_queue_attributes", {"Attributes": {"ApproximateNumberOfMessages": "1"}})
+        empty_metrics(stubs, cw, 6)
+    fetch = []
+    real = messaging_analyzer._fetch_sqs_pricing
+    monkeypatch.setattr(
+        messaging_analyzer, "_fetch_sqs_pricing",
+        lambda queue_type, region: fetch.append((queue_type, region)) or real(queue_type, region),
+    )
+    # One failed Price List call per queue type: each falls back once and is not repeated.
+    stubs.error(ctx.pricing(), "get_products")
+    stubs.error(ctx.pricing(), "get_products")
+
+    with scan_scope(ctx):
+        recs = analyze_messaging_services()
+
+    stubs.assert_done()
+    assert len(recs) == 4
+    assert fetch == [("standard", "eu-west-1"), ("fifo", "eu-west-1")]
+
+
+def test_messaging_retries_a_price_lookup_that_raised(monkeypatch):
+    calls = []
+
+    def fetch(queue_type, region):
+        calls.append(queue_type)
+        if len(calls) == 1:
+            raise RuntimeError("boom")
+        return real(queue_type, region)
+
+    real = messaging_analyzer._fetch_sqs_pricing
+    monkeypatch.setattr(messaging_analyzer, "_fetch_sqs_pricing", fetch)
+    monkeypatch.setattr(messaging_analyzer, "get_config", lambda name: None)
+    with pytest.raises(RuntimeError):
+        messaging_analyzer._get_sqs_pricing("standard", "eu-west-1")
+    first = messaging_analyzer._get_sqs_pricing("standard", "eu-west-1")
+    assert messaging_analyzer._get_sqs_pricing("standard", "eu-west-1") is first
+    assert calls == ["standard", "standard"]
+
+
+def test_messaging_extrapolates_the_metric_window_to_30_days(ctx, stubs, monkeypatch):
+    sqs, cw = ctx.regional_client("sqs"), ctx.regional_client("cloudwatch")
+    url = "https://sqs.eu-west-1.amazonaws.com/1/jobs"
+    stubs.ok(sqs, "get_queue_attributes", {"Attributes": {"ApproximateNumberOfMessages": "0"}})
+    sums = {"NumberOfMessagesSent": 700, "NumberOfMessagesReceived": 0}
+    for metric in (
+        "NumberOfMessagesSent", "NumberOfMessagesReceived", "NumberOfMessagesDeleted",
+        "NumberOfEmptyReceives", "SentMessageSize", "SizeOfMessagesReceived",
+    ):
+        points = [{"Sum": sums[metric], "Timestamp": NOW}] if metric in sums else []
+        stubs.ok(cw, "get_metric_statistics", {"Datapoints": points})
+    monkeypatch.setattr(messaging_analyzer, "get_config", lambda name: None)
+
+    with scan_scope(ctx):
+        metrics = messaging_analyzer._get_sqs_queue_metrics(url)
+
+    stubs.assert_done()
+    assert METRIC_WINDOW_DAYS == 7
+    # 700 requests in 7 days at the legacy $0.40 per million -> 3000 requests in 30 days.
+    assert metrics.monthly_cost == pytest.approx(3000 * 0.0000004)
 
 
 # ---------------------------------------------------------------- Step Functions / EventBridge

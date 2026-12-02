@@ -505,8 +505,10 @@ def render_html(data: ReportData) -> str:
 
     region_rows = [(f"{r.service_name} · {r.region}", r.spend) for r in data.by_region]
     service_rows = [(s.service_name, s.spend) for s in data.services]
-    recs = [f for f in data.findings if f.kind == "right-size"][:TOP_ITEMS]
-    waste = [f for f in data.findings if f.kind == "waste"][:TOP_ITEMS]
+    recs = [f for f in data.findings if f.kind == "right-size" and f.monthly_savings > 0][
+        :TOP_ITEMS
+    ]
+    waste = [f for f in data.findings if f.kind == "waste" and f.monthly_savings > 0][:TOP_ITEMS]
     floor = (
         f" Findings under {money(data.savings.floor, c)}/mo are left out."
         if data.savings.floor > 0

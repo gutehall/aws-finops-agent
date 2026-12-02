@@ -206,6 +206,20 @@ class TestRenderHtml:
         assert "<img onerror" not in html
         assert esc("<a href=\"x\">'&") == "&lt;a href=&quot;x&quot;&gt;&#39;&amp;"
 
+    def test_leaves_zero_savings_findings_out_of_the_top_lists(self):
+        free_vol = ORPHAN.model_copy(update={"resource_id": "vol-free", "estimated_monthly_cost": 0})
+        free_rec = RESIZE.model_copy(update={
+            "resource_id": "i-free", "name": "free-box", "estimated_monthly_savings": 0,
+        })
+        result = RESULTS[0].model_copy(update={
+            "recommendations": [RESIZE, free_rec], "waste_detected": [ORPHAN, free_vol],
+        })
+        html = render_html(build_report(**make_input(results=[result], min_savings=math.nan)))
+        top = html[html.index("Top recommendations"):html.index('id="findings"')]
+        assert "web-1" in top and "vol-1" in top
+        assert "free-box" not in top and "vol-free" not in top
+        assert "i-free" in html and "vol-free" in html
+
     def test_floor_line_and_bar_widths(self):
         html = render_html(build_report(**make_input(min_savings=10)))
         assert "Findings under $10.00/mo are left out." in html

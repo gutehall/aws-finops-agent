@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
 
+from aws_finops_agent import __version__
 from aws_finops_agent.config import DEFAULT_CONCURRENCY, DEFAULT_DAYS
 from aws_finops_agent.models import ReportData, ServiceAnalysisResult
 from aws_finops_agent.progress import Progress
@@ -42,6 +43,7 @@ Options:
   --json <file>           Also write the result, with LLM labels, as JSON
   --open                  Open the HTML report when done
   --no-llm                Skip the local model review
+  --version               Print the version and exit
   -h, --help              Show this help
 """
 
@@ -62,6 +64,7 @@ class CliOptions:
     json: str | None = None
     open: bool = False
     no_llm: bool = False
+    version: bool = False
 
 
 # ---------------------------------------------------------------- flag parsing
@@ -78,6 +81,7 @@ _OPTIONS: dict[str, tuple[str, str | None]] = {
     "json": ("string", None),
     "open": ("boolean", None),
     "no-llm": ("boolean", None),
+    "version": ("boolean", None),
     "help": ("boolean", "h"),
 }
 
@@ -195,10 +199,15 @@ def _str_value(values: dict[str, str | bool], name: str) -> str | None:
 
 
 def parse_cli(argv: Sequence[str]) -> CliOptions | None:
-    """Parse flags. Raises UsageError on anything it cannot use; returns None for --help."""
+    """Parse flags. Raises UsageError on anything it cannot use; returns None for --help.
+
+    --version returns options with only `version` set; --help wins over it.
+    """
     values = _parse_args(argv)
     if values.get("help") is True:
         return None
+    if values.get("version") is True:
+        return CliOptions(version=True)
 
     raw_regions = _str_value(values, "regions")
     regions = None
@@ -324,7 +333,7 @@ def format_summary(data: ReportData, html_path: str, json_path: str | None = Non
         f"{money(data.spend, c)}",
         f"Estimated monthly savings: {money(data.savings.total, c)}/mo{commitment}{floor}",
     ]
-    top = data.findings[:TOP_ITEMS]
+    top = [f for f in data.findings if f.monthly_savings > 0][:TOP_ITEMS]
     if not top:
         lines.append("Top items: none")
     else:
@@ -464,6 +473,9 @@ def main(argv: Sequence[str]) -> int:
         return 2
     if options is None:
         sys.stdout.write(USAGE)
+        return 0
+    if options.version:
+        sys.stdout.write(f"{__version__}\n")
         return 0
     configure_logging()
     return _scan(options)

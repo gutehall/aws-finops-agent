@@ -52,6 +52,14 @@ class TestParseCli:
         assert parse_cli(["--help"]) is None
         assert parse_cli(["-h"]) is None
 
+    def test_version_flag(self):
+        assert parse_cli(["--version"]) == CliOptions(version=True)
+        assert parse_cli(["--version", "--days", "0"]) == CliOptions(version=True)
+        assert parse_cli(["--version", "-h"]) is None
+        assert parse_cli([]).version is False
+        with pytest.raises(UsageError):
+            parse_cli(["--version=1"])
+
     @pytest.mark.parametrize(
         ("argv", "message"),
         [
@@ -172,6 +180,17 @@ class TestFormatSummary:
             "Report: /r.html",
         ]
 
+    def test_leaves_zero_savings_findings_out_of_the_top_list(self):
+        data = _data(findings=[
+            _finding(1, kind="waste", resource_id="paid", monthly_savings=1),
+            _finding(2, kind="waste", resource_id="free-1", monthly_savings=0),
+            _finding(3, kind="waste", resource_id="free-2", monthly_savings=0),
+        ])
+        text = "\n".join(format_summary(data, "/tmp/r.html"))
+        assert "Top 1:" in text
+        assert "paid" in text
+        assert "free-1" not in text
+
     def test_no_findings(self):
         lines = format_summary(_data(findings=[]), "/r.html")
         assert "Top items: none" in lines
@@ -195,6 +214,17 @@ class TestMain:
         assert main(["--help"]) == 0
         assert capsys.readouterr().out == USAGE
 
+    def test_version_exits_0_with_package_version_on_stdout(self, capsys):
+        from aws_finops_agent import __version__
+
+        assert main(["--version"]) == 0
+        captured = capsys.readouterr()
+        assert captured.out == f"{__version__}\n"
+        assert captured.err == ""
+        with pytest.raises(SystemExit) as caught:
+            cli.app(["--version"])
+        assert caught.value.code == 0
+
     def test_app_exit_codes(self, capsys):
         with pytest.raises(SystemExit) as caught:
             cli.app(["--days", "0"])
@@ -208,6 +238,7 @@ class TestMain:
         assert "  --days <n>              Cost Explorer window in days (default: 30)\n" in USAGE
         assert "  --concurrency <n>       Analyzers in flight at once (default: 4)\n" in USAGE
         assert "  --out <file>            HTML report path (default: aws-finops-report.html)\n" in USAGE
+        assert "  --version               Print the version and exit\n" in USAGE
         assert USAGE.endswith("  -h, --help              Show this help\n")
 
     def test_missing_scan_step_is_reported_not_faked(self, monkeypatch):

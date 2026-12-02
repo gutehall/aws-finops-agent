@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import threading
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -41,6 +42,14 @@ LEGACY_MESSAGING_PRICING: dict[str, float] = {
 }
 
 _INT_PREFIX = re.compile(r"[+-]?\d+")
+
+# Days of CloudWatch metrics read per queue.
+METRIC_WINDOW_DAYS = 7
+
+_SqsPriceKey = tuple[Literal["standard", "fifo"], str]
+_sqs_price_cache: dict[_SqsPriceKey, PriceQuote] = {}
+_sqs_price_locks: dict[_SqsPriceKey, threading.Lock] = {}
+_sqs_price_guard = threading.Lock()
 
 
 @dataclass
@@ -75,7 +84,28 @@ def _legacy_sqs_price(queue_type: Literal["standard", "fifo"]) -> float:
     return LEGACY_MESSAGING_PRICING["SQS_REQUESTS"]
 
 
+def clear_sqs_price_cache() -> None:
+    """Forget the SQS prices looked up so far (tests)."""
+    with _sqs_price_guard:
+        _sqs_price_cache.clear()
+
+
 def _get_sqs_pricing(queue_type: Literal["standard", "fifo"], region: str) -> PriceQuote:
+    """One lookup (and at most one warning) per queue type and region, however many queues
+    there are. A lookup that raises is retried next time, not cached.
+    """
+    key: _SqsPriceKey = (queue_type, region)
+    with _sqs_price_guard:
+        lock = _sqs_price_locks.setdefault(key, threading.Lock())
+    with lock:
+        quote = _sqs_price_cache.get(key)
+        if quote is None:
+            quote = _fetch_sqs_pricing(queue_type, region)
+            _sqs_price_cache[key] = quote
+        return quote
+
+
+def _fetch_sqs_pricing(queue_type: Literal["standard", "fifo"], region: str) -> PriceQuote:
     """SQS pricing with dynamic pricing support."""
     dynamic_enabled = get_config("ENABLE_DYNAMIC_PRICING")
     if dynamic_enabled is not None and dynamic_enabled.lower() == "true":
@@ -155,7 +185,7 @@ def _get_sqs_queue_metrics(queue_url: str) -> SqsQueueMetrics:
     is_fifo = queue_url.endswith(".fifo")
 
     end_time = datetime.now(timezone.utc)
-    start_time = end_time - timedelta(days=7)
+    start_time = end_time - timedelta(days=METRIC_WINDOW_DAYS)
 
     def total(metric_name: str) -> float:
         points = _get_sqs_metric(queue_name, metric_name, start_time, end_time)
@@ -171,7 +201,8 @@ def _get_sqs_queue_metrics(queue_url: str) -> SqsQueueMetrics:
     # Calculate estimated monthly cost with dynamic pricing
     request_quote = _get_sqs_pricing("fifo" if is_fifo else "standard", queue_region)
     total_requests = total_sent + total_received + total_deleted
-    monthly_cost = total_requests * request_quote.price * 2  # Extrapolate to monthly
+    request_cost = total_requests * request_quote.price
+    monthly_cost = (request_cost * 30) / METRIC_WINDOW_DAYS  # Extrapolate the window to 30 days
 
     return SqsQueueMetrics(
         queue_name=queue_name,
@@ -236,7 +267,7 @@ def _analyze_sqs_queue(metrics: SqsQueueMetrics) -> OptimizationRecommendation |
             action_type="TERMINATE",
             reasoning=(
                 f"Queue has processed {js_str(metrics.messages_sent + metrics.messages_received)} "
-                "messages in the last 14 days and has "
+                f"messages in the last {METRIC_WINDOW_DAYS} days and has "
                 f"{js_str(metrics.approximate_number_of_messages)} messages waiting. Consider "
                 "removing if no longer needed."
             ),

@@ -17,6 +17,7 @@ from aws_finops_agent.models import (
     ServiceMetrics,
     WasteDetectionResult,
 )
+from aws_finops_agent.service_mappings import get_service_mapping, has_analyzer_for_service
 from aws_finops_agent.services import analyzer_registry
 from aws_finops_agent.services.analyzer_registry import (
     ANALYZERS_PACKAGE,
@@ -449,3 +450,18 @@ class TestAssembleFindings:
         registry.register_analyzers_for_services([EC2])
         out = registry.analyze_service(ctx, service(EC2, 1))
         assert [r.resource_id for r in out.recommendations] == ["five"]
+
+
+class TestCostExplorerServiceNames:
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "EC2 - Other", "Amazon Elastic Load Balancing", "AmazonCloudWatch",
+            "Amazon EC2 Container Registry (ECR)",
+        ],
+    )
+    def test_maps_the_name_to_an_analyzer(self, name):
+        assert has_analyzer_for_service(name) is True
+        mapping = get_service_mapping(name)
+        assert mapping is not None
+        assert mapping.friendly_name in BUILT_IN_ANALYZERS.services

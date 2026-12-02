@@ -1,11 +1,12 @@
-import getpass
+import io
+import threading
 from unittest import mock
 
 import boto3
 import pytest
 
 from aws_finops_agent.aws import context
-from aws_finops_agent.aws.context import ScanContext, default_regions
+from aws_finops_agent.aws.context import ScanContext, default_regions, prompt_for_mfa_code
 
 pytestmark = pytest.mark.usefixtures("aws_env")
 
@@ -58,7 +59,79 @@ class TestCredentials:
         )
         ctx = ScanContext(profile="mfa", region="eu-west-1")
         resolver = ctx.session._session.get_component("credential_provider")
-        assert resolver.get_provider("assume-role")._prompter is getpass.getpass
+        assert resolver.get_provider("assume-role")._prompter is prompt_for_mfa_code
+
+    def test_resolves_credentials_once_across_clients(self, aws_env):
+        aws_env(credentials_body=CREDENTIALS)
+        ctx = ScanContext(profile="prod", region="eu-west-1")
+        resolver = ctx.session._session.get_component("credential_provider")
+        with mock.patch.object(resolver, "load_credentials", wraps=resolver.load_credentials) as load:
+            threads = [
+                threading.Thread(target=fn) for fn in (ctx.ec2, ctx.cost_explorer, ctx.s3)
+            ]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join()
+            ctx.use("eu-north-1")
+            ctx.cloudwatch()
+        load.assert_called_once_with()
+        shared = ctx.credentials()
+        for client in (ctx.ec2(), ctx.cost_explorer(), ctx.s3(), ctx.cloudwatch()):
+            assert client._request_signer._credentials is shared
+
+
+    def test_mfa_profile_prompts_once_for_every_client(self, aws_env, monkeypatch):
+        aws_env(
+            credentials_body=CREDENTIALS,
+            config_body=(
+                "[profile mfa]\nrole_arn = arn:aws:iam::123456789012:role/r\n"
+                "source_profile = default\nmfa_serial = arn:aws:iam::123456789012:mfa/me\n"
+            ),
+        )
+        prompter = mock.Mock(return_value="123456")
+        monkeypatch.setattr(context, "prompt_for_mfa_code", prompter)
+        sts = mock.Mock()
+        sts.assume_role.return_value = {
+            "Credentials": {
+                "AccessKeyId": "assumed", "SecretAccessKey": "s", "SessionToken": "t",
+                "Expiration": "2999-01-01T00:00:00Z",
+            },
+            "AssumedRoleUser": {"Arn": "arn:aws:sts::123456789012:assumed-role/r/x"},
+        }
+        monkeypatch.setattr(
+            "botocore.credentials.AssumeRoleCredentialFetcher._create_client", lambda self: sts
+        )
+        ctx = ScanContext(profile="mfa", region="eu-west-1")
+        clients = [ctx.ec2(), ctx.cost_explorer(), ctx.s3()]
+        prompter.assert_not_called()
+        threads = [threading.Thread(target=lambda c=c: access_key(c)) for c in clients]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert [access_key(c) for c in clients] == ["assumed"] * 3
+        prompter.assert_called_once_with("Enter MFA code for arn:aws:iam::123456789012:mfa/me: ")
+        assert sts.assume_role.call_count == 1
+        assert sts.assume_role.call_args.kwargs["TokenCode"] == "123456"
+
+
+class TestMfaPrompt:
+    PROMPT = "Enter MFA code for arn:aws:iam::123456789012:mfa/me: "
+
+    def test_prompts_on_stderr_and_reads_the_code(self, monkeypatch, capsys):
+        stdin = io.StringIO(" 123456 \n")
+        stdin.isatty = lambda: True  # type: ignore[method-assign]
+        monkeypatch.setattr("sys.stdin", stdin)
+        assert prompt_for_mfa_code(self.PROMPT) == "123456"
+        out = capsys.readouterr()
+        assert out.err == self.PROMPT
+        assert out.out == ""
+
+    def test_refuses_without_a_terminal(self, monkeypatch):
+        monkeypatch.setattr("sys.stdin", io.StringIO("123456\n"))
+        with pytest.raises(RuntimeError, match=r"requires MFA \(arn:aws:iam::123456789012:mfa/me\)"):
+            prompt_for_mfa_code(self.PROMPT)
 
 
 class TestClients:
@@ -129,3 +202,15 @@ class TestDefaultRegions:
         assert default_regions("missing") == ["eu-west-1"]
         monkeypatch.setenv("AWS_CONFIG_FILE", str(tmp_path / "absent"))
         assert default_regions() == ["eu-west-1"]
+
+
+def test_mfa_prompt_without_stdin_raises_a_clear_error(monkeypatch):
+    import sys
+
+    import pytest
+
+    from aws_finops_agent.aws.context import prompt_for_mfa_code
+
+    monkeypatch.setattr(sys, "stdin", None)
+    with pytest.raises(RuntimeError, match="not a terminal"):
+        prompt_for_mfa_code("Enter MFA code for arn:aws:iam::1:mfa/me: ")

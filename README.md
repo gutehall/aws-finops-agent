@@ -8,15 +8,29 @@ aws-finops-agent --profile prod --out report.html --open
 
 ## Install
 
-You need Python 3.11 or later.
+You need Python 3.11 or newer. Releases are listed on the [latest GitHub release](https://github.com/gutehall/aws-finops-agent/releases/latest) page and published to [PyPI](https://pypi.org/project/aws-finops-agent/).
+
+In a virtual environment:
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install "git+https://github.com/gutehall/aws-finops-agent"
-.venv/bin/aws-finops-agent --help
+.venv/bin/pip install "aws-finops-agent==0.2.0"
+.venv/bin/aws-finops-agent --version
 ```
 
 Activate the venv, or put `.venv/bin` on your PATH, to run `aws-finops-agent` directly.
+
+As an isolated command with [pipx](https://pipx.pypa.io/):
+
+```bash
+pipx install aws-finops-agent
+```
+
+From the release tag on GitHub, without PyPI:
+
+```bash
+pip install "git+https://github.com/gutehall/aws-finops-agent@v0.2.0"
+```
 
 ## Choosing a profile and regions
 
