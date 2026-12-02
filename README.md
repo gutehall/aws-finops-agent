@@ -13,9 +13,10 @@ You need Python 3.11 or newer. Releases are listed on the [latest GitHub release
 In a virtual environment:
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install "aws-finops-agent==0.2.0"
-.venv/bin/aws-finops-agent --version
+python3 -m venv .venv
+source .venv/bin/activate
+pip install "aws-finops-agent==0.2.0"
+aws-finops-agent --version
 ```
 
 Activate the venv, or put `.venv/bin` on your PATH, to run `aws-finops-agent` directly.
