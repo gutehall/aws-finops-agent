@@ -359,6 +359,12 @@ def format_summary(data: ReportData, html_path: str, json_path: str | None = Non
     return lines
 
 
+def _yellow(line: str) -> str:
+    """The line in yellow on a terminal; plain when stderr is a file or pipe."""
+    isatty = getattr(sys.stderr, "isatty", None)
+    return f"\x1b[33m{line}\x1b[0m" if callable(isatty) and isatty() else line
+
+
 # ---------------------------------------------------------------- logging
 
 # LOG_LEVEL values; anything else means warn. "silent" is above every level.
@@ -562,6 +568,9 @@ def _scan(options: CliOptions) -> int:
         )
         if llm_step:
             llm_step.pop()()
+        hint = getattr(review, "context_hint", None)
+        if hint:
+            progress.info(_yellow(hint))
 
         data = build_report(
             account_id=account_id, profile=options.profile, regions=regions, inventory=inventory,
