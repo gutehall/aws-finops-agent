@@ -16,6 +16,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Protocol
 
 import requests
+from requests.adapters import HTTPAdapter
 
 from aws_finops_agent.models import LLMStatus
 
@@ -29,6 +30,22 @@ MAX_REPLY_TOKENS = 4096
 DEFAULT_OLLAMA_NUM_CTX = 24576
 # Characters per token when sizing a prompt (llama3 measured about 4; 3.5 leaves room).
 _CHARS_PER_TOKEN = 3.5
+# One num_ctx per review, from the largest prompt: Ollama reallocates its KV cache when it changes.
+NUM_CTX_BUCKETS = (8192, 16384, 24576, 32768)
+# A model at or below this context shrinks verdict batches; the CLI says so.
+SHORT_CONTEXT_TOKENS = 8192
+# Auto-selection prefers a model trained on at least this much context.
+SUFFICIENT_CONTEXT_TOKENS = 16384
+# Auto-selection order among pulled chat models; names in one tuple rank the same.
+PREFERRED_FAMILIES: tuple[tuple[str, ...], ...] = (
+    ("qwen2.5-coder",),
+    ("qwen3",),
+    ("qwen2.5",),
+    ("llama3.3", "llama3.1"),
+    ("gemma3",),
+    ("mistral-nemo",),
+)
+DEFAULT_OLLAMA_KEEP_ALIVE = "10m"
 _SHOW_TIMEOUT_S = 10.0
 _LOCAL_PROBE_TIMEOUT_S = 1.0
 
@@ -136,23 +153,101 @@ def llm_timeout_s(env: Mapping[str, str] | None = None) -> float:
     return DEFAULT_LLM_TIMEOUT_S
 
 
-def ollama_num_ctx(env: Mapping[str, str] | None = None) -> int:
-    """OLLAMA_NUM_CTX when it is a positive whole number, otherwise the default."""
-    raw = _env_of(env).get("OLLAMA_NUM_CTX", "").strip()
+def _positive_int(env: Mapping[str, str] | None, name: str) -> int | None:
+    """The variable when it is a positive whole number; None when unset or invalid (warned)."""
+    raw = _env_of(env).get(name, "").strip()
     if not raw:
-        return DEFAULT_OLLAMA_NUM_CTX
+        return None
     if re.fullmatch(r"[0-9]+", raw) and int(raw) > 0:
         return int(raw)
     logger.warning(
-        "Ignoring OLLAMA_NUM_CTX=%s: not a positive whole number",
+        "Ignoring %s=%s: not a positive whole number", name, json.dumps(raw, ensure_ascii=False)
+    )
+    return None
+
+
+def ollama_num_ctx(env: Mapping[str, str] | None = None) -> int:
+    """OLLAMA_NUM_CTX when it is a positive whole number, otherwise the default."""
+    return _positive_int(env, "OLLAMA_NUM_CTX") or DEFAULT_OLLAMA_NUM_CTX
+
+
+def ollama_concurrency(env: Mapping[str, str] | None = None) -> int:
+    """OLLAMA_CONCURRENCY: how many model calls may run at once. Match the server's
+    OLLAMA_NUM_PARALLEL; extra calls would only wait in its queue. Default 1."""
+    return _positive_int(env, "OLLAMA_CONCURRENCY") or 1
+
+
+def ollama_temperature(env: Mapping[str, str] | None = None) -> float:
+    """OLLAMA_TEMPERATURE when it is a number from 0 to 2, otherwise 0 (deterministic)."""
+    raw = _env_of(env).get("OLLAMA_TEMPERATURE", "").strip()
+    if not raw:
+        return 0.0
+    value = _js_number(raw)
+    if math.isfinite(value) and 0 <= value <= 2:
+        return value
+    logger.warning(
+        "Ignoring OLLAMA_TEMPERATURE=%s: not a number from 0 to 2",
         json.dumps(raw, ensure_ascii=False),
     )
-    return DEFAULT_OLLAMA_NUM_CTX
+    return 0.0
 
 
-# One local Ollama answers one request at a time and queues the rest, so parallel callers
-# would spend their timeout waiting in its queue. Every call takes its turn here instead.
-_TURN = threading.Lock()
+def _truthy(env: Mapping[str, str], name: str) -> bool:
+    return env.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    """What /api/show says about a model; empty fields when it does not say."""
+
+    context_length: int | None
+    capabilities: frozenset[str]
+
+
+# /api/show answers by (Ollama host, model), shared by every client in the process. A failed
+# lookup is not stored, so it is asked again.
+_SHOW_CACHE: dict[tuple[str, str], ModelInfo] = {}
+_SHOW_LOCK = threading.Lock()
+# Hosts that answered HTTP 400 to a JSON Schema `format`: an older Ollama. They get "json".
+_SCHEMA_REJECTED: set[str] = set()
+
+
+class _HttpError(RuntimeError):
+    def __init__(self, status: int) -> None:
+        super().__init__(f"HTTP {status}")
+        self.status = status
+
+
+def _context_length(info: Any) -> int | None:
+    if not isinstance(info, dict):
+        return None
+    for key, value in info.items():
+        if (
+            key.endswith(".context_length")
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and float(value).is_integer()
+            and value > 0
+        ):
+            return int(value)
+    return None
+
+
+_EMBEDDING_NAME = re.compile(r"embed|minilm|rerank|(?:^|/)bge[-:]")
+
+
+def is_embedding_name(name: str) -> bool:
+    """An embedding or reranking model by its name; it cannot answer a chat request."""
+    return bool(_EMBEDDING_NAME.search(name.lower()))
+
+
+def family_rank(name: str) -> int:
+    """The model's place in PREFERRED_FAMILIES; len(PREFERRED_FAMILIES) when not listed."""
+    base = name.lower().split(":", 1)[0].rsplit("/", 1)[-1]
+    for rank, families in enumerate(PREFERRED_FAMILIES):
+        if any(base == f or base.startswith(f"{f}-") for f in families):
+            return rank
+    return len(PREFERRED_FAMILIES)
 
 
 def _field(value: Any, key: str) -> Any:
@@ -167,13 +262,28 @@ class LLMClient:
         self._env = _env_of(env)
         self.provider = self._env.get("LLM_PROVIDER", "ollama").strip().lower() or "ollama"
         self.ollama_host = self._env.get("OLLAMA_HOST", "").strip() or LOCAL_OLLAMA
-        self.ollama_num_ctx = ollama_num_ctx(self._env)
+        # Set explicitly, OLLAMA_NUM_CTX is used as is (capped at the trained context).
+        self.explicit_num_ctx = _positive_int(self._env, "OLLAMA_NUM_CTX")
+        self.ollama_num_ctx = self.explicit_num_ctx or DEFAULT_OLLAMA_NUM_CTX
         self.selfhosted_url = self._env.get("LLM_BASE_URL", "").strip()
         self.selfhosted_model = self._env.get("LLM_MODEL", "").strip()
+        self.concurrency = ollama_concurrency(self._env)
+        self.temperature = ollama_temperature(self._env)
+        self.think = _truthy(self._env, "OLLAMA_THINK")
+        self.keep_alive = (
+            self._env.get("OLLAMA_KEEP_ALIVE", "").strip() or DEFAULT_OLLAMA_KEEP_ALIVE
+        )
         self._ollama_model: str | None = None
-        self._context_tokens: int | None = None
+        self._review_ctx: int | None = None
         self._local_models: list[str] | None = None
         self._lock = threading.Lock()
+        # Calls beyond what the server runs in parallel would spend their timeout in its queue.
+        self._turn = threading.Semaphore(self.concurrency)
+        # Building a session opens no connection; it keeps them open for reuse.
+        self._http = requests.Session()
+        adapter = HTTPAdapter(pool_maxsize=self.concurrency)
+        self._http.mount("http://", adapter)
+        self._http.mount("https://", adapter)
 
     def _set(self, name: str) -> bool:
         return bool(self._env.get(name, "").strip())
@@ -187,7 +297,7 @@ class LLMClient:
 
     def _probe_local(self) -> list[str]:
         try:
-            response = requests.get(f"{LOCAL_OLLAMA}/api/tags", timeout=_LOCAL_PROBE_TIMEOUT_S)
+            response = self._http.get(f"{LOCAL_OLLAMA}/api/tags", timeout=_LOCAL_PROBE_TIMEOUT_S)
             if not response.ok:
                 return []
             models = _field(response.json(), "models")
@@ -205,8 +315,7 @@ class LLMClient:
         return len(self.local_ollama_models()) > 0
 
     def ollama_model(self) -> str:
-        """OLLAMA_MODEL, else llama3:8b when the local Ollama has it (or is not asked), else its
-        first chat model."""
+        """OLLAMA_MODEL, else the best chat model the local Ollama has pulled, else llama3:8b."""
         if self._ollama_model is None:
             self._ollama_model = self._pick_ollama_model()
         return self._ollama_model
@@ -217,34 +326,83 @@ class LLMClient:
             return named
         if self._set("OLLAMA_HOST"):
             return DEFAULT_OLLAMA_MODEL
-        local = self.local_ollama_models()
-        if not local or DEFAULT_OLLAMA_MODEL in local:
-            return DEFAULT_OLLAMA_MODEL
-        # An embedding model cannot answer a chat request.
-        return next((n for n in local if "embed" not in n.lower()), DEFAULT_OLLAMA_MODEL)
+        ranked = rank_models(self.local_ollama_models(), self.model_info)
+        return ranked[0] if ranked else DEFAULT_OLLAMA_MODEL
+
+    def model_info(self, model: str) -> ModelInfo | None:
+        """/api/show for a model on this client's Ollama, cached per process; None when the
+        lookup failed (an older Ollama, a model not pulled yet), which is asked again."""
+        key = (self.ollama_host, model)
+        with _SHOW_LOCK:
+            cached = _SHOW_CACHE.get(key)
+        if cached is not None:
+            return cached
+        try:
+            response = self._http.post(
+                f"{self.ollama_host}/api/show", json={"model": model}, timeout=_SHOW_TIMEOUT_S
+            )
+            if not response.ok:
+                return None
+            body = response.json()
+        except Exception:
+            return None
+        if not isinstance(body, dict):
+            return None
+        raw_caps = body.get("capabilities")
+        caps = (
+            frozenset(c for c in raw_caps if isinstance(c, str))
+            if isinstance(raw_caps, list) else frozenset()
+        )
+        info = ModelInfo(_context_length(body.get("model_info")), caps)
+        with _SHOW_LOCK:
+            return _SHOW_CACHE.setdefault(key, info)
+
+    def _trained_context(self) -> int | None:
+        info = self.model_info(self.ollama_model())
+        return info.context_length if info is not None else None
+
+    def _sizing_tokens(self) -> int:
+        """OLLAMA_NUM_CTX (or its default) capped at the model's trained context."""
+        trained = self._trained_context()
+        return self.ollama_num_ctx if trained is None else min(self.ollama_num_ctx, trained)
+
+    def capacity_tokens(self) -> int | None:
+        """The most context a review may use: OLLAMA_NUM_CTX (or its default) capped at the
+        model's trained context. None for a self-hosted server, which does not say, or when no
+        model server is configured."""
+        if self.provider != "ollama" or not self.configured():
+            return None
+        return self._sizing_tokens()
 
     def context_tokens(self) -> int | None:
-        """The context Ollama really runs: OLLAMA_NUM_CTX capped at the model's trained context
-        from /api/show. None for a self-hosted server, which does not say. Asked again until known.
-        """
-        if self.provider != "ollama":
+        """The context Ollama runs: the review's num_ctx once plan_context set it, else
+        capacity_tokens()."""
+        if self._review_ctx is not None and self.provider == "ollama":
+            return self._review_ctx
+        return self.capacity_tokens()
+
+    def plan_context(self, largest_prompt_chars: int) -> int | None:
+        """Fix num_ctx for the rest of the review: the smallest of NUM_CTX_BUCKETS that holds the
+        largest prompt plus a full reply, capped at the trained context. An explicit
+        OLLAMA_NUM_CTX is kept as is. Returns the num_ctx the calls will send."""
+        if self.provider != "ollama" or not self.configured():
             return None
-        if self._context_tokens is not None:
-            return self._context_tokens
-        trained = self._trained_context(self.ollama_model())
-        if trained is None:
-            return self.ollama_num_ctx
-        self._context_tokens = min(self.ollama_num_ctx, trained)
-        return self._context_tokens
+        if self.explicit_num_ctx is not None:
+            self._review_ctx = self._sizing_tokens()
+            return self._review_ctx
+        need = math.ceil(largest_prompt_chars / _CHARS_PER_TOKEN) + MAX_REPLY_TOKENS
+        bucket = next((b for b in NUM_CTX_BUCKETS if b >= need), NUM_CTX_BUCKETS[-1])
+        trained = self._trained_context()
+        self._review_ctx = bucket if trained is None else min(bucket, trained)
+        return self._review_ctx
 
     def prompt_chars(self, cap: int) -> int:
         """The longest prompt, in characters, that leaves the model room to reply; at most cap."""
-        if not self.configured():
+        if self.provider != "ollama" or not self.configured():
             return cap
-        tokens = self.context_tokens()
-        if tokens is None:
-            return cap
-        reply = min(MAX_REPLY_TOKENS, tokens // 4)
+        # Sized from what the model can hold, not from a num_ctx a previous review planned.
+        tokens = self._sizing_tokens()
+        reply = _reply_tokens(tokens)
         return max(min(cap, math.floor((tokens - reply) * _CHARS_PER_TOKEN)), 0)
 
     def complete(
@@ -252,12 +410,13 @@ class LLMClient:
         prompt: str,
         system: str,
         *,
-        json: bool = False,
+        json: bool | Mapping[str, Any] = False,
         on_start: Callable[[], None] | None = None,
     ) -> LLMResult:
         """Send one prompt. A failure returns the prompt as its text and a reason without
-        exception text. `json` asks Ollama for a JSON body; the caller still parses it.
-        `on_start` is called when this call's turn starts."""
+        exception text. `json` asks Ollama for a JSON body: True for any JSON, a JSON Schema
+        for that shape. The caller still parses it. `on_start` is called when this call's turn
+        starts; at most OLLAMA_CONCURRENCY calls run at once."""
         if not self.configured():
             return LLMResult(text=prompt, status="skipped", reason=NOT_CONFIGURED)
         if self.provider not in ("ollama", "selfhosted"):
@@ -267,28 +426,53 @@ class LLMClient:
                 text=prompt, status="fallback",
                 reason="unsupported LLM_PROVIDER, use ollama or selfhosted",
             )
-        with _TURN:
+        with self._turn:
             if on_start is not None:
                 on_start()
             if self.provider == "ollama":
                 return self._ollama(prompt, system, json)
             return self._selfhosted(prompt, system)
 
-    def _ollama(self, prompt: str, system: str, as_json: bool) -> LLMResult:
+    def _ollama(self, prompt: str, system: str, as_json: bool | Mapping[str, Any]) -> LLMResult:
         model = self.ollama_model()
         try:
+            num_ctx = self.context_tokens()
             payload: dict[str, Any] = {
                 "model": model,
                 "messages": [
                     {"role": "system", "content": system},
                     {"role": "user", "content": prompt},
                 ],
-                "options": {"num_ctx": self.context_tokens()},
+                "options": {
+                    "num_ctx": num_ctx,
+                    "temperature": self.temperature,
+                    # The same reply room prompt_chars leaves, so a full prompt still fits.
+                    "num_predict": _reply_tokens(num_ctx),
+                },
                 "stream": False,
+                "keep_alive": self.keep_alive,
             }
+            info = self.model_info(model)
+            if info is not None and "thinking" in info.capabilities:
+                # Reasoning tokens slow a verdict down and add nothing to it.
+                payload["think"] = self.think
+            schema = (
+                dict(as_json)
+                if isinstance(as_json, Mapping) and self.ollama_host not in _SCHEMA_REJECTED
+                else None
+            )
             if as_json:
-                payload["format"] = "json"
-            body = self._post(f"{self.ollama_host}/api/chat", payload)
+                payload["format"] = schema if schema is not None else "json"
+            url = f"{self.ollama_host}/api/chat"
+            try:
+                body = self._post(url, payload)
+            except _HttpError as error:
+                if schema is None or error.status != 400:
+                    raise
+                # An older Ollama takes only "json"; remember that for this host.
+                _SCHEMA_REJECTED.add(self.ollama_host)
+                body = self._post(url, {**payload, "format": "json"})
+            _log_timing(model, body)
             reply = _field(_field(body, "message"), "content")
             return _from_reply(reply, prompt, "ollama", model, "Ollama")
         except Exception as error:
@@ -320,6 +504,7 @@ class LLMClient:
                         {"role": "user", "content": prompt},
                     ],
                     "max_tokens": MAX_REPLY_TOKENS,
+                    "temperature": 0,
                     "stream": False,
                 },
             )
@@ -335,34 +520,50 @@ class LLMClient:
             )
 
     def _post(self, url: str, payload: Any) -> Any:
-        response = requests.post(url, json=payload, timeout=llm_timeout_s(self._env))
+        response = self._http.post(url, json=payload, timeout=llm_timeout_s(self._env))
         if not response.ok:
-            raise RuntimeError(f"HTTP {response.status_code}")
+            raise _HttpError(response.status_code)
         return response.json()
 
-    def _trained_context(self, model: str) -> int | None:
-        """The context length the model was trained on, from /api/show; None when unknown."""
-        try:
-            response = requests.post(
-                f"{self.ollama_host}/api/show", json={"model": model}, timeout=_SHOW_TIMEOUT_S
-            )
-            if not response.ok:
-                return None
-            info = _field(response.json(), "model_info")
-            if not isinstance(info, dict):
-                return None
-            for key, value in info.items():
-                if (
-                    key.endswith(".context_length")
-                    and isinstance(value, (int, float))
-                    and not isinstance(value, bool)
-                    and float(value).is_integer()
-                    and value > 0
-                ):
-                    return int(value)
-            return None
-        except Exception:
-            return None  # an older Ollama, a model not pulled yet: keep OLLAMA_NUM_CTX
+
+def _reply_tokens(num_ctx: int | None) -> int:
+    """Tokens kept for the reply: MAX_REPLY_TOKENS, or a quarter of a short context."""
+    return MAX_REPLY_TOKENS if num_ctx is None else min(MAX_REPLY_TOKENS, num_ctx // 4)
+
+
+def rank_models(names: Sequence[str], info: Callable[[str], ModelInfo | None]) -> list[str]:
+    """Pulled models that can chat, best first: trained on enough context, then by
+    PREFERRED_FAMILIES, then in the order Ollama listed them."""
+
+    def chat_capable(name: str) -> bool:
+        if is_embedding_name(name):
+            return False
+        details = info(name)
+        # An older Ollama reports no capabilities; then the name has to do.
+        return details is None or not details.capabilities or "completion" in details.capabilities
+
+    def key(item: tuple[int, str]) -> tuple[int, int, int]:
+        index, name = item
+        details = info(name)
+        context = details.context_length if details is not None else None
+        short = 0 if context is not None and context >= SUFFICIENT_CONTEXT_TOKENS else 1
+        return short, family_rank(name), index
+
+    candidates = [(i, n) for i, n in enumerate(names) if chat_capable(n)]
+    return [n for _, n in sorted(candidates, key=key)]
+
+
+def _log_timing(model: str, body: Any) -> None:
+    """Ollama's own token counts and time for one call; LOG_LEVEL=info shows them."""
+    total = _field(body, "total_duration")
+    millis = (
+        int(total // 1_000_000)
+        if isinstance(total, (int, float)) and not isinstance(total, bool) else None
+    )
+    logger.info(
+        "Ollama %s: prompt_eval_count=%s eval_count=%s total_duration=%sms",
+        model, _field(body, "prompt_eval_count"), _field(body, "eval_count"), millis,
+    )
 
 
 def _from_reply(reply: Any, prompt: str, provider: str, model: str, label: str) -> LLMResult:

@@ -12,11 +12,19 @@ import hashlib
 import json
 import math
 import re
+import threading
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from typing import Any, Protocol
 
-from aws_finops_agent.llm import NO_LLM, LLMResult, LLMResultLike, aggregate_results
+from aws_finops_agent.llm import (
+    NO_LLM,
+    SHORT_CONTEXT_TOKENS,
+    LLMResult,
+    LLMResultLike,
+    aggregate_results,
+)
 from aws_finops_agent.models import (
     BilledService,
     RightSizingRecommendation,
@@ -39,6 +47,44 @@ NOT_JSON_REASON = "model reply was not JSON"
 
 _VERDICT_VALUES = frozenset({"confirm", "false_positive", "unsure"})
 
+# Ollama structured outputs: the reply must have this shape. parse_* still checks it.
+VERDICT_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["verdicts"],
+    "properties": {
+        "verdicts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["finding_id", "verdict", "why"],
+                "properties": {
+                    "finding_id": {"type": "string"},
+                    "verdict": {"type": "string", "enum": ["confirm", "false_positive", "unsure"]},
+                    "why": {"type": "string"},
+                },
+                "additionalProperties": False,
+            },
+        }
+    },
+    "additionalProperties": False,
+}
+NOTES_RESPONSE_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "required": ["notes"],
+    "properties": {
+        "notes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["service", "why"],
+                "properties": {"service": {"type": "string"}, "why": {"type": "string"}},
+                "additionalProperties": False,
+            },
+        }
+    },
+    "additionalProperties": False,
+}
+
 
 class ReviewLike(Protocol):
     """The model review: verdicts by finding id, notes, and one run-level result."""
@@ -58,10 +104,13 @@ class Review:
     notes: list[ServiceNote] = field(default_factory=list)
     # One run-level result for the status line.
     llm: LLMResult = NO_LLM
+    # Set when a short model context shrank the verdict batches; the CLI prints it.
+    context_hint: str | None = None
 
 
 class LLMLike(Protocol):
-    """What the review needs from `LLMClient`."""
+    """What the review needs from `LLMClient`. `capacity_tokens`, `plan_context` and
+    `concurrency` are optional: a client without them gets default sizing, one call at a time."""
 
     def prompt_chars(self, cap: int) -> int: ...
     def complete(
@@ -69,7 +118,7 @@ class LLMLike(Protocol):
         prompt: str,
         system: str,
         *,
-        json: bool = False,
+        json: bool | Mapping[str, Any] = False,
         on_start: Callable[[], None] | None = None,
     ) -> LLMResult: ...
 
@@ -149,30 +198,83 @@ def review_findings(
     if no_llm:
         return Review(verdicts=verdicts, notes=[], llm=NO_LLM)
 
+    # Calls may start on several threads; progress output takes one at a time.
+    call_lock = threading.Lock()
+
     def started(label: str) -> Callable[[], None]:
-        return lambda: on_call(label) if on_call is not None else None
+        def run() -> None:
+            if on_call is not None:
+                with call_lock:
+                    on_call(label)
+        return run
 
     max_chars = llm.prompt_chars(MAX_PROMPT_CHARS)
+    capacity = _optional(llm, "capacity_tokens")
     size = max(1, (BATCH_SIZE * max_chars) // MAX_PROMPT_CHARS)
     findings = collect_findings(results)
     batches = [
         findings[i:i + size] for i in range(0, len(findings), size)
     ][:MAX_VERDICT_BATCHES]
+    unanalyzed = [s for s in services if not s.has_analyzer]
+
+    # One num_ctx for every call, sized for the largest prompt this review can send.
+    prompts = [
+        _verdict_prompt(batch, [finding_id(n, f) for n, f in batch], max_chars)
+        for batch in batches
+    ]
+    if unanalyzed:
+        prompts.append(_notes_prompt(unanalyzed, max_chars)[0])
+    if prompts:
+        _optional(llm, "plan_context", max(len(p) for p in prompts))
+
+    def judge(item: tuple[int, Sequence[tuple[str, Finding]]]) -> tuple[dict[str, Verdict], LLMResult]:
+        index, batch = item
+        label = f"LLM verdicts {index + 1}/{len(batches)} ({len(batch)} findings)"
+        return judge_batch(llm, batch, max_chars, started(label))
+
+    workers = getattr(llm, "concurrency", 1)
+    workers = workers if isinstance(workers, int) and workers > 1 else 1
+    if workers > 1 and len(batches) > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(batches))) as pool:
+            outcomes = list(pool.map(judge, enumerate(batches)))
+    else:
+        outcomes = [judge(item) for item in enumerate(batches)]
 
     calls: list[LLMResult] = []
-    for index, batch in enumerate(batches):
-        label = f"LLM verdicts {index + 1}/{len(batches)} ({len(batch)} findings)"
-        labels, result = judge_batch(llm, batch, max_chars, started(label))
+    for labels, result in outcomes:
         calls.append(result)
         verdicts.update(labels)
 
     notes: list[ServiceNote] = []
-    unanalyzed = [s for s in services if not s.has_analyzer]
     if unanalyzed and all(c.status == "ok" for c in calls):
         notes, answer = _note_services(llm, unanalyzed, max_chars, started("LLM service notes"))
         calls.append(answer)
 
-    return Review(verdicts=verdicts, notes=notes, llm=aggregate_results(calls, True))
+    covered = sum(len(b) for b in batches)
+    hint = None
+    if (
+        isinstance(capacity, int) and capacity <= SHORT_CONTEXT_TOKENS
+        and findings and size < BATCH_SIZE
+    ):
+        skipped = (
+            f"; {len(findings) - covered} of {len(findings)} findings got no verdict"
+            if covered < len(findings) else ""
+        )
+        hint = (
+            f"LLM: the model's {capacity}-token context cut verdict batches to {size} "
+            f"findings{skipped}. Use a model with a longer context, or raise OLLAMA_NUM_CTX "
+            "if you lowered it."
+        )
+
+    return Review(
+        verdicts=verdicts, notes=notes, llm=aggregate_results(calls, True), context_hint=hint
+    )
+
+
+def _optional(llm: Any, name: str, *args: Any) -> Any:
+    """Call an optional LLMClient method; None when the client does not have it."""
+    method = getattr(llm, name, None)
+    return method(*args) if callable(method) else None
 
 
 def judge_batch(
@@ -190,7 +292,9 @@ def judge_batch(
     allowed = set(ids)
     result = LLMResult(text=prompt, status="invalid", reason=NOT_JSON_REASON)
     for _ in range(2):
-        result = llm.complete(prompt, VERDICT_SYSTEM, json=True, on_start=on_start)
+        result = llm.complete(
+            prompt, VERDICT_SYSTEM, json=VERDICT_RESPONSE_SCHEMA, on_start=on_start
+        )
         if result.status == "ok":
             labels = parse_verdicts(result.text, allowed)
             if labels is not None:
@@ -211,7 +315,9 @@ def _note_services(
     prompt, listed = _notes_prompt(services, max_chars)
     result = LLMResult(text=prompt, status="invalid", reason=NOT_JSON_REASON)
     for _ in range(2):
-        result = llm.complete(prompt, NOTES_SYSTEM, json=True, on_start=on_start)
+        result = llm.complete(
+            prompt, NOTES_SYSTEM, json=NOTES_RESPONSE_SCHEMA, on_start=on_start
+        )
         if result.status == "ok":
             notes = parse_notes(result.text, listed)
             if notes is not None:

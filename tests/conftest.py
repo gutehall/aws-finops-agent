@@ -27,3 +27,15 @@ def aws_env(monkeypatch, tmp_path):
             credentials.write_text(credentials_body)
 
     return write
+
+
+@pytest.fixture(autouse=True)
+def _fresh_llm_caches():
+    """The LLM client caches /api/show answers per process; each test starts empty."""
+    from aws_finops_agent import llm
+
+    llm._SHOW_CACHE.clear()
+    llm._SCHEMA_REJECTED.clear()
+    yield
+    llm._SHOW_CACHE.clear()
+    llm._SCHEMA_REJECTED.clear()

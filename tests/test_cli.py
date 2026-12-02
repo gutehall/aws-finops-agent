@@ -1,3 +1,5 @@
+import sys
+
 import pytest
 
 from aws_finops_agent import cli
@@ -524,8 +526,13 @@ def test_main_writes_the_html_and_json_report_end_to_end(
         http_calls.append(url)
         raise ConnectionError("refused")
 
-    monkeypatch.setattr(llm.requests, "post", post)
-    monkeypatch.setattr(llm.requests, "get", get)
+    class Session:
+        def mount(self, prefix, adapter):
+            pass
+
+    Session.post = staticmethod(post)
+    Session.get = staticmethod(get)
+    monkeypatch.setattr(llm.requests, "Session", Session)
     monkeypatch.setenv("OLLAMA_HOST", "http://ollama:11434")
     monkeypatch.setenv("OLLAMA_MODEL", "llama3:8b")
 
@@ -545,11 +552,40 @@ def test_main_writes_the_html_and_json_report_end_to_end(
         assert "verdict" not in data["findings"][0]
         assert data["notes"] == []
     else:
-        # /api/show is asked until it answers: once to size the prompt, then once per call.
-        assert [u.rsplit("/", 1)[1] for u in http_calls] == ["show", "show", "chat", "show", "chat"]
+        # /api/show is asked once per model and process; its answer is cached.
+        assert [u.rsplit("/", 1)[1] for u in http_calls] == ["show", "chat", "chat"]
         assert data["llm"]["line"] == "LLM: ollama/llama3:8b responded"
         assert data["findings"][0]["verdict"] == {"verdict": "confirm", "why": "Idle"}
         assert [n["serviceName"] for n in data["notes"]] == [kendra]
+
+
+@pytest.mark.parametrize("tty", [True, False])
+def test_main_prints_the_short_context_hint_in_yellow_on_a_terminal(
+    monkeypatch, package_logger, capsys, tmp_path, tty
+):
+    from aws_finops_agent.review import Review
+
+    inventory = Inventory(
+        start="2026-11-01", end="2026-12-01", days=30, currency="USD", total_spend=0,
+        services=[], by_region=[],
+    )
+    fakes = {
+        ("aws.context", "default_regions"): lambda profile: ["eu-west-1"],
+        ("aws.context", "ScanContext"): lambda **kwargs: _FakeCtx(**kwargs),
+        ("discovery", "discover_services"): lambda ctx, days: inventory,
+        ("analyze", "analyze_services"): lambda ctx, services, **kwargs: [],
+        ("llm", "LLMClient"): lambda: None,
+        ("review", "review_findings"): lambda *a, **k: Review(context_hint="LLM: short context"),
+    }
+    real_step = cli._step
+    monkeypatch.setattr(
+        cli, "_step", lambda module, name: fakes.get((module, name)) or real_step(module, name)
+    )
+    monkeypatch.setattr(sys.stderr, "isatty", lambda: tty, raising=False)
+    assert main(["--regions", "eu-west-1", "--out", str(tmp_path / "r.html")]) == 0
+    err = capsys.readouterr().err
+    expected = "\x1b[33mLLM: short context\x1b[0m" if tty else "LLM: short context\n"
+    assert expected in err
 
 
 def test_error_name_survives_a_null_error_body():

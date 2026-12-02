@@ -19,6 +19,8 @@ from aws_finops_agent.models import (
 from aws_finops_agent.report import build_report
 from aws_finops_agent.review import (
     MAX_VERDICT_BATCHES,
+    NOTES_RESPONSE_SCHEMA,
+    VERDICT_RESPONSE_SCHEMA,
     collect_findings,
     finding_id,
     review_findings,
@@ -75,6 +77,7 @@ class FakeLlm:
         if on_start:
             on_start()
         self.prompts.append(prompt)
+        self.formats = getattr(self, "formats", []) + [json]
         if not self.replies:
             return LLMResult(text=prompt, status="fallback", reason="no more replies")
         nxt = self.replies.pop(0)
@@ -187,6 +190,63 @@ class TestVerdicts:
         assert (review.llm.status, review.llm.reason) == ("skipped", "--no-llm")
 
 
+class SizedLlm(FakeLlm):
+    """A FakeLlm that also has the optional client methods: context, planning, concurrency."""
+
+    def __init__(self, replies, prompt_chars=48_000, context=24576, concurrency=1):
+        super().__init__(replies, prompt_chars)
+        self.context, self.concurrency, self.planned = context, concurrency, []
+
+    def capacity_tokens(self):
+        return self.context
+
+    def plan_context(self, chars):
+        self.planned.append(chars)
+        return 8192
+
+
+class TestOllamaTuning:
+    results = TestVerdicts.results
+
+    def test_asks_for_the_verdict_and_notes_json_schemas(self):
+        fake = FakeLlm([answer_all("confirm"), json.dumps({"notes": []})])
+        review_findings(fake, self.results, [service(EC2, 500, True), service("Amazon Kendra", 9)])
+        assert fake.formats == [VERDICT_RESPONSE_SCHEMA, NOTES_RESPONSE_SCHEMA]
+        verdict = VERDICT_RESPONSE_SCHEMA["properties"]["verdicts"]["items"]["properties"]
+        assert verdict["verdict"]["enum"] == ["confirm", "false_positive", "unsure"]
+
+    def test_plans_one_num_ctx_from_the_largest_prompt_before_any_call(self):
+        fake = SizedLlm([answer_all("confirm"), json.dumps({"notes": []})])
+        review_findings(fake, self.results, [service(EC2, 500, True), service("Amazon Kendra", 9)])
+        assert fake.planned == [max(len(p) for p in fake.prompts)]
+
+    def test_runs_verdict_batches_in_parallel_up_to_the_client_concurrency(self):
+        many = [result([rec(f"i-{i}", i + 1) for i in range(40)])]
+        fake = SizedLlm([answer_all("confirm") for _ in range(4)], 4_800, concurrency=2)
+        review = review_findings(fake, many, [service(EC2, 500, True)])
+        assert len(fake.prompts) == MAX_VERDICT_BATCHES
+        assert len(review.verdicts) == 2 * 4  # four batches of two answered, one ran out
+        assert review.llm.status == "partial"
+
+    def test_hints_when_a_short_context_shrank_the_batches(self):
+        many = [result([rec(f"i-{i}", i + 1) for i in range(30)])]
+        short = SizedLlm([answer_all("confirm") for _ in range(5)], 4_800, context=8192)
+        hint = review_findings(short, many, [service(EC2, 500, True)]).context_hint
+        assert hint.startswith("LLM: the model's 8192-token context cut verdict batches to 2")
+        assert "20 of 30 findings got no verdict" in hint
+
+    def test_no_hint_when_only_the_batch_limit_left_findings_out(self):
+        many = [result([rec(f"i-{i}", i + 1) for i in range(120)])]
+        fake = SizedLlm([answer_all("confirm") for _ in range(5)], context=8192)
+        assert review_findings(fake, many, [service(EC2, 500, True)]).context_hint is None
+
+    def test_no_hint_for_a_long_context_or_a_full_batch(self):
+        long_ = SizedLlm([answer_all("confirm")], 4_800, context=32768)
+        assert review_findings(long_, self.results, [service(EC2, 1, True)]).context_hint is None
+        full = SizedLlm([answer_all("confirm")], context=8192)
+        assert review_findings(full, self.results, [service(EC2, 1, True)]).context_hint is None
+
+
 class TestNotes:
     services = [
         service("Amazon Kendra", 120), service("AWS Glue", 40),
@@ -281,8 +341,13 @@ def routes(monkeypatch):
             calls.append(url)
             return handler(url)
 
-        monkeypatch.setattr(llm_module.requests, "get", call)
-        monkeypatch.setattr(llm_module.requests, "post", call)
+        class Session:
+            get = post = staticmethod(call)
+
+            def mount(self, prefix, adapter):
+                pass
+
+        monkeypatch.setattr(llm_module.requests, "Session", Session)
         return calls
 
     return install

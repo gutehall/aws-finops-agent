@@ -93,14 +93,38 @@ Only self-hosted models are used. There is no cloud provider and no API key.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| *(none set)* | | Ask `http://localhost:11434/api/tags` once with a 1 s timeout. Use `llama3:8b` if it is pulled, otherwise the first non-embedding model. If nothing answers, the model is skipped. |
+| *(none set)* | | Ask `http://localhost:11434/api/tags` once with a 1 s timeout, then pick the best pulled chat model (see below). If nothing answers, the model is skipped. |
 | `LLM_PROVIDER` | `ollama` | `ollama` or `selfhosted`. Any other value makes no call. |
-| `OLLAMA_HOST`, `OLLAMA_MODEL` | `http://localhost:11434`, `llama3:8b` | Another Ollama server or model. |
+| `OLLAMA_HOST`, `OLLAMA_MODEL` | `http://localhost:11434`, auto | Another Ollama server or model. `OLLAMA_MODEL` always wins over auto-selection. With only `OLLAMA_HOST` set, the model is `llama3:8b`. |
 | `LLM_BASE_URL`, `LLM_MODEL` | | An OpenAI-compatible server (vLLM, llama.cpp, LM Studio). The URL ends before `/chat/completions`. |
 | `LLM_TIMEOUT_S` | `300` | Seconds allowed per request. |
-| `OLLAMA_NUM_CTX` | `24576` | Context size, capped at what the model reports. |
+| `OLLAMA_NUM_CTX` | per review | Context size. Unset, each review picks one of 8192, 16384, 24576 or 32768 tokens from its largest prompt. Set, it is used as is. Either way it is capped at what the model reports. |
+| `OLLAMA_CONCURRENCY` | `1` | Model calls that may run at once. Match the server's `OLLAMA_NUM_PARALLEL`. |
+| `OLLAMA_TEMPERATURE` | `0` | Sampling temperature, 0 to 2. 0 gives the same answer for the same findings. |
+| `OLLAMA_THINK` | `false` | `true` lets a thinking model (for example `qwen3`) reason before it answers. Off, it answers directly, which is faster. |
+| `OLLAMA_KEEP_ALIVE` | `10m` | How long Ollama keeps the model loaded after the last call. |
+| `LOG_LEVEL` | `warn` | `info` also prints Ollama's token counts and time for each call. |
 
-At most five batches of findings are sent, highest savings first, and the calls run one at a time. Account data goes inside data markers and is treated as data, never as instructions.
+At most five batches of findings are sent, highest savings first. Account data goes inside data markers and is treated as data, never as instructions.
+
+### How Ollama is used
+
+- **Model choice.** Embedding models are skipped, by name and by the capabilities `/api/show` reports. Of the rest, a model trained on at least 16384 tokens of context comes first. Then these families, in order: `qwen2.5-coder`, `qwen3`, `qwen2.5`, `llama3.3` / `llama3.1`, `gemma3`, `mistral-nemo`. `/api/show` is asked once per model and run.
+- **Structured output.** Each call sends a JSON Schema as Ollama's `format`, so the reply has the expected keys and verdict values. An older Ollama that rejects a schema gets `"format": "json"` instead. The reply is still checked before it is used.
+- **One context size per review.** All calls in a review send the same `num_ctx`, so Ollama does not reload the model between calls.
+- **Short context.** A model with 8192 tokens of context or less gets smaller batches. The terminal then prints a yellow hint, and a longer-context model will review more findings.
+
+### Recommended models
+
+| Memory for the model | Model |
+| --- | --- |
+| 8 GB | `qwen2.5-coder:7b` or `qwen3:8b` |
+| 16 GB | `qwen2.5-coder:14b` or `qwen3:14b` |
+| 32 GB or more | `qwen2.5-coder:32b` or `qwen3:32b` |
+
+`llama3:8b` still works, but its 8192-token context means smaller batches.
+
+On the Ollama server, these settings make reviews faster and use less memory: `OLLAMA_FLASH_ATTENTION=1`, `OLLAMA_KV_CACHE_TYPE=q8_0`, and `OLLAMA_NUM_PARALLEL` set to the same value as `OLLAMA_CONCURRENCY`. They are server settings, not settings of this tool.
 
 ## The report
 
