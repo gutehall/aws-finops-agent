@@ -1,5 +1,9 @@
-node_modules/
-dist/
-coverage/
 *.log
 report*.html
+.venv/
+__pycache__/
+*.egg-info/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/

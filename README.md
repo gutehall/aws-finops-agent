@@ -8,17 +8,29 @@ aws-finops-agent --profile prod --out report.html --open
 
 ## Install
 
-You need Node.js 26 or later.
+You need Python 3.11 or newer. Releases are listed on the [latest GitHub release](https://github.com/gutehall/aws-finops-agent/releases/latest) page and published to [PyPI](https://pypi.org/project/aws-finops-agent/).
+
+In a virtual environment:
 
 ```bash
-git clone https://github.com/gutehall/aws-finops-agent.git
-cd aws-finops-agent
-npm ci
-npm run build
-npm link            # puts `aws-finops-agent` on your PATH
+python -m venv .venv
+.venv/bin/pip install "aws-finops-agent==0.2.0"
+.venv/bin/aws-finops-agent --version
 ```
 
-To run it without linking, use `node dist/cli.js` with the same flags.
+Activate the venv, or put `.venv/bin` on your PATH, to run `aws-finops-agent` directly.
+
+As an isolated command with [pipx](https://pipx.pypa.io/):
+
+```bash
+pipx install aws-finops-agent
+```
+
+From the release tag on GitHub, without PyPI:
+
+```bash
+pip install "git+https://github.com/gutehall/aws-finops-agent@v0.2.0"
+```
 
 ## Choosing a profile and regions
 
@@ -43,9 +55,9 @@ The tool never assumes a role into another account. To scan another account, run
 
 ## Permissions and what is read
 
-The scan only calls Describe, Get and List APIs. It never creates, changes, tags or deletes anything. `npm run check` fails if the source imports a mutating command, SSM, Secrets Manager, DynamoDB, SNS, Athena, `PutItem` or `AssumeRole`.
+The scan only calls Describe, Get and List APIs. It never creates, changes, tags or deletes anything. The test suite fails if the source calls a method that does not start with `describe_`, `get_`, `list_` or `batch_get_`, creates an SSM, Secrets Manager, DynamoDB, SNS or Athena client, or mentions `put_item` or `assume_role`.
 
-[`iam/read-only-policy.json`](iam/read-only-policy.json) lists every action the scan calls, plus `ce:GetCostForecast`, `timestream:DescribeEndpoints` (used by the Timestream SDK for endpoint discovery) and `ecs:ListTagsForResource` (for reading ECS tags). A test in `npm run check` fails if the policy misses an action the source calls, or grants one it does not. Attach it to the role or user behind your profile:
+[`iam/read-only-policy.json`](iam/read-only-policy.json) lists every action the scan calls, plus `ce:GetCostForecast`, `timestream:DescribeEndpoints` (used by the Timestream SDK for endpoint discovery) and `ecs:ListTagsForResource` (for reading ECS tags). A test fails if the policy misses an action the source calls, or grants one it does not. Attach it to the role or user behind your profile:
 
 ```bash
 aws iam create-policy --policy-name aws-finops-agent-read-only \
@@ -115,10 +127,7 @@ The report is a single HTML file. CSS and script are inline, nothing is loaded f
 
 ## Development
 
-```bash
-npm run check   # typecheck (TypeScript 7), lint, and Vitest
-npm run build   # compile to dist/
-```
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and checks.
 
 ## License
 

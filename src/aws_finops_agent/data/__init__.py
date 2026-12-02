@@ -1,0 +1,1 @@
+"""Embedded data tables."""

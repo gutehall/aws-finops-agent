@@ -1,0 +1,596 @@
+"""AWS Pricing Service.
+
+Fetches prices from the AWS Price List API with an embedded fallback, cached in memory
+for the process. Nothing is written to disk.
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+from collections.abc import Callable
+from concurrent.futures import Future
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Literal
+
+from aws_finops_agent.aws.scan_scope import current_scan_context, global_client
+from aws_finops_agent.data.fallback_pricing import REGIONS
+from aws_finops_agent.models import PriceSource
+from aws_finops_agent.utils.js_number import parse_float
+
+logger = logging.getLogger(__name__)
+
+RITerm = Literal["1yr", "3yr"]
+RIPaymentOption = Literal["no-upfront", "partial-upfront", "all-upfront"]
+FargatePricingType = Literal["vcpu", "memory"]
+FargateArchitecture = Literal["x86_64", "arm64"]
+
+
+@dataclass(frozen=True)
+class PricingRequest:
+    service_code: str
+    instance_type: str
+    region: str
+
+
+@dataclass(frozen=True)
+class PriceQuote:
+    """A price and where it came from: the Price List API (or spot history), or a table."""
+
+    price: float
+    source: PriceSource
+
+
+def list_price(price: float) -> PriceQuote:
+    return PriceQuote(price, "price-list")
+
+
+def legacy_price(price: float) -> PriceQuote:
+    return PriceQuote(price, "legacy-table")
+
+
+def combined_source(*quotes: PriceQuote) -> PriceSource:
+    """`legacy-table` if any input came from an embedded table, else `price-list`."""
+    return "legacy-table" if any(q.source == "legacy-table" for q in quotes) else "price-list"
+
+
+# Process-level price cache keyed by the full query. Failures are cached too, so a key
+# that cannot be priced is not retried for every resource. A Future per key lets threads
+# asking for the same key at once share one lookup.
+_price_cache: dict[str, Future[PriceQuote]] = {}
+_price_cache_lock = threading.Lock()
+
+
+def _cached_quote(key: str, lookup: Callable[[], PriceQuote]) -> PriceQuote:
+    with _price_cache_lock:
+        entry = _price_cache.get(key)
+        owner = entry is None
+        if entry is None:
+            entry = Future()
+            _price_cache[key] = entry
+    if owner:
+        try:
+            entry.set_result(lookup())
+        except Exception as error:
+            entry.set_exception(error)
+        except BaseException as error:
+            # Interrupted, not failed: do not cache it.
+            with _price_cache_lock:
+                _price_cache.pop(key, None)
+            entry.set_exception(error)
+            raise
+    return entry.result()
+
+
+def clear_price_cache() -> None:
+    """Forget every cached price (tests)."""
+    with _price_cache_lock:
+        _price_cache.clear()
+
+
+def _first_key(mapping: dict[str, Any]) -> str:
+    """`Object.keys(mapping)[0]`; raises when the mapping is empty."""
+    return next(iter(mapping.keys()))
+
+
+_REGION_NAMES: dict[str, str] = {
+    "us-east-1": "US East (N. Virginia)",
+    "us-east-2": "US East (Ohio)",
+    "us-west-1": "US West (N. California)",
+    "us-west-2": "US West (Oregon)",
+    "eu-west-1": "EU (Ireland)",
+    "eu-west-2": "EU (London)",
+    "eu-west-3": "EU (Paris)",
+    "eu-central-1": "EU (Frankfurt)",
+    "eu-north-1": "EU (Stockholm)",
+    "ap-northeast-1": "Asia Pacific (Tokyo)",
+    "ap-northeast-2": "Asia Pacific (Seoul)",
+    "ap-southeast-1": "Asia Pacific (Singapore)",
+    "ap-southeast-2": "Asia Pacific (Sydney)",
+    "ap-south-1": "Asia Pacific (Mumbai)",
+    "sa-east-1": "South America (Sao Paulo)",
+    "ca-central-1": "Canada (Central)",
+}
+
+_SERVICE_CODES: dict[str, str] = {
+    "AmazonEC2": "AmazonEC2",
+    "AmazonRDS": "AmazonRDS",
+    "AmazonS3": "AmazonS3",
+    "AWSLambda": "AWSLambda",
+}
+
+_FALLBACK_SERVICE_KEYS: dict[str, str] = {
+    "AmazonEC2": "ec2",
+    "AmazonRDS": "rds",
+    "AmazonS3": "s3",
+    "AWSLambda": "lambda",
+    "EBS": "ebs",
+}
+
+_RI_PAYMENT_OPTIONS: dict[str, str] = {
+    "no-upfront": "No Upfront",
+    "partial-upfront": "Partial Upfront",
+    "all-upfront": "All Upfront",
+}
+
+
+def _term_match(field: str, value: str) -> dict[str, str]:
+    return {"Type": "TERM_MATCH", "Field": field, "Value": value}
+
+
+class PricingError(Exception):
+    """No price from the Price List API nor from the embedded tables."""
+
+
+class AWSPricingService:
+    """Prices from the Price List API and DescribeSpotPriceHistory, else embedded tables.
+
+    Prices are cached in the process-level cache above.
+    """
+
+    def __init__(self) -> None:
+        # The Price List API is only available in us-east-1.
+        self._pricing = global_client("pricing")
+
+    # ------------------------------------------------------------------ on-demand
+
+    def get_on_demand_price(self, service_code: str, instance_type: str, region: str) -> float:
+        """Monthly (730 h) on-demand price."""
+        return self.quote_on_demand_price(service_code, instance_type, region).price
+
+    def quote_on_demand_price(
+        self, service_code: str, instance_type: str, region: str
+    ) -> PriceQuote:
+        """On-demand price with its source: the Price List API, else the embedded fallback
+        table. Raises PricingError when neither has a price.
+        """
+
+        def lookup() -> PriceQuote:
+            try:
+                return list_price(self._fetch_price_from_api(service_code, instance_type, region))
+            except Exception as error:
+                logger.warning(
+                    "Error fetching pricing %s",
+                    {"serviceCode": service_code, "instanceType": instance_type,
+                     "region": region, "error": repr(error)},
+                )
+                fallback_price = self._get_fallback_price(service_code, instance_type, region)
+                if fallback_price > 0:
+                    logger.warning(
+                        "Using fallback pricing %s",
+                        {"serviceCode": service_code, "instanceType": instance_type,
+                         "region": region, "price": fallback_price},
+                    )
+                    return legacy_price(fallback_price)
+                raise PricingError(
+                    f"Unable to determine pricing for {service_code} {instance_type} in {region}"
+                ) from error
+
+        return _cached_quote(f"ondemand|{service_code}|{instance_type}|{region}", lookup)
+
+    # ------------------------------------------------------------------ spot
+
+    def get_spot_price(
+        self, instance_type: str, region: str, availability_zone: str | None = None
+    ) -> float:
+        """Median spot price of the last 24 h from DescribeSpotPriceHistory, as monthly."""
+        return self.quote_spot_price(instance_type, region, availability_zone).price
+
+    def quote_spot_price(
+        self, instance_type: str, region: str, availability_zone: str | None = None
+    ) -> PriceQuote:
+        def lookup() -> PriceQuote:
+            try:
+                return list_price(
+                    self._fetch_spot_price_from_api(instance_type, region, availability_zone)
+                )
+            except Exception as error:
+                logger.warning(
+                    "Error fetching spot pricing %s",
+                    {"instanceType": instance_type, "region": region, "error": repr(error)},
+                )
+                on_demand = self.get_on_demand_price("AmazonEC2", instance_type, region)
+                fallback_price = on_demand * 0.3
+                logger.warning(
+                    "Using spot fallback pricing %s",
+                    {"instanceType": instance_type, "region": region, "price": fallback_price},
+                )
+                return legacy_price(fallback_price)
+
+        return _cached_quote(f"spot|{instance_type}|{region}|{availability_zone or ''}", lookup)
+
+    # ------------------------------------------------------------------ reserved
+
+    def get_ri_pricing(
+        self, instance_type: str, region: str, term: RITerm, payment_option: RIPaymentOption
+    ) -> float:
+        """Effective monthly Reserved Instance price (upfront spread over the term + hourly)."""
+        return self.quote_ri_pricing(instance_type, region, term, payment_option).price
+
+    def quote_ri_pricing(
+        self, instance_type: str, region: str, term: RITerm, payment_option: RIPaymentOption
+    ) -> PriceQuote:
+        def lookup() -> PriceQuote:
+            try:
+                return list_price(
+                    self._fetch_ri_price_from_api(instance_type, region, term, payment_option)
+                )
+            except Exception as error:
+                logger.warning(
+                    "Error fetching RI pricing %s",
+                    {"instanceType": instance_type, "region": region, "term": term,
+                     "paymentOption": payment_option, "error": repr(error)},
+                )
+                on_demand = self.get_on_demand_price("AmazonEC2", instance_type, region)
+                fallback_price = on_demand * self._get_ri_fallback_discount(term, payment_option)
+                logger.warning(
+                    "Using RI fallback pricing %s",
+                    {"instanceType": instance_type, "region": region, "term": term,
+                     "paymentOption": payment_option, "price": fallback_price},
+                )
+                return legacy_price(fallback_price)
+
+        return _cached_quote(f"ri|{instance_type}|{region}|{term}|{payment_option}", lookup)
+
+    # ------------------------------------------------------------------ batch
+
+    def get_batch_prices(self, requests: list[PricingRequest]) -> dict[str, float]:
+        """On-demand prices keyed `serviceCode:instanceType:region`; 0 when unpriced."""
+        results: dict[str, float] = {}
+        for req in requests:
+            key = f"{req.service_code}:{req.instance_type}:{req.region}"
+            try:
+                results[key] = self.get_on_demand_price(
+                    req.service_code, req.instance_type, req.region
+                )
+            except Exception:
+                logger.exception("Error in batch pricing %s", {"request": req})
+                results[key] = 0
+        return results
+
+    # ------------------------------------------------------------------ Fargate
+
+    def get_fargate_price(
+        self,
+        pricing_type: FargatePricingType,
+        region: str,
+        architecture: FargateArchitecture = "x86_64",
+    ) -> float:
+        """Fargate rate per hour (NOT monthly) for vCPU or memory; callers multiply by
+        task hours. arm64 (Graviton2) is about 20% cheaper than x86_64.
+        """
+        return self.quote_fargate_price(pricing_type, region, architecture).price
+
+    def quote_fargate_price(
+        self,
+        pricing_type: FargatePricingType,
+        region: str,
+        architecture: FargateArchitecture = "x86_64",
+    ) -> PriceQuote:
+        def lookup() -> PriceQuote:
+            try:
+                return list_price(
+                    self._fetch_fargate_price_from_api(pricing_type, region, architecture)
+                )
+            except Exception as error:
+                logger.warning(
+                    "Falling back to embedded Fargate pricing %s",
+                    {"pricingType": pricing_type, "region": region,
+                     "architecture": architecture, "error": repr(error)},
+                )
+                return legacy_price(
+                    self._get_fargate_fallback_price(pricing_type, region, architecture)
+                )
+
+        return _cached_quote(f"fargate|{pricing_type}|{region}|{architecture}", lookup)
+
+    def _fetch_fargate_price_from_api(
+        self, pricing_type: FargatePricingType, region: str, architecture: FargateArchitecture
+    ) -> float:
+        """Raw $/hr from the Price List API (NOT multiplied by 730)."""
+        region_name = self._get_region_name(region)
+        is_arm = architecture == "arm64"
+        group_map = {
+            "vcpu": "ECS-Fargate-ARM-vCPU-Hours" if is_arm else "ECS-Fargate-vCPU-Hours",
+            "memory": "ECS-Fargate-ARM-Memory-Hours" if is_arm else "ECS-Fargate-Memory-Hours",
+        }
+        response = self._pricing.get_products(
+            ServiceCode="AmazonECS",
+            Filters=[
+                _term_match("group", group_map[pricing_type]),
+                _term_match("location", region_name),
+            ],
+            MaxResults=5,
+        )
+        price_list = response.get("PriceList") or []
+        if not price_list:
+            raise PricingError(
+                f"No Fargate pricing found for {pricing_type} {architecture} in {region}"
+            )
+        product = json.loads(price_list[0])
+        terms = (product.get("terms") or {}).get("OnDemand")
+        if not terms:
+            raise PricingError("No OnDemand terms in Fargate pricing response")
+        price_dimensions = terms[_first_key(terms)]["priceDimensions"]
+        hourly_rate = parse_float(price_dimensions[_first_key(price_dimensions)]["pricePerUnit"]["USD"])
+        if hourly_rate <= 0:
+            raise PricingError("Invalid Fargate pricing: zero or negative rate")
+        logger.info(
+            "Fetched Fargate pricing from API %s",
+            {"pricingType": pricing_type, "region": region, "architecture": architecture,
+             "hourlyRate": hourly_rate},
+        )
+        return hourly_rate
+
+    @staticmethod
+    def _get_fargate_fallback_price(
+        pricing_type: FargatePricingType, region: str, architecture: FargateArchitecture
+    ) -> float:
+        """Embedded Fargate rates per hour (updated 2026-03)."""
+        is_arm = architecture == "arm64"
+        # ARM (Graviton2) is ~20% cheaper than x86.
+        fallback: dict[str, dict[str, float]] = {
+            "vcpu": {
+                "us-east-1": 0.03238 if is_arm else 0.04048,
+                "us-east-2": 0.03238 if is_arm else 0.04048,
+                "us-west-1": 0.03471 if is_arm else 0.04335,
+                "us-west-2": 0.03238 if is_arm else 0.04048,
+                "eu-west-1": 0.03565 if is_arm else 0.04452,
+                "eu-central-1": 0.03638 if is_arm else 0.04543,
+                "ap-southeast-1": 0.03638 if is_arm else 0.04543,
+                "ap-northeast-1": 0.03638 if is_arm else 0.04543,
+            },
+            "memory": {
+                "us-east-1": 0.003560 if is_arm else 0.004445,
+                "us-east-2": 0.003560 if is_arm else 0.004445,
+                "us-west-1": 0.003815 if is_arm else 0.004769,
+                "us-west-2": 0.003560 if is_arm else 0.004445,
+                "eu-west-1": 0.003920 if is_arm else 0.004899,
+                "eu-central-1": 0.003999 if is_arm else 0.004997,
+                "ap-southeast-1": 0.003999 if is_arm else 0.004997,
+                "ap-northeast-1": 0.003999 if is_arm else 0.004997,
+            },
+        }
+        table = fallback[pricing_type]
+        return table.get(region, table["us-east-1"])
+
+    # ------------------------------------------------------------------ Price List
+
+    def _fetch_price_from_api(self, service_code: str, instance_type: str, region: str) -> float:
+        aws_service_code = _SERVICE_CODES.get(service_code) or service_code
+        filters = self._build_pricing_filters(aws_service_code, instance_type, region)
+        response = self._pricing.get_products(
+            ServiceCode=aws_service_code, Filters=filters, MaxResults=10
+        )
+        price_list = response.get("PriceList") or []
+        if not price_list:
+            raise PricingError(f"No pricing data found for {instance_type} in {region}")
+        price = self._parse_pricing_data(price_list[0], service_code)
+        logger.info(
+            "Fetched pricing from API %s",
+            {"serviceCode": service_code, "instanceType": instance_type, "region": region,
+             "price": price},
+        )
+        return price
+
+    def _build_pricing_filters(
+        self, service_code: str, instance_type: str, region: str
+    ) -> list[dict[str, str]]:
+        region_name = self._get_region_name(region)
+        if service_code == "AmazonEC2":
+            return [
+                _term_match("instanceType", instance_type),
+                _term_match("location", region_name),
+                _term_match("operatingSystem", "Linux"),
+                _term_match("tenancy", "Shared"),
+                _term_match("capacitystatus", "Used"),
+                _term_match("preInstalledSw", "NA"),
+            ]
+        if service_code == "AmazonRDS":
+            # MySQL Single-AZ as baseline: close enough for cost estimation across engines.
+            return [
+                _term_match("instanceType", instance_type),
+                _term_match("location", region_name),
+                _term_match("databaseEngine", "MySQL"),
+                _term_match("deploymentOption", "Single-AZ"),
+                _term_match("licenseModel", "No license required"),
+            ]
+        return []
+
+    @staticmethod
+    def _parse_pricing_data(price_item: str, service_code: str) -> float:
+        """Hourly on-demand price of the first term and dimension, as monthly (730 h)."""
+        try:
+            product = json.loads(price_item)
+            terms = (product.get("terms") or {}).get("OnDemand")
+            if not terms:
+                raise PricingError("No OnDemand terms found")
+            term = terms[_first_key(terms)]
+            price_dimensions = term["priceDimensions"]
+            dimension = price_dimensions[_first_key(price_dimensions)]
+            price_per_unit = parse_float(dimension["pricePerUnit"]["USD"])
+            return price_per_unit * 730
+        except Exception as error:
+            logger.error("Error parsing pricing data: %r", error)
+            raise PricingError("Failed to parse pricing data") from error
+
+    # ------------------------------------------------------------------ spot history
+
+    def _fetch_spot_price_from_api(
+        self, instance_type: str, region: str, availability_zone: str | None
+    ) -> float:
+        """Median of the last 24 h of spot prices, as monthly (730 h)."""
+        ctx = current_scan_context()
+        ec2 = ctx.regional_client("ec2") if region == ctx.region else ctx.global_client("ec2", region)
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(hours=24)
+        params: dict[str, Any] = {
+            "InstanceTypes": [instance_type],
+            "ProductDescriptions": ["Linux/UNIX"],
+            "StartTime": start_time,
+            "EndTime": end_time,
+            "MaxResults": 500,
+        }
+        if availability_zone:
+            params["Filters"] = [{"Name": "availability-zone", "Values": [availability_zone]}]
+        response = ec2.describe_spot_price_history(**params)
+        spot_prices = response.get("SpotPriceHistory") or []
+        if not spot_prices:
+            raise PricingError(f"No spot price data found for {instance_type} in {region}")
+
+        prices = [parse_float(sp.get("SpotPrice") or "0") for sp in spot_prices]
+        prices = [p for p in prices if p > 0]
+        if not prices:
+            raise PricingError(f"No valid spot prices for {instance_type} in {region}")
+
+        prices.sort()
+        n = len(prices)
+        median_hourly = (prices[n // 2 - 1] + prices[n // 2]) / 2 if n % 2 == 0 else prices[n // 2]
+        monthly_price = median_hourly * 730
+        logger.info(
+            "Fetched spot pricing from API %s",
+            {"instanceType": instance_type, "region": region, "monthlyPrice": monthly_price},
+        )
+        return monthly_price
+
+    # ------------------------------------------------------------------ RI
+
+    def _fetch_ri_price_from_api(
+        self, instance_type: str, region: str, term: RITerm, payment_option: RIPaymentOption
+    ) -> float:
+        region_name = self._get_region_name(region)
+        term_years = 3 if term == "3yr" else 1
+        aws_payment_option = _RI_PAYMENT_OPTIONS[payment_option]
+        filters = [
+            _term_match("termType", "Reserved"),
+            _term_match("instanceType", instance_type),
+            _term_match("location", region_name),
+            _term_match("operatingSystem", "Linux"),
+            _term_match("tenancy", "Shared"),
+            _term_match("term", str(term_years)),
+            _term_match("purchaseOption", aws_payment_option),
+        ]
+        response = self._pricing.get_products(
+            ServiceCode="AmazonEC2", Filters=filters, MaxResults=10
+        )
+        price_list = response.get("PriceList") or []
+        if not price_list:
+            raise PricingError(
+                f"No RI pricing found for {instance_type} in {region} ({term}, {payment_option})"
+            )
+        monthly_price = self._parse_ri_pricing_data(price_list[0], term_years)
+        logger.info(
+            "Fetched RI pricing from API %s",
+            {"instanceType": instance_type, "region": region, "term": term,
+             "paymentOption": payment_option, "monthlyPrice": monthly_price},
+        )
+        return monthly_price
+
+    @staticmethod
+    def _parse_ri_pricing_data(price_item: str, term_years: int) -> float:
+        """Upfront spread over the term plus the hourly rate times 730, per month."""
+        product = json.loads(price_item)
+        terms = (product.get("terms") or {}).get("Reserved")
+        if terms is None:
+            raise PricingError("No Reserved terms found")
+
+        upfront_amount = 0.0
+        hourly_rate = 0.0
+        term = terms.get(next(iter(terms), None))
+        price_dimensions = (term or {}).get("priceDimensions") or {}
+        for dim in price_dimensions.values():
+            unit = (dim.get("unit") or "").lower()
+            price = parse_float((dim.get("pricePerUnit") or {}).get("USD") or "0")
+            if "upfront" in unit or unit == "quantity":
+                upfront_amount += price
+            elif "hr" in unit or unit == "hrs":
+                hourly_rate = price
+
+        monthly_upfront = upfront_amount / (term_years * 12) if term_years > 0 else 0
+        monthly_price = monthly_upfront + hourly_rate * 730
+        if monthly_price <= 0:
+            raise PricingError("Invalid RI pricing: zero or negative monthly cost")
+        return monthly_price
+
+    @staticmethod
+    def _get_ri_fallback_discount(term: RITerm, payment_option: RIPaymentOption) -> float:
+        """RI price as a share of on-demand when the API fails (see the RI recommender)."""
+        if term == "1yr":
+            if payment_option == "no-upfront":
+                return 0.58
+            if payment_option == "partial-upfront":
+                return 0.54
+            return 0.50  # all-upfront
+        if payment_option == "no-upfront":
+            return 0.45
+        if payment_option == "partial-upfront":
+            return 0.40
+        return 0.38  # all-upfront
+
+    @staticmethod
+    def _get_fallback_price(service_code: str, instance_type: str, region: str) -> float:
+        """Price from the embedded table: the region, else us-east-1, else 0."""
+        try:
+            service_key = _FALLBACK_SERVICE_KEYS.get(service_code)
+            if not service_key:
+                return 0
+            regions = REGIONS
+            region_price = (regions.get(region) or {}).get(service_key, {}).get(instance_type)
+            if region_price:
+                return float(region_price)
+            default_price = (regions.get("us-east-1") or {}).get(service_key, {}).get(instance_type)
+            if default_price:
+                logger.warning(
+                    "Using us-east-1 fallback pricing %s",
+                    {"serviceCode": service_code, "instanceType": instance_type,
+                     "requestedRegion": region},
+                )
+                return float(default_price)
+            logger.warning(
+                "No fallback pricing found %s",
+                {"serviceCode": service_code, "instanceType": instance_type, "region": region},
+            )
+            return 0
+        except Exception as error:
+            logger.error("Error loading fallback pricing: %r", error)
+            return 0
+
+    @staticmethod
+    def _get_region_name(region_code: str) -> str:
+        """Region code to the location name the Price List API filters on."""
+        return _REGION_NAMES.get(region_code) or region_code
+
+
+_instance: AWSPricingService | None = None
+_instance_lock = threading.Lock()
+
+
+def get_pricing_service() -> AWSPricingService:
+    """The shared service. Its client handle follows the current scan."""
+    global _instance
+    with _instance_lock:
+        if _instance is None:
+            _instance = AWSPricingService()
+        return _instance
