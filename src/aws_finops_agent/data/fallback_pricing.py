@@ -7,8 +7,8 @@ from __future__ import annotations
 
 from typing import Any
 
-LAST_UPDATED = "2025-11-14"
-VERSION = "1.0.0"
+LAST_UPDATED = "2026-03-01"
+VERSION = "1.1.0"
 
 # Region -> service key (ec2, rds, ebs, lambda, s3) -> instance type or price key -> USD.
 REGIONS: dict[str, dict[str, dict[str, float]]] = {
@@ -26,6 +26,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "t4g.small": 12.264,
             "t4g.medium": 24.528,
             "t4g.large": 49.056,
+            "t4g.xlarge": 98.112,
+            "t4g.2xlarge": 196.224,
             "m5.large": 70.08,
             "m5.xlarge": 140.16,
             "m5.2xlarge": 280.32,
@@ -34,24 +36,65 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "m6i.large": 69.35,
             "m6i.xlarge": 138.7,
             "m6i.2xlarge": 277.4,
+            "m6g.medium": 28.105,
+            "m6g.large": 56.21,
+            "m6g.xlarge": 112.42,
+            "m6g.2xlarge": 224.84,
+            "m7g.medium": 29.784,
+            "m7g.large": 59.568,
+            "m7g.xlarge": 119.136,
+            "m7g.2xlarge": 238.272,
+            "m7i.large": 73.584,
+            "m7i.xlarge": 147.168,
+            "m7i.2xlarge": 294.336,
             "c5.large": 62.05,
             "c5.xlarge": 124.1,
             "c5.2xlarge": 248.2,
             "c5.4xlarge": 496.4,
+            "c6g.medium": 24.82,
+            "c6g.large": 49.64,
+            "c6g.xlarge": 99.28,
+            "c6g.2xlarge": 198.56,
+            "c7g.medium": 26.463,
+            "c7g.large": 52.925,
+            "c7g.xlarge": 105.85,
+            "c7g.2xlarge": 211.7,
+            "c7i.large": 65.153,
+            "c7i.xlarge": 130.305,
+            "c7i.2xlarge": 260.61,
             "r5.large": 91.98,
             "r5.xlarge": 183.96,
             "r5.2xlarge": 367.92,
             "r5.4xlarge": 735.84,
+            "r6g.medium": 36.792,
+            "r6g.large": 73.584,
+            "r6g.xlarge": 147.168,
+            "r6g.2xlarge": 294.336,
+            "r7g.medium": 39.128,
+            "r7g.large": 78.256,
+            "r7g.xlarge": 156.512,
+            "r7g.2xlarge": 313.024,
+            "r7i.large": 96.579,
+            "r7i.xlarge": 193.158,
+            "r7i.2xlarge": 386.316,
         },
         "rds": {
             "db.t3.micro": 11.315,
             "db.t3.small": 22.63,
             "db.t3.medium": 45.26,
             "db.t3.large": 90.52,
+            "db.t4g.micro": 10.22,
+            "db.t4g.small": 20.44,
+            "db.t4g.medium": 40.88,
+            "db.t4g.large": 81.76,
             "db.m5.large": 131.4,
             "db.m5.xlarge": 262.8,
+            "db.m6g.large": 113.88,
+            "db.m6g.xlarge": 227.76,
             "db.r5.large": 175.2,
             "db.r5.xlarge": 350.4,
+            "db.r6g.large": 153.3,
+            "db.r6g.xlarge": 306.6,
         },
         "ebs": {
             "gp3": 0.08,
@@ -93,6 +136,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.xlarge": 183.96,
             "r5.2xlarge": 367.92,
         },
+        "ebs": {"gp3": 0.08, "gp2": 0.1, "io1": 0.125, "io2": 0.125, "st1": 0.045, "sc1": 0.015},
+        "s3": {"standard": 0.023, "standardIA": 0.0125, "intelligentTiering": 0.023, "oneZoneIA": 0.01, "glacier": 0.004, "glacierDeepArchive": 0.00099},
     },
     "us-west-1": {
         "ec2": {
@@ -108,6 +153,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.large": 102.56,
             "r5.xlarge": 205.12,
         },
+        "ebs": {"gp3": 0.096, "gp2": 0.12, "io1": 0.138, "io2": 0.138, "st1": 0.054, "sc1": 0.018},
+        "s3": {"standard": 0.026, "standardIA": 0.019, "intelligentTiering": 0.026, "oneZoneIA": 0.0152, "glacier": 0.0045, "glacierDeepArchive": 0.002},
     },
     "us-west-2": {
         "ec2": {
@@ -128,6 +175,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.xlarge": 183.96,
             "r5.2xlarge": 367.92,
         },
+        "ebs": {"gp3": 0.08, "gp2": 0.1, "io1": 0.125, "io2": 0.125, "st1": 0.045, "sc1": 0.015},
+        "s3": {"standard": 0.023, "standardIA": 0.0125, "intelligentTiering": 0.023, "oneZoneIA": 0.01, "glacier": 0.004, "glacierDeepArchive": 0.00099},
     },
     "eu-west-1": {
         "ec2": {
@@ -148,6 +197,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.xlarge": 197.82,
             "r5.2xlarge": 395.64,
         },
+        "ebs": {"gp3": 0.088, "gp2": 0.11, "io1": 0.138, "io2": 0.138, "st1": 0.05, "sc1": 0.0165},
+        "s3": {"standard": 0.023, "standardIA": 0.0125, "intelligentTiering": 0.023, "oneZoneIA": 0.01, "glacier": 0.004, "glacierDeepArchive": 0.00099},
     },
     "eu-central-1": {
         "ec2": {
@@ -163,6 +214,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.large": 102.56,
             "r5.xlarge": 205.12,
         },
+        "ebs": {"gp3": 0.0952, "gp2": 0.119, "io1": 0.149, "io2": 0.149, "st1": 0.054, "sc1": 0.018},
+        "s3": {"standard": 0.0245, "standardIA": 0.0135, "intelligentTiering": 0.0245, "oneZoneIA": 0.0108, "glacier": 0.0045, "glacierDeepArchive": 0.0018},
     },
     "ap-southeast-1": {
         "ec2": {
@@ -178,6 +231,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.large": 102.56,
             "r5.xlarge": 205.12,
         },
+        "ebs": {"gp3": 0.096, "gp2": 0.12, "io1": 0.138, "io2": 0.138, "st1": 0.054, "sc1": 0.018},
+        "s3": {"standard": 0.025, "standardIA": 0.0138, "intelligentTiering": 0.025, "oneZoneIA": 0.011, "glacier": 0.0045, "glacierDeepArchive": 0.002},
     },
     "ap-northeast-1": {
         "ec2": {
@@ -193,6 +248,8 @@ REGIONS: dict[str, dict[str, dict[str, float]]] = {
             "r5.large": 103.66,
             "r5.xlarge": 207.32,
         },
+        "ebs": {"gp3": 0.096, "gp2": 0.12, "io1": 0.142, "io2": 0.142, "st1": 0.054, "sc1": 0.018},
+        "s3": {"standard": 0.025, "standardIA": 0.0138, "intelligentTiering": 0.025, "oneZoneIA": 0.011, "glacier": 0.005, "glacierDeepArchive": 0.002},
     },
 }
 

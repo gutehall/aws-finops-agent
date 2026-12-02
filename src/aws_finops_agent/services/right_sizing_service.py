@@ -50,11 +50,7 @@ class InstanceTypeInfo:
     memory_gb: float
     network_performance: str
     cost_per_month: float
-
-
-def _same(value: float, size: str | float) -> bool:
-    """`===` between a number and `string | number`: a string never equals a number."""
-    return not isinstance(size, str) and value == size
+    instance_type: str = ""
 
 
 class RightSizingService:
@@ -65,23 +61,30 @@ class RightSizingService:
         available_sizes: list[InstanceTypeInfo],
         headroom_percent: float = 30,
     ) -> RightSizingRecommendation | None:
-        """Right-size on CPU and memory utilisation."""
-        required_cpu = metrics.max_cpu * (1 + headroom_percent / 100)
-        required_memory = metrics.max_memory * (1 + headroom_percent / 100)
-
-        current = next(
-            (
-                s
-                for s in available_sizes
-                if _same(s.v_cpus, current_size)
-                or _same(s.memory_gb, current_size)
-                or _same(s.cost_per_month, current_size)
-            ),
-            None,
-        )
+        """Right-size on CPU and memory utilisation percentages (0-100)."""
+        if isinstance(current_size, str):
+            current = next(
+                (s for s in available_sizes if s.instance_type == current_size),
+                None,
+            )
+        else:
+            current = next(
+                (
+                    s
+                    for s in available_sizes
+                    if s.v_cpus == current_size
+                    or s.memory_gb == current_size
+                    or s.cost_per_month == current_size
+                ),
+                None,
+            )
         if current is None:
             logger.warning("Current size %s not found in available sizes", js_str(current_size))
             return None
+
+        headroom_factor = 1 + headroom_percent / 100
+        required_cpu = current.v_cpus * (metrics.max_cpu / 100) * headroom_factor
+        required_memory = current.memory_gb * (metrics.max_memory / 100) * headroom_factor
 
         recommended = self._find_best_instance(
             required_cpu, required_memory, available_sizes, current
@@ -95,11 +98,15 @@ class RightSizingService:
         confidence = self._calculate_confidence(metrics, required_cpu, required_memory, recommended)
         risk_level = self._calculate_risk_level(metrics, current, recommended)
 
-        recommended_size: float = recommended.v_cpus
-        if not js_truthy(recommended_size):
-            recommended_size = recommended.memory_gb
-        if not js_truthy(recommended_size):
-            recommended_size = recommended.cost_per_month
+        recommended_size: str | float
+        if recommended.instance_type:
+            recommended_size = recommended.instance_type
+        else:
+            recommended_size = recommended.v_cpus
+            if not js_truthy(recommended_size):
+                recommended_size = recommended.memory_gb
+            if not js_truthy(recommended_size):
+                recommended_size = recommended.cost_per_month
 
         return RightSizingRecommendation(
             current_size=current_size,
@@ -123,9 +130,8 @@ class RightSizingService:
         cpu_based_nodes = math.ceil(current_node_count * (metrics.max_cpu / 100) * 1.3)
         memory_based_nodes = math.ceil(current_node_count * (metrics.max_memory / 100) * 1.3)
         node_cap: float = max_nodes if max_nodes else math.inf
-        recommended_nodes: float = max(
-            min_nodes, min(cpu_based_nodes, memory_based_nodes, node_cap)
-        )
+        needed_nodes = max(cpu_based_nodes, memory_based_nodes)
+        recommended_nodes: float = max(min_nodes, min(needed_nodes, node_cap))
 
         if recommended_nodes >= current_node_count:
             return None  # No downsizing opportunity
@@ -250,13 +256,17 @@ class RightSizingService:
         recommended: InstanceTypeInfo,
         savings_percentage: float,
     ) -> str:
+        curr_label = f"{current.instance_type} " if current.instance_type else ""
+        rec_label = f"{recommended.instance_type} (" if recommended.instance_type else ""
+        rec_close = ")" if recommended.instance_type else ""
         return (
-            f"Current instance ({js_str(current.v_cpus)} vCPU, {js_str(current.memory_gb)}GB) "
-            "is oversized. "
+            f"Current instance {curr_label}({js_str(current.v_cpus)} vCPU, "
+            f"{js_str(current.memory_gb)}GB) is oversized. "
             f"Average CPU: {to_fixed(metrics.avg_cpu, 1)}%, Max: {to_fixed(metrics.max_cpu, 1)}%. "
             f"Average Memory: {to_fixed(metrics.avg_memory, 1)}%, "
             f"Max: {to_fixed(metrics.max_memory, 1)}%. "
-            f"Recommended: {js_str(recommended.v_cpus)} vCPU, {js_str(recommended.memory_gb)}GB "
+            f"Recommended: {rec_label}{js_str(recommended.v_cpus)} vCPU, "
+            f"{js_str(recommended.memory_gb)}GB{rec_close} "
             "instance would save "
             f"${to_fixed(current.cost_per_month - recommended.cost_per_month, 2)}/month "
             f"({to_fixed(savings_percentage, 1)}% savings)."

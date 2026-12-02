@@ -78,8 +78,7 @@ def _get_recovery_points(vault_name: str) -> list[dict[str, Any]]:
         response = backup_client.list_recovery_points_by_backup_vault(**params)
         recovery_points.extend(response.get("RecoveryPoints") or [])
         next_token = response.get("NextToken")
-        # Limit to avoid excessive API calls
-        if not next_token or len(recovery_points) >= 1000:
+        if not next_token:
             break
     return recovery_points
 
@@ -97,7 +96,10 @@ def _get_backup_metrics(vault_name: str) -> BackupMetrics:
             Period=86400,
             Statistics=["Average"],
         )
-        datapoints = response.get("Datapoints") or []
+        datapoints = sorted(
+            response.get("Datapoints") or [],
+            key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+        )
         last = (datapoints[-1].get("Average") or 0) if datapoints else 0
         # Storage size would need additional API calls
         return BackupMetrics(storage_bytes=0, number_of_recovery_points=last)
@@ -127,8 +129,12 @@ def _analyze_backup_vault(
         if rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) > 90
     ]
     if len(old_points) > 10:
-        # AWS Backup charges for storage (similar to S3); ~$0.10 per recovery point/month
-        estimated_monthly_cost = len(old_points) * 0.10
+        # AWS Backup warm storage is ~$0.05/GB-month; fall back to $0.10/point if sizes absent.
+        old_bytes = sum(rp.get("BackupSizeInBytes") or 0 for rp in old_points)
+        if old_bytes > 0:
+            estimated_monthly_cost = (old_bytes / (1024 * 1024 * 1024)) * 0.05
+        else:
+            estimated_monthly_cost = len(old_points) * 0.10
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=name,
@@ -159,10 +165,12 @@ def _analyze_backup_vault(
         if rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) < 30
     ]
     if recovery_points and not recent_points:
-        # As in the TypeScript analyzer, the first listed point stands for the last backup.
-        first_created = recovery_points[0].get("CreationDate")
+        creation_dates = [
+            rp["CreationDate"] for rp in recovery_points if rp.get("CreationDate") is not None
+        ]
+        latest_created = max(creation_dates) if creation_dates else None
         last_backup_days = (
-            math.floor(_age_in_days(now, first_created)) if first_created else 0
+            math.floor(_age_in_days(now, latest_created)) if latest_created else 0
         )
         recommendations.append(
             OptimizationRecommendation(

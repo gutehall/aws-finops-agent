@@ -40,7 +40,12 @@ def analyze_mq_brokers() -> list[OptimizationRecommendation]:
                 continue
             try:
                 details = _get_broker_details(broker_id)
-                metrics = _get_mq_metrics(broker_id)
+                broker_name = (
+                    (details or {}).get("BrokerName")
+                    or broker.get("BrokerName")
+                    or broker_id
+                )
+                metrics = _get_mq_metrics(broker_name)
                 recommendations.extend(_analyze_mq_broker(details, metrics))
             except Exception:
                 logger.exception("Error analyzing MQ broker %s", broker_id)
@@ -76,7 +81,7 @@ def _get_broker_details(broker_id: str) -> dict[str, Any] | None:
         return None
 
 
-def _get_mq_metrics(broker_id: str) -> MqMetrics:
+def _get_mq_metrics(broker_name: str) -> MqMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
 
@@ -84,7 +89,7 @@ def _get_mq_metrics(broker_id: str) -> MqMetrics:
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/AmazonMQ",
             MetricName=metric_name,
-            Dimensions=[{"Name": "Broker", "Value": broker_id}],
+            Dimensions=[{"Name": "Broker", "Value": broker_name}],
             StartTime=start_time,
             EndTime=end_time,
             Period=3600,
@@ -106,7 +111,7 @@ def _get_mq_metrics(broker_id: str) -> MqMetrics:
             ),
         )
     except Exception:
-        logger.warning("Could not fetch MQ metrics for %s", broker_id)
+        logger.warning("Could not fetch MQ metrics for %s", broker_name)
         return MqMetrics(0, 0, 0)
 
 
@@ -140,9 +145,9 @@ def _analyze_mq_broker(
             )
         )
 
-    # Check for right-sizing opportunity
+    # Check for right-sizing opportunity (metrics span 7 days)
     instance_type = broker.get("HostInstanceType") or ""
-    messages_per_day = metrics.messages_in / 14  # Average per day
+    messages_per_day = metrics.messages_in / 7  # Average per day
 
     if "m5.large" in instance_type and messages_per_day < 10000:
         recommendations.append(

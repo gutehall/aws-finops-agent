@@ -87,20 +87,39 @@ def analyze_fargate_tasks() -> list[OptimizationRecommendation]:
 
 def _get_all_fargate_tasks() -> list[dict[str, Any]]:
     tasks: list[dict[str, Any]] = []
-    clusters_response = ecs_client.list_clusters(maxResults=100)
-    cluster_arns = clusters_response.get("clusterArns")
-    if cluster_arns is None:
-        return tasks
+    cluster_arns: list[str] = []
+    cluster_token: str | None = None
+    while True:
+        cluster_params: dict[str, Any] = {"maxResults": 100}
+        if cluster_token:
+            cluster_params["nextToken"] = cluster_token
+        clusters_response = ecs_client.list_clusters(**cluster_params)
+        cluster_arns.extend(clusters_response.get("clusterArns") or [])
+        cluster_token = clusters_response.get("nextToken")
+        if not cluster_token:
+            break
 
     for cluster_arn in cluster_arns:
         try:
-            tasks_response = ecs_client.list_tasks(
-                cluster=cluster_arn, launchType="FARGATE", maxResults=100
-            )
-            task_arns = tasks_response.get("taskArns") or []
-            if task_arns:
+            task_arns: list[str] = []
+            task_token: str | None = None
+            while True:
+                task_params: dict[str, Any] = {
+                    "cluster": cluster_arn,
+                    "launchType": "FARGATE",
+                    "maxResults": 100,
+                }
+                if task_token:
+                    task_params["nextToken"] = task_token
+                tasks_response = ecs_client.list_tasks(**task_params)
+                task_arns.extend(tasks_response.get("taskArns") or [])
+                task_token = tasks_response.get("nextToken")
+                if not task_token:
+                    break
+            for start in range(0, len(task_arns), 100):
+                batch = task_arns[start : start + 100]
                 described = ecs_client.describe_tasks(
-                    cluster=cluster_arn, tasks=task_arns, include=["TAGS"]
+                    cluster=cluster_arn, tasks=batch, include=["TAGS"]
                 )
                 tasks.extend(described.get("tasks") or [])
         except Exception:
@@ -131,11 +150,14 @@ def _analyze_fargate_task(task: dict[str, Any]) -> OptimizationRecommendation | 
     if not task_id or not cluster_name:
         return None
 
+    group = task.get("group") or ""
+    service_name = group.removeprefix("service:") if group.startswith("service:") else None
+
     cpu_metrics = _get_fargate_task_metrics(
-        cluster_name, task_id, "CPUUtilization", start_time, end_time
+        cluster_name, service_name, task_id, "CPUUtilization", start_time, end_time
     )
     memory_metrics = _get_fargate_task_metrics(
-        cluster_name, task_id, "MemoryUtilization", start_time, end_time
+        cluster_name, service_name, task_id, "MemoryUtilization", start_time, end_time
     )
 
     return _generate_fargate_recommendation(
@@ -162,17 +184,21 @@ def _get_task_definition(task_definition_arn: str) -> dict[str, Any] | None:
 
 
 def _get_fargate_task_metrics(
-    cluster_name: str, task_id: str, metric_name: str, start_time: datetime, end_time: datetime
+    cluster_name: str,
+    service_name: str | None,
+    task_id: str,
+    metric_name: str,
+    start_time: datetime,
+    end_time: datetime,
 ) -> list[dict[str, Any]]:
+    dimensions = [{"Name": "ClusterName", "Value": cluster_name}]
+    if service_name:
+        dimensions.insert(0, {"Name": "ServiceName", "Value": service_name})
     try:
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/ECS",
             MetricName=metric_name,
-            # As in the TypeScript analyzer: the service dimension carries the cluster name.
-            Dimensions=[
-                {"Name": "ServiceName", "Value": cluster_name},
-                {"Name": "ClusterName", "Value": cluster_name},
-            ],
+            Dimensions=dimensions,
             StartTime=start_time,
             EndTime=end_time,
             Period=3600,  # 1 hour
@@ -298,7 +324,7 @@ def _generate_fargate_recommendation(
         if action_type == "TERMINATE"
         else (recommended_cpu / 1024) * vcpu_price + recommended_memory_gb * memory_price
     )
-    monthly_savings = (current_hourly - recommended_hourly) * 24 * 30
+    monthly_savings = (current_hourly - recommended_hourly) * 730
     if monthly_savings <= 0:
         return None
 

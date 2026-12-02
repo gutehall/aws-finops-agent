@@ -252,10 +252,28 @@ def _get_all_kinesis_streams() -> list[dict[str, Any]]:
         list_response = kinesis_client.list_streams(**params)
         for stream_name in list_response.get("StreamNames") or []:
             try:
-                description = kinesis_client.describe_stream(StreamName=stream_name).get(
-                    "StreamDescription"
-                )
-                if description:
+                description: dict[str, Any] | None = None
+                all_shards: list[dict[str, Any]] = []
+                start_shard_id: str | None = None
+                while True:
+                    desc_params: dict[str, Any] = {"StreamName": stream_name}
+                    if start_shard_id:
+                        desc_params["ExclusiveStartShardId"] = start_shard_id
+                    page = kinesis_client.describe_stream(**desc_params).get("StreamDescription")
+                    if not page:
+                        break
+                    if description is None:
+                        description = dict(page)
+                    page_shards = list(page.get("Shards") or [])
+                    all_shards.extend(page_shards)
+                    if not page.get("HasMoreShards") or not page_shards:
+                        break
+                    last_shard_id = page_shards[-1].get("ShardId")
+                    if not last_shard_id or last_shard_id == start_shard_id:
+                        break
+                    start_shard_id = last_shard_id
+                if description is not None:
+                    description["Shards"] = all_shards
                     streams.append(description)
             except Exception:
                 logger.warning("Could not describe Kinesis stream %s", stream_name)

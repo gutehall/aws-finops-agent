@@ -71,17 +71,29 @@ def _get_domain_cost(instance_type: str, instance_count: int, region: str) -> Pr
     return legacy_price(INSTANCE_FAMILY_PRICING.get(family, 100) * instance_count)
 
 
+def _account_id_from_arn(arn: str | None) -> str:
+    if not arn:
+        return ""
+    parts = arn.split(":")
+    return parts[4] if len(parts) >= 5 else ""
+
+
 def _get_cw_metric(
-    domain_name: str, metric_name: str, start_time: datetime, end_time: datetime
+    domain_name: str,
+    metric_name: str,
+    start_time: datetime,
+    end_time: datetime,
+    client_id: str = "",
 ) -> list[dict[str, Any]]:
+    resolved_client_id = client_id or os.environ.get("AWS_ACCOUNT_ID", "")
+    dimensions = [{"Name": "DomainName", "Value": domain_name}]
+    if resolved_client_id:
+        dimensions.append({"Name": "ClientId", "Value": resolved_client_id})
     try:
         res = cw_client.get_metric_statistics(
             Namespace="AWS/ES",
             MetricName=metric_name,
-            Dimensions=[
-                {"Name": "DomainName", "Value": domain_name},
-                {"Name": "ClientId", "Value": os.environ.get("AWS_ACCOUNT_ID", "")},
-            ],
+            Dimensions=dimensions,
             StartTime=start_time,
             EndTime=end_time,
             Period=3600,
@@ -147,13 +159,20 @@ class OpenSearchAnalyzer:
             cost = cost_quote.price
             total_cost += cost
 
+            client_id = _account_id_from_arn(domain.get("ARN"))
             end_time = datetime.now(timezone.utc)
             window_start = end_time - timedelta(days=14)
 
-            cpu = _get_cw_metric(domain_name, "CPUUtilization", window_start, end_time)
-            jvm = _get_cw_metric(domain_name, "JVMMemoryPressure", window_start, end_time)
-            search_rate = _get_cw_metric(domain_name, "SearchRate", window_start, end_time)
-            indexing_rate = _get_cw_metric(domain_name, "IndexingRate", window_start, end_time)
+            cpu = _get_cw_metric(domain_name, "CPUUtilization", window_start, end_time, client_id)
+            jvm = _get_cw_metric(
+                domain_name, "JVMMemoryPressure", window_start, end_time, client_id
+            )
+            search_rate = _get_cw_metric(
+                domain_name, "SearchRate", window_start, end_time, client_id
+            )
+            indexing_rate = _get_cw_metric(
+                domain_name, "IndexingRate", window_start, end_time, client_id
+            )
 
             avg_cpu = _avg(cpu)
             avg_jvm = _avg(jvm)

@@ -46,12 +46,12 @@ def test_compute_returns_none_for_unknown_or_already_cheapest():
 
 def test_cluster_downsizes_with_30_percent_headroom():
     rec = RightSizingService().right_size_cluster(10, metrics(max_cpu=30.0, max_memory=20.0), 50)
-    # ceil(10 * 0.3 * 1.3) = 4, ceil(10 * 0.2 * 1.3) = 3 -> 3 nodes.
+    # ceil(10 * 0.3 * 1.3) = 4, ceil(10 * 0.2 * 1.3) = 3 -> max(4, 3) = 4 nodes.
     assert rec is not None
-    assert (rec.recommended_size, rec.estimated_savings) == (3, 350)
+    assert (rec.recommended_size, rec.estimated_savings) == (4, 300)
     assert rec.confidence == "LOW" and rec.risk_level == "HIGH"
     assert rec.reasoning.startswith("Cluster is oversized with 10 nodes. ")
-    assert "Right-sizing to 3 nodes would save 70.0% while maintaining" in rec.reasoning
+    assert "Right-sizing to 4 nodes would save 60.0% while maintaining" in rec.reasoning
 
 
 def test_cluster_skips_small_savings_and_respects_bounds():

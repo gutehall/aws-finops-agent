@@ -6,7 +6,6 @@ Analyzes RDS instances for unused, under-utilized and over-utilized instance cla
 from __future__ import annotations
 
 import logging
-import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -30,25 +29,76 @@ cloudwatch_client = regional_client("cloudwatch")
 # Legacy RDS pricing (single-AZ hourly rates) - eu-west-1 MySQL/PostgreSQL, updated 2026-03
 # Multi-AZ instances cost 2x the single-AZ rate; apply the multi-AZ multiplier at call sites.
 RDS_PRICING_LEGACY: dict[str, dict[str, float]] = {
-    "db.t3.micro": {"compute": 0.020, "storage": 0.131},
-    "db.t3.small": {"compute": 0.040, "storage": 0.131},
-    "db.t3.medium": {"compute": 0.080, "storage": 0.131},
-    "db.t3.large": {"compute": 0.160, "storage": 0.131},
-    "db.t3.xlarge": {"compute": 0.320, "storage": 0.131},
-    "db.m5.large": {"compute": 0.214, "storage": 0.131},
-    "db.m5.xlarge": {"compute": 0.428, "storage": 0.131},
-    "db.m5.2xlarge": {"compute": 0.856, "storage": 0.131},
-    "db.r5.large": {"compute": 0.300, "storage": 0.131},
-    "db.r5.xlarge": {"compute": 0.600, "storage": 0.131},
+    "db.t3.micro": {"compute": 0.020, "storage": 0.115},
+    "db.t3.small": {"compute": 0.040, "storage": 0.115},
+    "db.t3.medium": {"compute": 0.080, "storage": 0.115},
+    "db.t3.large": {"compute": 0.160, "storage": 0.115},
+    "db.t3.xlarge": {"compute": 0.320, "storage": 0.115},
+    "db.t4g.micro": {"compute": 0.016, "storage": 0.115},
+    "db.t4g.small": {"compute": 0.032, "storage": 0.115},
+    "db.t4g.medium": {"compute": 0.065, "storage": 0.115},
+    "db.t4g.large": {"compute": 0.129, "storage": 0.115},
+    "db.m5.large": {"compute": 0.214, "storage": 0.115},
+    "db.m5.xlarge": {"compute": 0.428, "storage": 0.115},
+    "db.m5.2xlarge": {"compute": 0.856, "storage": 0.115},
+    "db.m6g.large": {"compute": 0.171, "storage": 0.115},
+    "db.m6g.xlarge": {"compute": 0.342, "storage": 0.115},
+    "db.m6i.large": {"compute": 0.192, "storage": 0.115},
+    "db.m6i.xlarge": {"compute": 0.384, "storage": 0.115},
+    "db.r5.large": {"compute": 0.300, "storage": 0.115},
+    "db.r5.xlarge": {"compute": 0.600, "storage": 0.115},
+    "db.r6g.large": {"compute": 0.240, "storage": 0.115},
+    "db.r6g.xlarge": {"compute": 0.480, "storage": 0.115},
 }
 
-# RDS GP2 storage pricing per GB/month (eu-west-1)
-STORAGE_PRICE_PER_GB = 0.131
+# RDS storage pricing per GB/month (Single-AZ; Multi-AZ doubles storage cost)
+RDS_STORAGE_PRICE_PER_GB: dict[str, float] = {
+    "gp2": 0.115,
+    "gp3": 0.115,
+    "io1": 0.125,
+    "io2": 0.125,
+    "standard": 0.10,
+}
+STORAGE_PRICE_PER_GB = 0.115
+
+_FAMILY_BASE_HOURLY: dict[str, float] = {
+    "db.t3": 0.080,
+    "db.t4g": 0.065,
+    "db.m5": 0.214,
+    "db.m6g": 0.171,
+    "db.m6i": 0.192,
+    "db.m7g": 0.180,
+    "db.r5": 0.300,
+    "db.r6g": 0.240,
+    "db.r6i": 0.265,
+    "db.r7g": 0.255,
+}
+_SIZE_MULTIPLIER: dict[str, float] = {
+    "micro": 0.125,
+    "small": 0.25,
+    "medium": 0.5,
+    "large": 1.0,
+    "xlarge": 2.0,
+    "2xlarge": 4.0,
+    "4xlarge": 8.0,
+    "8xlarge": 16.0,
+    "12xlarge": 24.0,
+    "16xlarge": 32.0,
+}
 
 
 def _legacy_monthly(instance_class: str, multiplier: int) -> PriceQuote:
     legacy = RDS_PRICING_LEGACY.get(instance_class)
-    return legacy_price(legacy["compute"] * 730 * multiplier if legacy else 0)
+    if legacy is not None:
+        return legacy_price(legacy["compute"] * 730 * multiplier)
+    parts = instance_class.split(".")
+    if len(parts) == 3:
+        family = f"{parts[0]}.{parts[1]}"
+        size = parts[2]
+        base = _FAMILY_BASE_HOURLY.get(family)
+        if base is not None:
+            return legacy_price(base * _SIZE_MULTIPLIER.get(size, 1.0) * 730 * multiplier)
+    return legacy_price(0)
 
 
 def _get_rds_instance_price(instance_class: str, region: str, multi_az: bool = False) -> PriceQuote:
@@ -115,9 +165,16 @@ def _analyze_rds_instance(instance: dict[str, Any]) -> OptimizationRecommendatio
     if not instance_id or not instance_class:
         return None
 
+    # Aurora and DocumentDB instances share DescribeDBInstances; their clusters are analyzed
+    # by database_analyzer and documentdb_analyzer so skip them here to avoid double-counting.
+    engine = (instance.get("Engine") or "").lower()
+    if engine.startswith("aurora") or engine == "docdb" or engine == "neptune":
+        return None
+
     # Skip instances with exclusion tags
-    tags: list[dict[str, Any]] = instance.get("TagList") or []
-    record_identity(id=instance_id, tags=tags)
+    raw_tags = instance.get("TagList")
+    tags: list[dict[str, Any]] = raw_tags or []
+    record_identity(id=instance_id, tags=raw_tags)
     if is_excluded(tag_map(tags)):
         logger.info("Skipping RDS instance %s - has exclusion tag", instance_id)
         return None
@@ -127,9 +184,6 @@ def _analyze_rds_instance(instance: dict[str, Any]) -> OptimizationRecommendatio
 
     cpu_metrics = _get_rds_metrics(instance_id, "CPUUtilization", start_time, end_time)
     connection_metrics = _get_rds_metrics(instance_id, "DatabaseConnections", start_time, end_time)
-    # ReadIOPS and WriteIOPS are fetched but, as in the TypeScript analyzer, not used.
-    _get_rds_metrics(instance_id, "ReadIOPS", start_time, end_time)
-    _get_rds_metrics(instance_id, "WriteIOPS", start_time, end_time)
 
     multi_az = instance.get("MultiAZ")
     return _generate_rds_recommendation(
@@ -138,12 +192,13 @@ def _analyze_rds_instance(instance: dict[str, Any]) -> OptimizationRecommendatio
         instance.get("Engine") or "unknown",
         instance.get("AllocatedStorage") or 0,
         avg_cpu=_calculate_average(cpu_metrics),
-        # Math.max() of an empty list is -Infinity.
-        max_cpu=max((m.get("Average") or 0 for m in cpu_metrics), default=-math.inf),
+        max_cpu=max((m.get("Average") or 0 for m in cpu_metrics), default=0.0),
         avg_connections=_calculate_average(connection_metrics),
         status=instance.get("DBInstanceStatus") or "unknown",
         multi_az=False if multi_az is None else bool(multi_az),
         tags=tags,
+        storage_type=instance.get("StorageType") or "gp2",
+        iops=instance.get("Iops") or 0,
     )
 
 
@@ -180,6 +235,8 @@ def _generate_rds_recommendation(
     status: str,
     multi_az: bool,
     tags: list[dict[str, Any]],
+    storage_type: str = "gp2",
+    iops: int = 0,
 ) -> OptimizationRecommendation | None:
     region = scan_region()
 
@@ -230,7 +287,7 @@ def _generate_rds_recommendation(
     if recommended_class == current_class and action_type != "TERMINATE":
         return None  # No recommendation needed
 
-    # Multi-AZ doubles compute
+    # Multi-AZ doubles both compute and storage costs
     current_quote = _get_rds_instance_price(current_class, region, multi_az)
     recommended_quote = (
         None
@@ -239,9 +296,14 @@ def _generate_rds_recommendation(
     )
     recommended_compute_cost = recommended_quote.price if recommended_quote else 0
 
-    current_monthly_cost = current_quote.price + STORAGE_PRICE_PER_GB * storage_gb
+    storage_rate = RDS_STORAGE_PRICE_PER_GB.get(storage_type, STORAGE_PRICE_PER_GB)
+    storage_multiplier = 2 if multi_az else 1
+    iops_monthly = (iops * 0.10 * storage_multiplier) if storage_type in ("io1", "io2") else 0.0
+    monthly_storage_cost = storage_rate * storage_gb * storage_multiplier + iops_monthly
+
+    current_monthly_cost = current_quote.price + monthly_storage_cost
     recommended_monthly_cost = recommended_compute_cost + (
-        0 if action_type == "TERMINATE" else STORAGE_PRICE_PER_GB * storage_gb
+        0 if action_type == "TERMINATE" else monthly_storage_cost
     )
     monthly_savings = current_monthly_cost - recommended_monthly_cost
 

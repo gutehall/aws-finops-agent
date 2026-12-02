@@ -146,7 +146,7 @@ def test_analytics_reports_a_waiting_emr_cluster_and_an_unused_kinesis_stream(ct
 
 def test_cloudwatch_reports_custom_metrics_and_an_unused_log_group(ctx, stubs):
     cw, logs = ctx.regional_client("cloudwatch"), ctx.regional_client("logs")
-    stubs.ok(cw, "list_metrics", {"Metrics": [{"Namespace": f"App/{i}"} for i in range(101)] + [
+    stubs.ok(cw, "list_metrics", {"Metrics": [{"Namespace": f"App/{i}"} for i in range(10_005)] + [
         {"Namespace": "AWS/EC2"},
     ]})
     stubs.ok(cw, "describe_alarms", {"MetricAlarms": []}, {"MaxRecords": 100})
@@ -159,8 +159,8 @@ def test_cloudwatch_reports_custom_metrics_and_an_unused_log_group(ctx, stubs):
 
     stubs.assert_done()
     assert metrics.resource_id == "CloudWatch Custom Metrics"
-    assert metrics.estimated_monthly_savings == pytest.approx(0.3)
-    assert metrics.reasoning.startswith("High number of custom metrics (101).")
+    assert metrics.estimated_monthly_savings == pytest.approx(0.5)
+    assert metrics.reasoning.startswith("High number of custom metrics (10005).")
     assert (log_group.resource_id, log_group.action_type) == ("/app", "TERMINATE")
 
 
@@ -168,7 +168,7 @@ def test_cloudwatch_reports_custom_metrics_and_an_unused_log_group(ctx, stubs):
 
 
 def test_cloudtrail_reports_data_events_logs_volume_and_a_non_org_trail(ctx, stubs):
-    trail_api, cw = ctx.regional_client("cloudtrail"), ctx.regional_client("cloudwatch")
+    trail_api = ctx.regional_client("cloudtrail")
     arn = "arn:aws:cloudtrail:eu-west-1:1:trail/main"
     stubs.ok(trail_api, "list_trails", {"Trails": [{"TrailARN": arn, "Name": "main"}]})
     stubs.ok(trail_api, "get_trail", {"Trail": {
@@ -176,17 +176,15 @@ def test_cloudtrail_reports_data_events_logs_volume_and_a_non_org_trail(ctx, stu
         "CloudWatchLogsLogGroupArn": "arn:logs", "IsMultiRegionTrail": True,
         "IsOrganizationTrail": False,
     }}, {"Name": "main"})
-    sums(stubs, cw, 3_000_000, 3_000_000)
-    sums(stubs, cw, 2_000_000)
 
     with scan_scope(ctx):
         data, logs, org = analyze_cloudtrail()
 
     stubs.assert_done()
-    assert data.estimated_monthly_savings == pytest.approx(2_000_000 / 100000 * 0.10 * 4.3 * 0.3)
-    assert "(2,000,000 events in 7 days)" in data.reasoning
-    assert logs.estimated_monthly_savings == pytest.approx(6_000_000 * 0.000001 * 0.5 * 4.3 * 0.2)
-    assert "(6,000,000 events in 7 days)" in logs.reasoning
+    assert (data.estimated_monthly_savings, data.confidence) == (0, "LOW")
+    assert "custom event selectors" in data.reasoning
+    assert (logs.estimated_monthly_savings, logs.confidence) == (0, "LOW")
+    assert "CloudWatch Logs" in logs.reasoning
     assert (org.estimated_monthly_savings, org.confidence) == (0, "LOW")
 
 
@@ -329,6 +327,7 @@ def test_kms_reports_rotation_and_an_unaliased_customer_key(ctx, stubs):
     stubs.ok(kms, "list_aliases", {"Aliases": [
         {"AliasName": "alias/aws/s3", "TargetKeyId": "k1"},
     ]}, {"Limit": 100})
+    stubs.ok(kms, "get_key_rotation_status", {"KeyRotationEnabled": False}, {"KeyId": "k1"})
 
     with scan_scope(ctx):
         rotation, unaliased = analyze_kms()
@@ -336,9 +335,10 @@ def test_kms_reports_rotation_and_an_unaliased_customer_key(ctx, stubs):
     stubs.assert_done()
     assert (rotation.resource_id, rotation.estimated_monthly_savings) == (KEY_ARN, 0)
     assert rotation.current_configuration == {"keyRotationEnabled": False}
-    assert (unaliased.estimated_monthly_savings, unaliased.confidence) == (1, "LOW")
+    assert (unaliased.estimated_monthly_savings, unaliased.confidence) == (0, "LOW")
     assert unaliased.reasoning == (
-        "KMS key k1 has no aliases. Verify it is still in use; unused keys cost $1/month."
+        "KMS key k1 has no aliases. Verify via CloudTrail whether it is still in use "
+        "(unused CMKs cost $1/month)."
     )
 
 
@@ -347,9 +347,10 @@ def test_kms_reports_rotation_and_an_unaliased_customer_key(ctx, stubs):
 
 def test_waf_reports_no_blocks_and_many_rules(ctx, stubs):
     waf, cw = ctx.regional_client("wafv2"), ctx.regional_client("cloudwatch")
+    global_waf = ctx.global_client("wafv2")
     stubs.ok(waf, "list_web_acls", {"WebACLs": [{"Id": "a1", "Name": "web", "ARN": ACL_ARN}]},
              {"Scope": "REGIONAL", "Limit": 100})
-    stubs.error(waf, "list_web_acls")  # CLOUDFRONT outside us-east-1: skipped
+    stubs.ok(global_waf, "list_web_acls", {"WebACLs": []}, {"Scope": "CLOUDFRONT", "Limit": 100})
     stubs.ok(waf, "get_web_acl", {"WebACL": {
         "Id": "a1", "Name": "web", "ARN": ACL_ARN,
         "Rules": [{"Name": f"r{n}", "Priority": n} for n in range(12)],
@@ -489,13 +490,18 @@ def test_workspaces_reports_a_stopped_workspace(ctx, stubs):
     ]})
 
     with scan_scope(ctx):
-        [rec] = analyze_workspaces()
+        stopped, always_on = analyze_workspaces()
 
     stubs.assert_done()
-    assert (rec.resource_id, rec.estimated_monthly_savings) == ("ws-1", 0)
-    assert rec.reasoning == (
+    assert (stopped.resource_id, stopped.estimated_monthly_savings) == ("ws-1", 0)
+    assert stopped.reasoning == (
         "WorkSpace ws-1 is STOPPED. Consider terminating if permanently unused."
     )
+    assert (always_on.resource_id, always_on.action_type) == ("ws-1", "RESIZE")
+    assert always_on.current_configuration == {
+        "runningMode": "ALWAYS_ON",
+        "computeType": "PERFORMANCE",
+    }
 
 
 # ---------------------------------------------------------------- Transfer

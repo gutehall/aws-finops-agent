@@ -45,7 +45,8 @@ NODE_FAMILY_PRICING: dict[str, float] = {
     "cache.r7g": 68,
 }
 
-REDIS_TO_VALKEY_SAVINGS_PCT = 0.5
+# AWS lists Valkey node-based pricing at 20% less than Redis OSS (serverless ~33%)
+REDIS_TO_VALKEY_SAVINGS_PCT = 0.20
 
 # NetworkBytesIn threshold for idle detection: < 1000 bytes/hour average = effectively zero traffic
 IDLE_NETWORK_BYTES_THRESHOLD = 1000
@@ -214,7 +215,7 @@ class ElastiCacheAnalyzer:
                         resource_type="ElastiCache Cluster",
                         current_configuration=node_type,
                         recommended_configuration="Larger node in same family",
-                        estimated_monthly_savings=-cost * 0.5,  # negative = cost increase
+                        estimated_monthly_savings=0,  # Capacity upgrade (cost increase)
                         price_source=cost_quote.source,
                         confidence="medium",
                         reasoning=(
@@ -234,14 +235,14 @@ class ElastiCacheAnalyzer:
                         resource_type="ElastiCache Cluster",
                         current_configuration=f"Redis {engine_version} {node_type}",
                         recommended_configuration=(
-                            f"Valkey {node_type} (same spec, ~50% lower cost)"
+                            f"Valkey {node_type} (same spec, ~20% lower cost)"
                         ),
                         estimated_monthly_savings=cost * REDIS_TO_VALKEY_SAVINGS_PCT,
                         price_source=cost_quote.source,
                         confidence="medium",
                         reasoning=(
                             f"Redis {engine_version} cluster on {node_type}. Migrating to Valkey "
-                            "(same node type) reduces cost ~50%. Validate application "
+                            "(same node type) reduces cost ~20%. Validate application "
                             "compatibility before migrating."
                         ),
                     )
@@ -293,7 +294,7 @@ class ElastiCacheAnalyzer:
         return ServiceAnalysisResult(
             service_name=self.service_name,
             analyzed=True,
-            resource_count=len(clusters) + len(groups),
+            resource_count=len(clusters),
             total_monthly_cost=total_cost,
             recommendations=recommendations,
             waste_detected=waste,

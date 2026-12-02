@@ -55,15 +55,22 @@ def test_recommends_from_live_offerings_as_price_list():
                         "UsagePrice": 0.01,
                         "Duration": 31536000,
                         "OfferingClass": "standard",
+                        "OfferingType": "Partial Upfront",
                     },
-                    # A zero usage price is skipped, as in the TypeScript.
-                    {"ReservedInstancesOfferingId": "o-2", "FixedPrice": 900.0, "UsagePrice": 0.0},
+                    # All Upfront offerings have UsagePrice=0.0 and must NOT be skipped.
+                    {
+                        "ReservedInstancesOfferingId": "o-2",
+                        "FixedPrice": 900.0,
+                        "UsagePrice": 0.0,
+                        "Duration": 31536000,
+                        "OfferingClass": "standard",
+                        "OfferingType": "All Upfront",
+                    },
                 ]
             },
             {
                 "InstanceType": "m5.large",
                 "ProductDescription": "Linux/UNIX",
-                "OfferingType": "All Upfront",
                 "MaxResults": 100,
             },
         )
@@ -72,15 +79,15 @@ def test_recommends_from_live_offerings_as_price_list():
         )
 
     assert rec is not None
-    monthly = 1200 / 12 + 0.01 * 730
+    monthly = 900 / 12
     assert rec.estimated_monthly_cost == monthly
     assert rec.estimated_monthly_savings == 0.2 * 730 - monthly
     assert (rec.recommended_term, rec.recommended_ri_type, rec.recommended_payment_option) == (
         "1yr", "Standard", "all-upfront"
     )
     assert rec.price_source == "price-list"
-    assert rec.confidence == "LOW"  # minUtilization is min(values, 0), never above 70
-    assert rec.reasoning.startswith("Instance has consistent high utilization (avg 90.0%, min 0.0%). ")
+    assert rec.confidence == "HIGH"
+    assert rec.reasoning.startswith("Instance has consistent high utilization (avg 90.0%, min 90.0%). ")
 
 
 def test_estimates_options_as_legacy_table_when_offerings_fail():

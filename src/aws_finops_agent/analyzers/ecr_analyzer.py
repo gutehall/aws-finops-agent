@@ -211,10 +211,13 @@ def _get_estimated_repository_size(repository_name: str) -> float:
             Period=86400,
             Statistics=["Average"],
         )
-        datapoints = response.get("Datapoints") or []
+        datapoints = sorted(
+            response.get("Datapoints") or [],
+            key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+        )
         if not datapoints:
             return 0
-        # Use the last datapoint as the current size
+        # Use the newest datapoint as the current size
         return float(datapoints[-1].get("Average") or 0)
     except Exception:
         logger.warning("Could not fetch ECR StorageSizeBytes metrics for %s", repository_name)

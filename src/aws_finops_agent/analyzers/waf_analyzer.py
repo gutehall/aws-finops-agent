@@ -10,14 +10,21 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from aws_finops_agent.aws.scan_scope import regional_client, scan_region
+from aws_finops_agent.aws.scan_scope import (
+    current_scan_context,
+    global_client,
+    regional_client,
+    scan_region,
+)
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_str, to_fixed, to_locale_string
 
 logger = logging.getLogger(__name__)
 
 waf_client = regional_client("wafv2")
+waf_cloudfront_client = global_client("wafv2")
 cloudwatch_client = regional_client("cloudwatch")
+cloudwatch_cloudfront_client = global_client("cloudwatch")
 
 
 @dataclass
@@ -61,28 +68,37 @@ def analyze_waf() -> list[OptimizationRecommendation]:
 def _get_all_web_acls(scope: str) -> list[dict[str, Any]]:
     web_acls: list[dict[str, Any]] = []
     next_marker: str | None = None
+    use_global = scope == "CLOUDFRONT" and current_scan_context().region != "us-east-1"
     try:
         while True:
             params: dict[str, Any] = {"Scope": scope, "Limit": 100}
             if next_marker:
                 params["NextMarker"] = next_marker
-            response = waf_client.list_web_acls(**params)
+            response = (
+                waf_cloudfront_client.list_web_acls(**params)
+                if use_global
+                else waf_client.list_web_acls(**params)
+            )
             web_acls.extend(response.get("WebACLs") or [])
             next_marker = response.get("NextMarker")
             if not next_marker:
                 break
     except Exception:
-        # CloudFront scope requires us-east-1 region
         if scope == "CLOUDFRONT":
-            logger.warning("CloudFront WebACLs require us-east-1 region, skipping...")
+            logger.warning("Could not list CloudFront WebACLs in us-east-1, skipping...")
             return []
         raise
     return web_acls
 
 
 def _get_web_acl_details(acl_id: str, name: str, scope: str) -> dict[str, Any] | None:
+    use_global = scope == "CLOUDFRONT" and current_scan_context().region != "us-east-1"
     try:
-        response = waf_client.get_web_acl(Id=acl_id, Name=name, Scope=scope)
+        response = (
+            waf_cloudfront_client.get_web_acl(Id=acl_id, Name=name, Scope=scope)
+            if use_global
+            else waf_client.get_web_acl(Id=acl_id, Name=name, Scope=scope)
+        )
         web_acl: dict[str, Any] | None = response.get("WebACL") or None
         return web_acl
     except Exception:
@@ -93,19 +109,25 @@ def _get_web_acl_details(acl_id: str, name: str, scope: str) -> dict[str, Any] |
 def _get_waf_metrics(web_acl_name: str, scope: str) -> WafMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)  # 7 days
+    use_global = scope == "CLOUDFRONT" and current_scan_context().region != "us-east-1"
 
     def total(metric_name: str) -> float:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/WAFV2",
-            MetricName=metric_name,
-            Dimensions=[
+        params: dict[str, Any] = {
+            "Namespace": "AWS/WAFV2",
+            "MetricName": metric_name,
+            "Dimensions": [
                 {"Name": "WebACL", "Value": web_acl_name},
                 {"Name": "Region", "Value": "Global" if scope == "CLOUDFRONT" else scan_region()},
             ],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=86400,
-            Statistics=["Sum"],
+            "StartTime": start_time,
+            "EndTime": end_time,
+            "Period": 86400,
+            "Statistics": ["Sum"],
+        }
+        response = (
+            cloudwatch_cloudfront_client.get_metric_statistics(**params)
+            if use_global
+            else cloudwatch_client.get_metric_statistics(**params)
         )
         return sum(dp.get("Sum") or 0 for dp in response.get("Datapoints") or [])
 

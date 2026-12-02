@@ -25,9 +25,29 @@ class _SingleAccountCostExplorer:
         self._client = global_client("ce")
 
     def get_cost_and_usage(self, **params: Any) -> list[dict[str, Any]]:
-        result = dict(self._client.get_cost_and_usage(**params))
-        result["accountId"] = "current"
-        return [result]
+        merged_by_time: list[dict[str, Any]] = []
+        next_token: str | None = None
+        last_result: dict[str, Any] = {}
+        while True:
+            req = dict(params)
+            if next_token:
+                req["NextPageToken"] = next_token
+            page = dict(self._client.get_cost_and_usage(**req))
+            last_result = page
+            for period_entry in page.get("ResultsByTime") or []:
+                groups = list(period_entry.get("Groups") or [])
+                if merged_by_time and merged_by_time[-1].get("TimePeriod") == period_entry.get(
+                    "TimePeriod"
+                ):
+                    merged_by_time[-1].setdefault("Groups", []).extend(groups)
+                else:
+                    merged_by_time.append(dict(period_entry, Groups=groups))
+            next_token = page.get("NextPageToken")
+            if not next_token:
+                break
+        last_result["ResultsByTime"] = merged_by_time
+        last_result["accountId"] = "current"
+        return [last_result]
 
 
 @dataclass
@@ -88,13 +108,11 @@ def is_data_transfer_usage_type(key: Any) -> bool:
     lower = key.lower()
     if any(k in lower for k in DATA_TRANSFER_KEYWORDS):
         return True
-    # Broader fallback: single words common in data transfer usage types.
+    # Narrow fallback: genuine data-transfer terms only (avoid matching generic "region"/"zone"/"data").
     return (
         "transfer" in lower
         or "bytes" in lower
         or ("data" in lower and ("out" in lower or "in" in lower))
-        or "region" in lower
-        or "zone" in lower
         or "internet" in lower
         or "nat" in lower
         or "cloudfront" in lower
@@ -149,6 +167,7 @@ def _first_groups(result: dict[str, Any]) -> list[dict[str, Any]]:
 
 class DataTransferOptimizationService:
     def __init__(self, region: str | None = None) -> None:
+        self._region = region
         self._cost_explorer = _SingleAccountCostExplorer()
 
     def get_data_transfer_cost_breakdown(
@@ -157,10 +176,16 @@ class DataTransferOptimizationService:
         """Data transfer cost breakdown for the last full month.
 
         With `account_id` only that account's data (`self` matches the profile's own
-        account); otherwise every result is aggregated.
+        account); otherwise every result is aggregated. When initialized with `region`,
+        scopes Cost Explorer results to that region.
         """
         period = last_month_time_period(now)
         time_period = {"Start": period["start"], "End": period["end"]}
+        region_filter: dict[str, Any] = (
+            {"Filter": {"Dimensions": {"Key": "REGION", "Values": [self._region]}}}
+            if self._region
+            else {}
+        )
 
         # All services: data transfer appears under several (S3, EC2, CloudFront, ...).
         results_by_usage_type = self._cost_explorer.get_cost_and_usage(
@@ -168,6 +193,7 @@ class DataTransferOptimizationService:
             Granularity="MONTHLY",
             Metrics=["UnblendedCost"],
             GroupBy=[{"Type": "DIMENSION", "Key": "USAGE_TYPE_GROUP"}],
+            **region_filter,
         )
         results_by_region = self._cost_explorer.get_cost_and_usage(
             TimePeriod=time_period,
@@ -177,6 +203,7 @@ class DataTransferOptimizationService:
                 {"Type": "DIMENSION", "Key": "REGION"},
                 {"Type": "DIMENSION", "Key": "USAGE_TYPE_GROUP"},
             ],
+            **region_filter,
         )
 
         def matches(result: dict[str, Any]) -> bool:
@@ -206,14 +233,7 @@ class DataTransferOptimizationService:
                 amount = _amount(group)
                 if amount <= 0:
                     continue
-                lower = key.lower()
-                is_data_transfer = (
-                    is_data_transfer_usage_type(key)
-                    or "transfer" in lower
-                    or "bytes" in lower
-                    or "data" in lower
-                )
-                if not is_data_transfer:
+                if not is_data_transfer_usage_type(key):
                     continue
                 out.by_usage_type_group[key] = out.by_usage_type_group.get(key, 0) + amount
                 category = categorize_usage_type(key)
@@ -237,11 +257,10 @@ class DataTransferOptimizationService:
                 region = _key(group, 0)
                 usage_type_key = _key(group, 1)
                 amount = _amount(group)
-                if region and amount > 0:
-                    if usage_type_key and is_data_transfer_usage_type(usage_type_key):
-                        out.by_region[region] = out.by_region.get(region, 0) + amount
-                    elif not usage_type_key:
-                        out.by_region[region] = out.by_region.get(region, 0) + amount
+                if region and amount > 0 and usage_type_key and is_data_transfer_usage_type(
+                    usage_type_key
+                ):
+                    out.by_region[region] = out.by_region.get(region, 0) + amount
 
         out.total = (
             out.cross_region_cost

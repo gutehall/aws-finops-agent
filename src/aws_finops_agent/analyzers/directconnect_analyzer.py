@@ -103,14 +103,34 @@ def analyze_direct_connect() -> list[OptimizationRecommendation]:
 
 
 def _get_all_direct_connect_connections() -> list[dict[str, Any]]:
-    response = direct_connect_client.describe_connections()
-    return list(response.get("connections") or [])
+    connections: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {}
+        if next_token:
+            params["nextToken"] = next_token
+        response = direct_connect_client.describe_connections(**params)
+        connections.extend(response.get("connections") or [])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
+    return connections
 
 
 def _get_virtual_interfaces(connection_id: str) -> list[dict[str, Any]]:
     try:
-        response = direct_connect_client.describe_virtual_interfaces(connectionId=connection_id)
-        return list(response.get("virtualInterfaces") or [])
+        interfaces: list[dict[str, Any]] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"connectionId": connection_id}
+            if next_token:
+                params["nextToken"] = next_token
+            response = direct_connect_client.describe_virtual_interfaces(**params)
+            interfaces.extend(response.get("virtualInterfaces") or [])
+            next_token = response.get("nextToken")
+            if not next_token:
+                break
+        return interfaces
     except Exception:
         logger.warning("Error fetching virtual interfaces for %s", connection_id)
         return []
@@ -365,7 +385,7 @@ def _analyze_port_utilization(
                     resource_id=connection_name,
                     resource_type="DIRECT_CONNECT",
                     action_type="SCALE",
-                    estimated_monthly_savings=-additional_cost,  # Negative: a cost increase
+                    estimated_monthly_savings=0,  # Capacity upgrade (cost increase)
                     confidence="HIGH",
                     reasoning=(
                         f"Connection is highly utilized ({to_fixed(max_utilization, 2)}% peak) "
@@ -631,12 +651,10 @@ def _analyze_redundancy_setup(
 
 
 def _get_smaller_port_size(current_size: str) -> str | None:
-    """The next smaller port size. As in the TypeScript analyzer, 100Gbps has none (index 0
-    is skipped) and 1Gbps reads past the list end, which is also none.
-    """
+    """The next smaller Direct Connect port size, or None for 1Gbps."""
     sizes = ["100Gbps", "10Gbps", "1Gbps"]
     index = sizes.index(current_size) if current_size in sizes else -1
-    if 0 < index < len(sizes) and index + 1 < len(sizes):
+    if 0 <= index < len(sizes) - 1:
         return sizes[index + 1]
     return None
 

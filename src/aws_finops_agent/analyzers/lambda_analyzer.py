@@ -49,6 +49,7 @@ class LambdaFunctionMetrics:
     tags: dict[str, str]
     monthly_cost: float
     analysis_date: str
+    is_arm: bool = False
 
 
 def _get_lambda_pricing() -> dict[str, float]:
@@ -118,18 +119,20 @@ def _get_lambda_metrics(func: dict[str, Any]) -> LambdaFunctionMetrics:
     )
     total_errors = _sum(errors)
     total_throttles = _sum(throttles)
-    # Math.max() of an empty list is -Infinity.
-    max_concurrent = max((dp.get("Maximum") or 0 for dp in concurrent), default=-math.inf)
+    max_concurrent = max((dp.get("Maximum") or 0 for dp in concurrent), default=0.0)
     total_dead_letter = _sum(dead_letter)
 
     pricing = _get_lambda_pricing()
+    architectures = func.get("Architectures") or []
+    is_arm = "arm64" in architectures
+    duration_rate = pricing["DURATION_COST_ARM"] if is_arm else pricing["DURATION_COST_X86"]
     memory_gb = (func.get("MemorySize") or 128) / 1024
     duration_seconds = avg_duration / 1000
     gb_seconds = memory_gb * duration_seconds * total_invocations
 
     request_cost = total_invocations * pricing["REQUEST_COST"]
-    duration_cost = gb_seconds * pricing["DURATION_COST_X86"]
-    monthly_cost = (request_cost + duration_cost) * 2  # Extrapolate to monthly
+    duration_cost = gb_seconds * duration_rate
+    monthly_cost = (request_cost + duration_cost) * (30 / 7)  # Extrapolate 7-day window to monthly
 
     tags: dict[str, str] = {}
     try:
@@ -159,6 +162,7 @@ def _get_lambda_metrics(func: dict[str, Any]) -> LambdaFunctionMetrics:
         tags=tags,
         monthly_cost=monthly_cost,
         analysis_date=datetime.now(timezone.utc).isoformat(),
+        is_arm=is_arm,
     )
 
 
@@ -271,7 +275,7 @@ def _analyze_lambda_function(metrics: LambdaFunctionMetrics) -> OptimizationReco
                 action_type="TERMINATE",
                 reasoning=(
                     f"Function has had {js_str(metrics.invocation_count)} invocations in the "
-                    "last 14 days. Consider removing if no longer needed."
+                    "last 7 days. Consider removing if no longer needed."
                 ),
                 auto_executable=False,
                 tags=metrics.tags,
@@ -313,8 +317,9 @@ def _calculate_cost_with_new_memory(metrics: LambdaFunctionMetrics, new_memory: 
     gb_seconds = memory_gb * duration_seconds * metrics.invocation_count
 
     request_cost = metrics.invocation_count * pricing["REQUEST_COST"]
-    duration_cost = gb_seconds * pricing["DURATION_COST_X86"]
-    return (request_cost + duration_cost) * 2  # Extrapolate to monthly
+    duration_rate = pricing["DURATION_COST_ARM"] if metrics.is_arm else pricing["DURATION_COST_X86"]
+    duration_cost = gb_seconds * duration_rate
+    return (request_cost + duration_cost) * (30 / 7)  # Extrapolate 7-day window to monthly
 
 
 def _should_optimize_timeout(metrics: LambdaFunctionMetrics) -> bool:

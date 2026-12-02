@@ -12,7 +12,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
-from aws_finops_agent.aws.scan_scope import global_client, regional_client, scan_region
+from aws_finops_agent.aws.scan_scope import (
+    current_scan_context,
+    global_client,
+    scan_region,
+)
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import GLOBAL, record_identity
 from aws_finops_agent.models import (
@@ -35,7 +39,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 s3_client = global_client("s3")
-cloudwatch_client = regional_client("cloudwatch")
 cloudfront_client = global_client("cloudfront")  # CloudFront is global
 
 # Legacy S3 pricing per GB/month (Standard storage) - fallback only
@@ -248,8 +251,8 @@ class S3Analyzer:
             # Use default region if unable to determine
             record_identity(id=bucket_name, region=GLOBAL)
 
-        # Get bucket metrics
-        metrics = self._get_bucket_metrics(bucket_name)
+        # Get bucket metrics in the bucket's home region
+        metrics = self._get_bucket_metrics(bucket_name, bucket_region)
         size_gb = metrics.bucket_size_bytes / _GB
 
         # Get dynamic pricing for S3 Standard storage
@@ -276,9 +279,9 @@ class S3Analyzer:
         # Data transfer analysis
         data_transfer_recommendations: list[RightSizingRecommendation] = []
         try:
-            transfer_metrics = self._get_data_transfer_metrics(bucket_name)
+            transfer_metrics = self._get_data_transfer_metrics(bucket_name, bucket_region)
             cloudfront_usage = self._check_cloudfront_usage(bucket_name)
-            replication_config = self._check_replication_config(bucket_name)
+            replication_config = self._check_replication_config(bucket_name, bucket_region)
             has_transfer_acceleration = self._check_transfer_acceleration(bucket_name)
             data_transfer_recommendations = self._generate_data_transfer_recommendations(
                 bucket_name,
@@ -323,11 +326,13 @@ class S3Analyzer:
         # Generate recommendation
         recommendation: RightSizingRecommendation | None = None
 
-        # Recommend lifecycle policy for large buckets
+        # Recommend lifecycle policy / Intelligent-Tiering for large buckets
         if not has_lifecycle_policy and size_gb > 50:
+            # S3 Intelligent-Tiering Frequent Access matches Standard; Infrequent Access matches
+            # Standard-IA. Assume 50% of data transitions to the Infrequent Access tier.
             tier_quote = self._get_s3_storage_pricing("standardIA", bucket_region)
-            intelligent_tiering_price = tier_quote.price
-            potential_savings = size_gb * (standard_price - intelligent_tiering_price)
+            ia_tier_price = tier_quote.price
+            potential_savings = size_gb * (standard_price - ia_tier_price) * 0.5
 
             recommendation = RightSizingRecommendation(
                 resource_id=bucket_name,
@@ -340,7 +345,7 @@ class S3Analyzer:
                 reasoning=(
                     f"Large bucket ({to_fixed(size_gb, 1)} GB) without lifecycle policy. Enable "
                     "Intelligent-Tiering to automatically move infrequently accessed data to "
-                    "cheaper storage."
+                    "the Infrequent Access tier (estimated assuming 50% transitions)."
                 ),
                 metrics={"sizeGB": size_gb, "numberOfObjects": metrics.number_of_objects},
             )
@@ -369,13 +374,19 @@ class S3Analyzer:
 
         return _BucketInfo(estimated_cost, waste, recommendation, data_transfer_recommendations)
 
-    def _get_bucket_metrics(self, bucket_name: str) -> _BucketMetrics:
+    def _get_bucket_metrics(self, bucket_name: str, bucket_region: str) -> _BucketMetrics:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=7)
+        ctx = current_scan_context()
+        cw = (
+            ctx.regional_client("cloudwatch")
+            if bucket_region == ctx.region
+            else ctx.global_client("cloudwatch", bucket_region)
+        )
 
         try:
             # Get bucket size
-            size_response = cloudwatch_client.get_metric_statistics(
+            size_response = cw.get_metric_statistics(
                 Namespace="AWS/S3",
                 MetricName="BucketSizeBytes",
                 Dimensions=[
@@ -387,11 +398,14 @@ class S3Analyzer:
                 Period=86400,  # 1 day
                 Statistics=["Average"],
             )
-            size_datapoints = size_response.get("Datapoints") or []
+            size_datapoints = sorted(
+                size_response.get("Datapoints") or [],
+                key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+            )
             bucket_size_bytes = (size_datapoints[-1].get("Average") or 0) if size_datapoints else 0
 
             # Get number of objects
-            objects_response = cloudwatch_client.get_metric_statistics(
+            objects_response = cw.get_metric_statistics(
                 Namespace="AWS/S3",
                 MetricName="NumberOfObjects",
                 Dimensions=[
@@ -403,13 +417,16 @@ class S3Analyzer:
                 Period=86400,
                 Statistics=["Average"],
             )
-            objects_datapoints = objects_response.get("Datapoints") or []
+            objects_datapoints = sorted(
+                objects_response.get("Datapoints") or [],
+                key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+            )
             number_of_objects = (
                 (objects_datapoints[-1].get("Average") or 0) if objects_datapoints else 0
             )
 
             # Get request metrics
-            requests_response = cloudwatch_client.get_metric_statistics(
+            requests_response = cw.get_metric_statistics(
                 Namespace="AWS/S3",
                 MetricName="AllRequests",
                 Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
@@ -429,14 +446,20 @@ class S3Analyzer:
             logger.warning("Could not fetch metrics for bucket %s: %r", bucket_name, error)
             return _BucketMetrics()
 
-    def _get_data_transfer_metrics(self, bucket_name: str) -> _TransferMetrics:
+    def _get_data_transfer_metrics(self, bucket_name: str, bucket_region: str) -> _TransferMetrics:
         """Data transfer metrics for a bucket (BytesDownloaded and BytesUploaded)."""
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=30)  # Last 30 days
+        ctx = current_scan_context()
+        cw = (
+            ctx.regional_client("cloudwatch")
+            if bucket_region == ctx.region
+            else ctx.global_client("cloudwatch", bucket_region)
+        )
 
         try:
             # Get BytesDownloaded (egress)
-            download_response = cloudwatch_client.get_metric_statistics(
+            download_response = cw.get_metric_statistics(
                 Namespace="AWS/S3",
                 MetricName="BytesDownloaded",
                 Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
@@ -452,7 +475,7 @@ class S3Analyzer:
             )
 
             # Get BytesUploaded (ingress)
-            upload_response = cloudwatch_client.get_metric_statistics(
+            upload_response = cw.get_metric_statistics(
                 Namespace="AWS/S3",
                 MetricName="BytesUploaded",
                 Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
@@ -508,7 +531,9 @@ class S3Analyzer:
             )
             return _CloudFrontUsage()
 
-    def _check_replication_config(self, bucket_name: str) -> _ReplicationConfig:
+    def _check_replication_config(
+        self, bucket_name: str, source_region: str | None = None
+    ) -> _ReplicationConfig:
         """Check bucket replication configuration."""
         try:
             response = s3_client.get_bucket_replication(Bucket=bucket_name)
@@ -519,22 +544,28 @@ class S3Analyzer:
             destination_regions: list[str] = []
             is_cross_region = False
 
-            # Get bucket's own region for comparison
-            try:
-                s3_client.get_bucket_location(Bucket=bucket_name)
-            except Exception:
-                pass  # Use default
+            if not source_region:
+                try:
+                    loc = s3_client.get_bucket_location(Bucket=bucket_name)
+                    source_region = loc.get("LocationConstraint") or "us-east-1"
+                except Exception:
+                    source_region = scan_region()
 
             for rule in rules:
                 dest_bucket_arn = (rule.get("Destination") or {}).get("Bucket")
                 if rule.get("Status") == "Enabled" and dest_bucket_arn:
-                    # Extract region from destination bucket ARN
-                    if _DEST_BUCKET_ARN.search(dest_bucket_arn):
-                        # Check if destination is in different region
-                        # Note: We'd need to query the destination bucket's region
-                        # For simplicity, assume cross-region if replication exists
-                        destination_regions.append("cross-region")
-                        is_cross_region = True
+                    match = _DEST_BUCKET_ARN.search(dest_bucket_arn)
+                    if match:
+                        dest_bucket_name = match.group(1)
+                        try:
+                            dest_loc = s3_client.get_bucket_location(Bucket=dest_bucket_name)
+                            dest_region = dest_loc.get("LocationConstraint") or "us-east-1"
+                            if dest_region != source_region:
+                                destination_regions.append(dest_region)
+                                is_cross_region = True
+                        except Exception:
+                            destination_regions.append("unknown")
+                            is_cross_region = True
 
             return _ReplicationConfig(True, is_cross_region, destination_regions)
         except Exception:
@@ -625,10 +656,10 @@ class S3Analyzer:
                 )
             )
 
-        # 3. Cross-Region Replication Cost Awareness
+        # 3. Cross-Region Replication Cost Awareness (replicated volume scales with uploads, not downloads)
         if replication_config.has_replication and replication_config.is_cross_region:
             estimated_replication_cost = (
-                monthly_downloaded_gb * S3_DATA_TRANSFER_PRICING["crossRegionTransfer"]
+                monthly_uploaded_gb * S3_DATA_TRANSFER_PRICING["crossRegionTransfer"]
             )
 
             if estimated_replication_cost > 10:  # Only flag if significant cost

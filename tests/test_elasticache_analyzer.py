@@ -96,7 +96,7 @@ class TestFindings:
                 result = ElastiCacheAnalyzer().analyze()
         assert [(r.recommended_configuration, r.estimated_monthly_savings, r.commitment)
                 for r in result.recommendations] == [
-            ("Valkey cache.r6g.large (same spec, ~50% lower cost)", 36, None),
+            ("Valkey cache.r6g.large (same spec, ~20% lower cost)", pytest.approx(72 * 0.20), None),
             ("1-year Reserved Node cache.r6g.large", 72 * 0.30, True),
         ]
 

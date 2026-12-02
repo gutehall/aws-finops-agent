@@ -125,19 +125,35 @@ def build_report(
     right_sizing = total(lambda f: f.kind == "right-size" and not f.commitment)
     commitment = total(lambda f: f.commitment)
 
-    by_service = {r.service_name: r for r in results}
+    by_service: dict[str, list[ServiceAnalysisResult]] = {}
+    for r in results:
+        by_service.setdefault(r.service_name, []).append(r)
+
     services: list[ServiceRow] = []
     for s in inventory.services:
-        result = by_service.get(s.service_name)
-        analyzer: AnalyzerState = (
-            "no analyzer" if not s.has_analyzer
-            else "not run" if result is None
-            else "ran" if result.analyzed
-            else "failed"
-        )
+        svc_results = by_service.get(s.service_name) or []
+        if not s.has_analyzer:
+            analyzer: AnalyzerState = "no analyzer"
+            error: str | None = None
+        elif not svc_results:
+            analyzer = "not run"
+            error = None
+        else:
+            failed = [r for r in svc_results if not r.analyzed]
+            if failed:
+                analyzer = "failed"
+                parts = [
+                    f"{r.region}: {r.error}" if r.region and len(svc_results) > 1 else r.error
+                    for r in failed
+                    if r.error
+                ]
+                error = "; ".join(parts) if parts else None
+            else:
+                analyzer = "ran"
+                error = None
         services.append(ServiceRow(
             service_name=s.service_name, spend=s.spend, has_analyzer=s.has_analyzer,
-            analyzer=analyzer, error=(result.error or None) if result else None,
+            analyzer=analyzer, error=error,
         ))
 
     llm = review.llm

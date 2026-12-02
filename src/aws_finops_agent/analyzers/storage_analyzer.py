@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from aws_finops_agent.aws.scan_scope import regional_client, scan_region
+from aws_finops_agent.aws.scan_scope import current_scan_context, regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.models import OptimizationRecommendation, PriceSource
 from aws_finops_agent.services.aws_pricing_service import combined_source, get_pricing_service
@@ -22,6 +22,13 @@ efs_client = regional_client("efs")
 fsx_client = regional_client("fsx")
 s3_client = regional_client("s3")
 cloudwatch_client = regional_client("cloudwatch")
+
+
+@dataclass
+class EfsMetrics:
+    size_bytes: float
+    client_connections: float
+    percent_io_limit: float
 
 
 @dataclass
@@ -117,23 +124,47 @@ def _datapoints(
     metric_name: str,
     dimensions: list[dict[str, str]],
     statistic: str,
+    region: str | None = None,
 ) -> list[dict[str, Any]]:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
-    response = cloudwatch_client.get_metric_statistics(
-        Namespace=namespace,
-        MetricName=metric_name,
-        Dimensions=dimensions,
-        StartTime=start_time,
-        EndTime=end_time,
-        Period=86400,
-        Statistics=[statistic],
-    )
+    if region is not None:
+        ctx = current_scan_context()
+        cw = (
+            ctx.regional_client("cloudwatch")
+            if region == ctx.region
+            else ctx.global_client("cloudwatch", region)
+        )
+        response = cw.get_metric_statistics(
+            Namespace=namespace,
+            MetricName=metric_name,
+            Dimensions=dimensions,
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=[statistic],
+        )
+    else:
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace=namespace,
+            MetricName=metric_name,
+            Dimensions=dimensions,
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=[statistic],
+        )
     return list(response.get("Datapoints") or [])
 
 
 def _last_average(points: list[dict[str, Any]]) -> float:
-    return float(points[-1].get("Average") or 0) if points else 0
+    if not points:
+        return 0
+    ordered = sorted(
+        points,
+        key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+    )
+    return float(ordered[-1].get("Average") or 0)
 
 
 def _mean_average(points: list[dict[str, Any]]) -> float:
@@ -156,24 +187,24 @@ def _get_all_efs_file_systems() -> list[dict[str, Any]]:
     return file_systems
 
 
-def _get_efs_metrics(file_system_id: str) -> FileSystemMetrics:
+def _get_efs_metrics(file_system_id: str) -> EfsMetrics:
     dimensions = [{"Name": "FileSystemId", "Value": file_system_id}]
     try:
         size = _datapoints("AWS/EFS", "StorageBytes", dimensions, "Average")
-        iops = _datapoints("AWS/EFS", "ClientConnections", dimensions, "Average")
-        throughput = _datapoints("AWS/EFS", "PercentIOLimit", dimensions, "Average")
-        return FileSystemMetrics(
+        connections = _datapoints("AWS/EFS", "ClientConnections", dimensions, "Average")
+        io_limit = _datapoints("AWS/EFS", "PercentIOLimit", dimensions, "Average")
+        return EfsMetrics(
             size_bytes=_last_average(size),
-            iops=_mean_average(iops),
-            throughput_mbps=_mean_average(throughput),
+            client_connections=_mean_average(connections),
+            percent_io_limit=_mean_average(io_limit),
         )
     except Exception:
         logger.warning("Could not fetch EFS metrics for %s", file_system_id)
-        return FileSystemMetrics(0, 0, 0)
+        return EfsMetrics(0, 0, 0)
 
 
 def _analyze_efs_file_system(
-    fs: dict[str, Any], metrics: FileSystemMetrics
+    fs: dict[str, Any], metrics: EfsMetrics
 ) -> OptimizationRecommendation | None:
     fs_id = fs.get("FileSystemId")
     if not fs_id:
@@ -182,8 +213,8 @@ def _analyze_efs_file_system(
     size_gb = metrics.size_bytes / (1024 * 1024 * 1024)
     region = (fs.get("AvailabilityZoneName") or "")[:-1] or scan_region()
 
-    # Check for unused EFS (no connections)
-    if metrics.iops == 0 and size_gb < 1:
+    # Check for unused EFS (no client connections)
+    if metrics.client_connections == 0 and size_gb < 1:
         return OptimizationRecommendation(
             resource_id=fs_id,
             resource_type="EFS",
@@ -263,14 +294,15 @@ def _get_all_fsx_file_systems() -> list[dict[str, Any]]:
 
 def _get_fsx_metrics(file_system_id: str) -> FileSystemMetrics:
     dimensions = [{"Name": "FileSystemId", "Value": file_system_id}]
+    window_seconds = 7 * 24 * 60 * 60  # Matches 7-day CloudWatch window
     try:
         size = _datapoints("AWS/FSx", "StorageBytes", dimensions, "Average")
         reads = _datapoints("AWS/FSx", "DataReadBytes", dimensions, "Sum")
-        total_io = sum(dp.get("Sum") or 0 for dp in reads) if reads else 0
+        total_bytes = sum(dp.get("Sum") or 0 for dp in reads) if reads else 0
         return FileSystemMetrics(
             size_bytes=_last_average(size),
-            iops=total_io / (30 * 24 * 60 * 60),  # Average IOPS
-            throughput_mbps=total_io / (1024 * 1024) / (30 * 24 * 60 * 60),  # MB/s
+            iops=total_bytes / window_seconds,
+            throughput_mbps=(total_bytes / (1024 * 1024)) / window_seconds,  # MB/s
         )
     except Exception:
         logger.warning("Could not fetch FSx metrics for %s", file_system_id)
@@ -329,12 +361,24 @@ def _analyze_fsx_file_system(
 
 # Glacier Helper Functions
 def _get_all_s3_buckets() -> list[dict[str, Any]]:
-    return list(s3_client.list_buckets().get("Buckets") or [])
+    buckets: list[dict[str, Any]] = []
+    continuation_token: str | None = None
+    while True:
+        params = {"ContinuationToken": continuation_token} if continuation_token else {}
+        response = s3_client.list_buckets(**params)
+        buckets.extend(response.get("Buckets") or [])
+        continuation_token = response.get("ContinuationToken")
+        if not continuation_token:
+            break
+    return buckets
 
 
 def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | None:
     try:
-        # Get Glacier storage metrics
+        location = s3_client.get_bucket_location(Bucket=bucket_name)
+        region = location.get("LocationConstraint") or "us-east-1"
+
+        # Query AWS/S3 Glacier storage metrics in the bucket's home region
         datapoints = _datapoints(
             "AWS/S3",
             "BucketSizeBytes",
@@ -343,6 +387,7 @@ def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | No
                 {"Name": "StorageType", "Value": "GlacierStorage"},
             ],
             "Average",
+            region=region,
         )
         if not datapoints:
             return None
@@ -350,10 +395,6 @@ def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | No
         size_gb = _last_average(datapoints) / (1024 * 1024 * 1024)
         if size_gb <= 100:
             return None
-
-        # Check if data should be moved to Deep Archive for long-term storage
-        location = s3_client.get_bucket_location(Bucket=bucket_name)
-        region = location.get("LocationConstraint") or "us-east-1"
 
         glacier_price = 0.0036  # Default Glacier Flexible Retrieval
         deep_archive_price = 0.00099  # Default Glacier Deep Archive

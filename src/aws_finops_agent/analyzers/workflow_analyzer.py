@@ -157,14 +157,15 @@ def _sum(datapoints: list[dict[str, Any]]) -> float:
 
 def _get_step_function_metrics(state_machine: dict[str, Any]) -> StepFunctionMetrics:
     name: str = state_machine.get("name") or ""
+    arn: str = state_machine["stateMachineArn"]
 
-    details = sfn_client.describe_state_machine(stateMachineArn=state_machine["stateMachineArn"])
+    details = sfn_client.describe_state_machine(stateMachineArn=arn)
 
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
 
     def metric(metric_name: str) -> list[dict[str, Any]]:
-        return _get_step_function_metric(name, metric_name, start_time, end_time)
+        return _get_step_function_metric(arn, metric_name, start_time, end_time)
 
     total_started = _sum(metric("ExecutionsStarted"))
     total_succeeded = _sum(metric("ExecutionsSucceeded"))
@@ -189,7 +190,7 @@ def _get_step_function_metrics(state_machine: dict[str, Any]) -> StepFunctionMet
         if is_express
         else WORKFLOW_PRICING["STEP_FUNCTIONS_STATE_TRANSITION_STANDARD"]
     )
-    monthly_cost = transition_cost * 2  # Extrapolate to monthly
+    monthly_cost = transition_cost * (30 / 7)  # Extrapolate 7-day window to monthly
 
     return StepFunctionMetrics(
         state_machine_arn=state_machine["stateMachineArn"],
@@ -225,7 +226,7 @@ def _get_event_bridge_metrics(rule: dict[str, Any]) -> EventBridgeMetrics:
 
     # Calculate estimated monthly cost
     request_cost = total_matched_events * WORKFLOW_PRICING["EVENTBRIDGE_REQUESTS"]
-    monthly_cost = request_cost * 2  # Extrapolate to monthly
+    monthly_cost = request_cost * (30 / 7)  # Extrapolate 7-day window to monthly
 
     # Count targets (simplified; would need ListTargetsByRule for an accurate count)
     targets_count = 1 if details.get("State") == "ENABLED" else 0
@@ -247,13 +248,12 @@ def _get_event_bridge_metrics(rule: dict[str, Any]) -> EventBridgeMetrics:
 
 
 def _get_step_function_metric(
-    state_machine_name: str, metric_name: str, start_time: datetime, end_time: datetime
+    state_machine_arn: str, metric_name: str, start_time: datetime, end_time: datetime
 ) -> list[dict[str, Any]]:
-    # As in the TypeScript analyzer, the StateMachineArn dimension gets the name.
     response = cloudwatch_client.get_metric_statistics(
         Namespace="AWS/States",
         MetricName=metric_name,
-        Dimensions=[{"Name": "StateMachineArn", "Value": state_machine_name}],
+        Dimensions=[{"Name": "StateMachineArn", "Value": state_machine_arn}],
         StartTime=start_time,
         EndTime=end_time,
         Period=3600,  # 1 hour
@@ -298,7 +298,7 @@ def _analyze_step_function(metrics: StepFunctionMetrics) -> OptimizationRecommen
             action_type="TERMINATE",
             reasoning=(
                 f"State machine has started {js_str(metrics.executions_started)} executions in "
-                "the last 14 days. Consider removing if no longer needed."
+                "the last 7 days. Consider removing if no longer needed."
             ),
             auto_executable=False,
             tags=metrics.tags,

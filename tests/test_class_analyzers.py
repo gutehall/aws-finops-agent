@@ -158,9 +158,8 @@ def test_ebs_reports_an_unattached_gp2_volume_and_recommends_gp3(ctx, stubs):
         "Unattached gp2 volume (100 GB) - paying for storage but not in use"
     )
     [rec] = result.recommendations
-    assert (rec.recommended_configuration, rec.estimated_monthly_savings) == (
-        "gp3 (100 GB)", 100 * (0.11 - 0.088)
-    )
+    assert rec.recommended_configuration == "gp3 (100 GB)"
+    assert rec.estimated_monthly_savings == pytest.approx(100 * (0.11 - 0.088))
     assert rec.reasoning == (
         "GP3 volumes are cheaper than GP2 ($0.088/GB vs $0.11/GB) and offer better baseline "
         "performance"

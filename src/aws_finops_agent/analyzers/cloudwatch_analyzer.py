@@ -35,13 +35,16 @@ def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
         alarms = _get_all_cloudwatch_alarms()
         logger.info("Found %d CloudWatch metrics and %d alarms", len(metrics), len(alarms))
 
-        # Analyze custom metrics (cost more than standard metrics)
+        # Analyze custom metrics (AWS first 10,000 custom metrics are $0.30/metric/mo;
+        # Wait: AWS free tier is 10 custom metrics, standard tier 1 is up to 10,000 at $0.30,
+        # and flag accounts with high custom metric counts > 10,000 where tiering/sprawl matters).
         custom_metrics = [
             m for m in metrics if m.get("Namespace") and not m["Namespace"].startswith("AWS/")
         ]
-        if len(custom_metrics) > 100:
-            # $0.30 per custom metric per month
-            estimated_monthly_cost = (len(custom_metrics) - 100) * 0.30
+        if len(custom_metrics) > 10000:
+            # Tiered pricing above 10,000 custom metrics ($0.10/metric for next 240,000)
+            excess = len(custom_metrics) - 10000
+            estimated_monthly_cost = excess * 0.10
             recommendations.append(
                 OptimizationRecommendation(
                     resource_id="CloudWatch Custom Metrics",
@@ -51,12 +54,11 @@ def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
                     confidence="MEDIUM",
                     reasoning=(
                         f"High number of custom metrics ({len(custom_metrics)}). Consider "
-                        "consolidating or removing unused custom metrics. Each custom metric "
-                        "beyond the first 10,000 costs $0.30/month."
+                        "consolidating or removing unused custom metrics above 10,000."
                     ),
                     auto_executable=False,
                     current_configuration={"customMetricsCount": len(custom_metrics)},
-                    recommended_configuration={"consolidateMetrics": True, "targetCount": 100},
+                    recommended_configuration={"consolidateMetrics": True, "targetCount": 10000},
                     tags={},
                 )
             )
@@ -208,12 +210,13 @@ def _analyze_log_group(
     if not name:
         return None
 
-    stored_gb = metrics.stored_bytes / (1024 * 1024 * 1024)
+    raw_stored = metrics.stored_bytes or log_group.get("storedBytes") or 0
+    stored_gb = raw_stored / (1024 * 1024 * 1024)
     retention = log_group.get("retentionInDays")
 
     # Check for log groups without retention policy
     if not retention and stored_gb > 1:
-        estimated_monthly_cost = stored_gb * 0.50  # $0.50 per GB/month for CloudWatch Logs
+        estimated_monthly_cost = stored_gb * 0.03  # $0.03 per GB/month for CloudWatch Logs storage
         return OptimizationRecommendation(
             resource_id=name,
             resource_type="CLOUDWATCH",
@@ -233,7 +236,7 @@ def _analyze_log_group(
 
     # Check for log groups with very long retention
     if retention and retention > 90 and stored_gb > 10:
-        estimated_monthly_cost = stored_gb * 0.50
+        estimated_monthly_cost = stored_gb * 0.03  # $0.03 per GB/month storage
         potential_savings = estimated_monthly_cost * 0.3  # Assume 30% with shorter retention
         return OptimizationRecommendation(
             resource_id=name,

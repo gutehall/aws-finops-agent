@@ -65,9 +65,7 @@ def _get_instance_monthly_cost(instance_type: str) -> PriceQuote:
                 quote = get_pricing_service().quote_on_demand_price(
                     "AmazonSageMaker", instance_type, scan_region()
                 )
-                # As the TypeScript analyzer: the quote is already monthly and is scaled by 730
-                # again.
-                return PriceQuote(quote.price * 730, quote.source)
+                return PriceQuote(quote.price, quote.source)
             except Exception:
                 pass  # fall through to static pricing
     except Exception:

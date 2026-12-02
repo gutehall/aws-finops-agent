@@ -38,8 +38,7 @@ def analyze_xray() -> list[OptimizationRecommendation]:
                 continue
 
             fixed_rate = rule.get("FixedRate")
-            percent = rule.get("Percent")  # not in the API model; kept from the TypeScript
-            rate = fixed_rate if fixed_rate is not None else percent if percent is not None else 0
+            rate = float(fixed_rate) if fixed_rate is not None else 0.0
             if rate > HIGH_SAMPLE_RATE_THRESHOLD:
                 recommendations.append(
                     OptimizationRecommendation(
@@ -54,7 +53,7 @@ def analyze_xray() -> list[OptimizationRecommendation]:
                             "for cost savings."
                         ),
                         auto_executable=False,
-                        current_configuration={"fixedRate": fixed_rate, "percent": percent},
+                        current_configuration={"fixedRate": fixed_rate},
                         recommended_configuration={"fixedRate": DEFAULT_SAMPLE_RATE},
                         tags={},
                     )

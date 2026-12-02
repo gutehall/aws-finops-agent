@@ -136,20 +136,30 @@ class ReservedInstanceRecommender:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=days)
         cpu_metrics = self._get_metric(instance_id, "CPUUtilization", start_time, end_time)
-        # Fetched as the TypeScript did; not used in the result.
-        self._get_metric(instance_id, "StatusCheckFailed", start_time, end_time)
 
         cpu_values = [dp.get("Average") or 0 for dp in cpu_metrics]
-        avg = sum(cpu_values) / len(cpu_values) if cpu_values else 0
+        avg = sum(cpu_values) / len(cpu_values) if cpu_values else 0.0
+        min_val = min(cpu_values) if cpu_values else 0.0
+        max_val = max(cpu_values) if cpu_values else 0.0
+        timestamps = [dp["Timestamp"] for dp in cpu_metrics if isinstance(dp.get("Timestamp"), datetime)]
+        if len(timestamps) >= 2:
+            span_hours = int((max(timestamps) - min(timestamps)).total_seconds() // 3600) + 1
+            hours_running = max(len(cpu_metrics), span_hours)
+        else:
+            hours_running = len(cpu_metrics)
         return Utilization(
             avg_utilization=avg,
-            # Math.min(...values, 0) / Math.max(...values, 0), as the TypeScript computed them.
-            min_utilization=min([*cpu_values, 0]),
-            max_utilization=max([*cpu_values, 0]),
-            hours_running=len(cpu_metrics),  # Assumes 1-hour periods
+            min_utilization=min_val,
+            max_utilization=max_val,
+            hours_running=hours_running,
         )
 
     def _get_ri_options(self, instance_type: str, region: str) -> list[RIOption]:
+        offering_type_map: dict[str, RIPaymentOption] = {
+            "No Upfront": "no-upfront",
+            "Partial Upfront": "partial-upfront",
+            "All Upfront": "all-upfront",
+        }
         try:
             offerings: list[dict[str, Any]] = []
             next_token: str | None = None
@@ -157,7 +167,6 @@ class ReservedInstanceRecommender:
                 params: dict[str, Any] = {
                     "InstanceType": instance_type,
                     "ProductDescription": "Linux/UNIX",
-                    "OfferingType": "All Upfront",
                     "MaxResults": 100,
                 }
                 if next_token:
@@ -172,9 +181,13 @@ class ReservedInstanceRecommender:
             for offering in offerings:
                 if (
                     not offering.get("ReservedInstancesOfferingId")
-                    or not offering.get("FixedPrice")
-                    or not offering.get("UsagePrice")
+                    or offering.get("FixedPrice") is None
+                    or offering.get("UsagePrice") is None
                 ):
+                    continue
+                upfront = parse_float(offering.get("FixedPrice"))
+                hourly = parse_float(offering.get("UsagePrice"))
+                if upfront <= 0 and hourly <= 0:
                     continue
                 duration = offering.get("Duration")
                 term_years = math.floor(duration / (365 * 24 * 60 * 60)) if duration else 1
@@ -182,10 +195,15 @@ class ReservedInstanceRecommender:
                 ri_type: RIType = (
                     "Convertible" if offering.get("OfferingClass") == "convertible" else "Standard"
                 )
-                # PaymentOption is not in the API shape; kept as the TypeScript read it.
-                payment_option: RIPaymentOption = offering.get("PaymentOption") or "all-upfront"
-                upfront = parse_float(offering.get("FixedPrice"))
-                hourly = parse_float(offering.get("UsagePrice"))
+                raw_offering_type = offering.get("OfferingType") or ""
+                if raw_offering_type in offering_type_map:
+                    payment_option = offering_type_map[raw_offering_type]
+                elif upfront == 0:
+                    payment_option = "no-upfront"
+                elif hourly == 0:
+                    payment_option = "all-upfront"
+                else:
+                    payment_option = "partial-upfront"
                 monthly = js_div(upfront, term_years * 12) + hourly * 730
                 options.append(
                     RIOption(

@@ -115,8 +115,8 @@ def test_lambda_reports_an_oversized_fast_function_for_memory_reduction(ctx, stu
         [rec] = analyze_lambda_functions()
 
     stubs.assert_done()
-    current = (2e6 * 2e-7 + 1 * 0.2 * 2e6 * 0.0000166667) * 2
-    new = (2e6 * 2e-7 + 0.5 * 0.2 * 1.05 * 2e6 * 0.0000166667) * 2
+    current = (2e6 * 2e-7 + 1 * 0.2 * 2e6 * 0.0000166667) * (30 / 7)
+    new = (2e6 * 2e-7 + 0.5 * 0.2 * 1.05 * 2e6 * 0.0000166667) * (30 / 7)
     assert (rec.resource_id, rec.action_type, rec.confidence) == ("fn", "OPTIMIZE_MEMORY", "HIGH")
     assert rec.estimated_monthly_savings == pytest.approx(current - new)
     assert rec.recommended_configuration == {"memorySize": 512, "timeout": 10}
@@ -164,7 +164,7 @@ def test_fargate_reports_a_task_without_metrics_as_terminate(ctx, stubs):
     assert (rec.resource_id, rec.action_type, rec.confidence) == ("t1", "TERMINATE", "MEDIUM")
     fallback = AWSPricingService._get_fargate_fallback_price
     hourly = fallback("vcpu", "eu-west-1", "arm64") + 2 * fallback("memory", "eu-west-1", "arm64")
-    assert rec.estimated_monthly_savings == pytest.approx(hourly * 24 * 30)
+    assert rec.estimated_monthly_savings == pytest.approx(hourly * 730)
     assert rec.price_source == "legacy-table"
     assert rec.current_configuration["cpu"] == "1024 (1 vCPU)"
     assert rec.current_configuration["memory"] == "2048MB (2GB)"
@@ -255,9 +255,7 @@ def test_rds_reports_an_unused_multi_az_instance_with_legacy_pricing(ctx, stubs)
     }]})
     datapoints(stubs, cw, 1.0)  # CPUUtilization
     datapoints(stubs, cw, 0.0)  # DatabaseConnections
-    datapoints(stubs, cw)
-    datapoints(stubs, cw)
-    stubs.error(ctx.pricing(), "get_products")  # no db.t3.small in the embedded table either
+    stubs.error(ctx.pricing(), "get_products")
 
     with scan_scope(ctx):
         [rec] = analyze_rds_instances()
@@ -266,7 +264,7 @@ def test_rds_reports_an_unused_multi_az_instance_with_legacy_pricing(ctx, stubs)
     fallback = AWSPricingService._get_fallback_price("AmazonRDS", "db.t3.small", "eu-west-1")
     compute = fallback * 2 if fallback > 0 else 0.040 * 730 * 2
     assert (rec.resource_id, rec.action_type, rec.confidence) == ("db1", "TERMINATE", "HIGH")
-    assert rec.estimated_monthly_savings == pytest.approx(compute + 0.131 * 20)
+    assert rec.estimated_monthly_savings == pytest.approx(compute + 0.115 * 20 * 2)
     assert rec.price_source == "legacy-table"
     assert rec.reasoning == "Potentially unused: avg 0.0 connections, 1.0% CPU"
     assert rec.current_configuration == {
@@ -332,11 +330,10 @@ def test_redshift_reports_an_idle_oversized_cluster(ctx, stubs):
     }]})
     datapoints(stubs, cw)
     datapoints(stubs, cw)
-    datapoints(stubs, cw, 400_000)  # QueryDuration (ms)
     stubs.error(ctx.pricing(), "get_products")  # unknown node type: PricingError -> estimate
 
     with scan_scope(ctx):
-        idle, scale, slow = analyze_redshift_clusters()
+        idle, scale = analyze_redshift_clusters()
 
     stubs.assert_done()
     assert (idle.action_type, idle.estimated_monthly_savings, idle.price_source) == (
@@ -352,7 +349,6 @@ def test_redshift_reports_an_idle_oversized_cluster(ctx, stubs):
         "Redshift cluster is oversized with low CPU utilization (0.00%). "
         "Right-sizing from 4 to 1 nodes would save $1500.00/month."
     )
-    assert slow.current_configuration["avgQueryDuration"] == "400.00 seconds"
     assert idle.tags == {"team": "a"}
 
 

@@ -88,14 +88,15 @@ def _analyze_load_balancer(lb: dict[str, Any]) -> list[OptimizationRecommendatio
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
 
-    active_connections = _get_elb_metric(arn, "ActiveConnectionCount", start_time, end_time)
-    processed_bytes = _get_elb_metric(arn, "ProcessedBytes", start_time, end_time)
+    lb_type = lb.get("Type") or "application"
+    conn_metric = "ActiveFlowCount" if lb_type in ("network", "gateway") else "ActiveConnectionCount"
+    active_connections = _get_elb_metric(arn, conn_metric, start_time, end_time, lb_type)
+    processed_bytes = _get_elb_metric(arn, "ProcessedBytes", start_time, end_time, lb_type)
 
     avg_active_connections = _calculate_average(active_connections)
     total_processed_bytes = sum(dp.get("Sum") or 0 for dp in processed_bytes)
 
     # Estimate monthly cost
-    lb_type = lb.get("Type") or "application"
     hourly_cost = (
         ELB_PRICING["NETWORK_LOAD_BALANCER_HOUR"]
         if lb_type == "network"
@@ -152,7 +153,7 @@ def _analyze_load_balancer(lb: dict[str, Any]) -> list[OptimizationRecommendatio
                 action_type="TERMINATE",
                 reasoning=(
                     f"Load balancer has very low usage ({to_fixed(avg_active_connections, 2)} "
-                    f"avg connections, {processed_mb} MB processed in 14 days). Consider "
+                    f"avg connections, {processed_mb} MB processed in 7 days). Consider "
                     "removing if not needed."
                 ),
                 auto_executable=False,
@@ -196,16 +197,35 @@ def _get_healthy_targets_count(target_groups: list[dict[str, Any]]) -> int:
     return healthy_count
 
 
+def _elb_dimension_value(load_balancer_arn: str) -> str:
+    """Extract CloudWatch LoadBalancer dimension (e.g. app/name/id or net/name/id)."""
+    marker = "loadbalancer/"
+    if marker in load_balancer_arn:
+        return load_balancer_arn.split(marker, 1)[1]
+    return load_balancer_arn.split("/")[-1]
+
+
+def _elb_namespace(lb_type: str) -> str:
+    if lb_type == "network":
+        return "AWS/NetworkELB"
+    if lb_type == "gateway":
+        return "AWS/GatewayELB"
+    return "AWS/ApplicationELB"
+
+
 def _get_elb_metric(
-    load_balancer_arn: str, metric_name: str, start_time: datetime, end_time: datetime
+    load_balancer_arn: str,
+    metric_name: str,
+    start_time: datetime,
+    end_time: datetime,
+    lb_type: str = "application",
 ) -> list[dict[str, Any]]:
-    # Extract load balancer name from ARN for metric dimensions
-    lb_name = load_balancer_arn.split("/")[-1]
+    lb_dimension = _elb_dimension_value(load_balancer_arn)
     try:
         response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/ApplicationELB",  # Adjust based on LB type
+            Namespace=_elb_namespace(lb_type),
             MetricName=metric_name,
-            Dimensions=[{"Name": "LoadBalancer", "Value": lb_name}],
+            Dimensions=[{"Name": "LoadBalancer", "Value": lb_dimension}],
             StartTime=start_time,
             EndTime=end_time,
             Period=3600,  # 1 hour
@@ -213,7 +233,7 @@ def _get_elb_metric(
         )
         return list(response.get("Datapoints") or [])
     except Exception:
-        logger.warning("Error getting ELB metrics for %s", lb_name)
+        logger.warning("Error getting ELB metrics for %s", lb_dimension)
         return []
 
 

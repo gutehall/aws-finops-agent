@@ -494,12 +494,8 @@ def _analyze_fargate_vs_ec2(
         if use_dynamic_pricing:
             try:
                 pricing = get_pricing_service()
-                vcpu_quote = pricing.quote_on_demand_price(
-                    "AmazonECS", "Fargate-vCPU-Hours:perCPU", region
-                )
-                memory_quote = pricing.quote_on_demand_price(
-                    "AmazonECS", "Fargate-GB-Hours:perGB", region
-                )
+                vcpu_quote = pricing.quote_fargate_price("vcpu", region)
+                memory_quote = pricing.quote_fargate_price("memory", region)
                 fargate_vcpu_price = vcpu_quote.price
                 fargate_memory_price = memory_quote.price
                 quotes[0:2] = [vcpu_quote, memory_quote]

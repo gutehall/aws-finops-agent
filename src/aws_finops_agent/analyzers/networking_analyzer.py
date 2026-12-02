@@ -1,6 +1,7 @@
 """Networking Services Analyzer.
 
-Analyzes Route 53, Direct Connect, and Transit Gateway for cost optimization opportunities.
+Analyzes Transit Gateways and attachments for cost optimization opportunities.
+(Route 53 and Direct Connect are handled by their dedicated analyzers.)
 """
 
 from __future__ import annotations
@@ -10,13 +11,12 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from aws_finops_agent.aws.scan_scope import global_client, regional_client
+from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_round, to_fixed
 
 logger = logging.getLogger(__name__)
 
-route53_client = global_client("route53")  # Route 53 is global
 ec2_client = regional_client("ec2")
 cloudwatch_client = regional_client("cloudwatch")
 
@@ -54,36 +54,6 @@ def _round2(value: float) -> float:
     return js_round(value * 100) / 100
 
 
-def _analyze_route53_zones() -> list[OptimizationRecommendation]:
-    recommendations: list[OptimizationRecommendation] = []
-    try:
-        zones = _get_all_route53_zones()
-        logger.info("Found %d Route 53 hosted zones", len(zones))
-        for zone in zones:
-            if not zone.get("Id"):
-                continue
-            try:
-                rec = _analyze_route53_zone(zone)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Route 53 zone %s", zone.get("Id"))
-    except Exception:
-        logger.exception("Route 53 analysis failed")
-    return recommendations
-
-
-def _analyze_direct_connect() -> list[OptimizationRecommendation]:
-    """Direct Connect via the dedicated analyzer (needs special permissions)."""
-    try:
-        from aws_finops_agent.analyzers.directconnect_analyzer import analyze_direct_connect
-
-        return analyze_direct_connect()
-    except Exception:
-        logger.exception("Direct Connect analysis failed")
-        return []
-
-
 def _analyze_transit_gateways() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
     try:
@@ -104,70 +74,14 @@ def _analyze_transit_gateways() -> list[OptimizationRecommendation]:
 
 
 def analyze_networking_services() -> list[OptimizationRecommendation]:
-    logger.info(
-        "Starting networking services analysis (Route 53, Direct Connect, Transit Gateway)..."
-    )
+    logger.info("Starting networking services analysis (Transit Gateway)...")
     try:
-        recommendations = [
-            *_analyze_route53_zones(),
-            *_analyze_direct_connect(),
-            *_analyze_transit_gateways(),
-        ]
+        recommendations = _analyze_transit_gateways()
         logger.info("Generated %d networking service recommendations", len(recommendations))
         return recommendations
     except Exception:
         logger.exception("Networking services analysis failed")
         return []
-
-
-# Route 53 Helper Functions
-def _get_all_route53_zones() -> list[dict[str, Any]]:
-    zones: list[dict[str, Any]] = []
-    marker: str | None = None
-    while True:
-        params: dict[str, Any] = {"MaxItems": "100"}
-        if marker:
-            params["Marker"] = marker
-        response = route53_client.list_hosted_zones(**params)
-        zones.extend(response.get("HostedZones") or [])
-        marker = response.get("NextMarker")
-        if not marker:
-            break
-    return zones
-
-
-def _analyze_route53_zone(zone: dict[str, Any]) -> OptimizationRecommendation | None:
-    zone_id = zone.get("Id")
-    if not zone_id:
-        return None
-    try:
-        # Get record sets to check for unused zones
-        response = route53_client.list_resource_record_sets(HostedZoneId=zone_id, MaxItems="100")
-        record_count = len(response.get("ResourceRecordSets") or [])
-
-        # Check for empty or minimal zones: only NS and SOA records (default records)
-        if record_count <= 2:
-            monthly_cost = 0.50  # Route 53 hosted zone cost per month
-            return OptimizationRecommendation(
-                resource_id=zone_id,
-                resource_type="ROUTE53",
-                action_type="TERMINATE",
-                estimated_monthly_savings=monthly_cost,
-                confidence="MEDIUM",
-                reasoning=(
-                    f"Route 53 hosted zone has minimal records ({record_count}). Consider "
-                    "deleting if unused."
-                ),
-                auto_executable=False,
-                current_configuration={},
-                recommended_configuration={},
-                tags={},
-            )
-        # Check for zones with many unused records (would require more detailed analysis)
-        return None
-    except Exception:
-        logger.warning("Could not analyze Route 53 zone %s", zone_id)
-        return None
 
 
 # Transit Gateway Helper Functions
@@ -352,24 +266,22 @@ def _analyze_transit_gateway(
         if tag.get("Key") and tag.get("Value"):
             tags[tag["Key"]] = tag["Value"]
 
-    # Check for Transit Gateway with no attachments
+    # Check for Transit Gateway with no attachments (AWS bills per attachment, not per empty TGW)
     if attachment_count == 0:
-        monthly_cost = _ATTACHMENT_MONTHLY
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=transit_gateway_id,
                 resource_type="TRANSIT_GATEWAY",
                 action_type="TERMINATE",
-                estimated_monthly_savings=monthly_cost,
-                confidence="HIGH",
+                estimated_monthly_savings=0,
+                confidence="MEDIUM",
                 reasoning=(
-                    f"Transit Gateway has no attachments and is incurring "
-                    f"${to_fixed(monthly_cost, 2)}/month in base costs. Consider deleting if "
-                    "unused."
+                    "Transit Gateway has no attachments. While an unattached Transit Gateway "
+                    "incurs no hourly charge, consider deleting it to keep network topology clean."
                 ),
                 auto_executable=False,
-                current_configuration={"attachmentCount": 0, "monthlyCost": monthly_cost},
-                recommended_configuration={"action": "Delete Transit Gateway"},
+                current_configuration={"attachmentCount": 0, "monthlyCost": 0},
+                recommended_configuration={"action": "Delete unused Transit Gateway"},
                 tags=tags,
             )
         )

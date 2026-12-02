@@ -127,7 +127,7 @@ def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
                                 tags=zone_tags,
                             )
                         )
-                    elif query_count < 100:
+                    elif 0 <= query_count < 100:
                         # Low usage zone
                         recommendations.append(
                             OptimizationRecommendation(
@@ -557,6 +557,7 @@ def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]]:
     record_sets: list[dict[str, Any]] = []
     next_name: str | None = None
     next_type: str | None = None
+    next_identifier: str | None = None
     try:
         while True:
             params: dict[str, Any] = {"HostedZoneId": hosted_zone_id, "MaxItems": "100"}
@@ -564,12 +565,15 @@ def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]]:
                 params["StartRecordName"] = next_name
             if next_type:
                 params["StartRecordType"] = next_type
+            if next_identifier:
+                params["StartRecordIdentifier"] = next_identifier
             response = route53_client.list_resource_record_sets(**params)
             record_sets.extend(response.get("ResourceRecordSets") or [])
             if not response.get("IsTruncated"):
                 break
             next_name = response.get("NextRecordName")
             next_type = response.get("NextRecordType")
+            next_identifier = response.get("NextRecordIdentifier")
             if not (next_name and next_type):
                 break
     except Exception:

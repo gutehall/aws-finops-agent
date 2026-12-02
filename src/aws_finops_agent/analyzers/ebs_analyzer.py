@@ -9,8 +9,9 @@ import logging
 import time
 from typing import TYPE_CHECKING, Any
 
-from aws_finops_agent.aws.scan_scope import regional_client
+from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
+from aws_finops_agent.data.fallback_pricing import REGIONS as FALLBACK_REGIONS
 from aws_finops_agent.identity import record_identity
 from aws_finops_agent.models import (
     RightSizingRecommendation,
@@ -38,25 +39,30 @@ EBS_PRICING_LEGACY: dict[str, float] = {
     "standard": 0.05,
 }
 
-# Additional per-IOPS/month charge for provisioned IOPS volume types (eu-west-1)
+# Additional per-IOPS/month charge for provisioned IOPS volume types (eu-west-1 baseline)
 EBS_IOPS_PRICING_LEGACY: dict[str, float] = {
     "io1": 0.072,
     "io2": 0.074,
 }
+# gp3 includes 3,000 IOPS and 125 MB/s throughput free; extra capacity is billed monthly.
+_GP3_FREE_IOPS = 3000
+_GP3_FREE_THROUGHPUT_MBPS = 125
+_GP3_EXTRA_IOPS_PRICE = 0.005
+_GP3_EXTRA_THROUGHPUT_PRICE = 0.04
 
 
 def _text(value: Any) -> str:
-    """A template-string interpolation: None prints as "undefined"."""
-    return "undefined" if value is None else js_str(value)
+    return "unknown" if value is None else js_str(value)
 
 
 def _get_ebs_pricing() -> dict[str, float]:
-    """EBS volume pricing per GB/month; consistent within regions, so the legacy rates."""
+    """EBS volume pricing per GB/month for the current scan region."""
     dynamic_pricing_enabled = get_config("ENABLE_DYNAMIC_PRICING")
     if dynamic_pricing_enabled is not None and dynamic_pricing_enabled.lower() == "true":
-        logger.info("Using EBS pricing (per GB/month)")
-    # EBS pricing is consistent, return standard rates.
-    # Future: Could fetch from Pricing API for exact regional variations.
+        logger.info("Using regional EBS pricing (per GB/month)")
+    region_table = (FALLBACK_REGIONS.get(scan_region()) or {}).get("ebs")
+    if region_table:
+        return {**EBS_PRICING_LEGACY, **region_table}
     return EBS_PRICING_LEGACY
 
 
@@ -64,8 +70,18 @@ def _volume_cost(volume: dict[str, Any], pricing: dict[str, float]) -> float:
     volume_type = volume.get("VolumeType") or "gp2"
     size_gb = volume.get("Size") or 0
     volume_price = pricing.get(volume_type) or pricing["gp2"]
-    iops_price = EBS_IOPS_PRICING_LEGACY.get(volume_type)
-    return size_gb * volume_price + ((volume.get("Iops") or 0) * iops_price if iops_price else 0)
+    cost = size_gb * volume_price
+    if volume_type == "gp3":
+        extra_iops = max(0, (volume.get("Iops") or _GP3_FREE_IOPS) - _GP3_FREE_IOPS)
+        extra_throughput = max(
+            0, (volume.get("Throughput") or _GP3_FREE_THROUGHPUT_MBPS) - _GP3_FREE_THROUGHPUT_MBPS
+        )
+        cost += extra_iops * _GP3_EXTRA_IOPS_PRICE + extra_throughput * _GP3_EXTRA_THROUGHPUT_PRICE
+    else:
+        iops_price = EBS_IOPS_PRICING_LEGACY.get(volume_type)
+        if iops_price:
+            cost += (volume.get("Iops") or 0) * iops_price
+    return cost
 
 
 class EBSAnalyzer:
@@ -184,10 +200,19 @@ class EBSAnalyzer:
         size_gb = volume.get("Size") or 0
         size = js_str(size_gb)
 
-        # Recommend GP3 if using GP2 (GP3 is cheaper and more performant)
+        # Recommend GP3 if using GP2 (GP3 is cheaper and includes 3,000 IOPS + 125 MB/s)
         if volume_type == "gp2" and size_gb > 0:
             current_cost = cost
-            savings = size_gb * (pricing["gp2"] - pricing["gp3"])
+            gp2_baseline_iops = max(100, min(16000, size_gb * 3))
+            gp3_extra_iops = max(0, gp2_baseline_iops - _GP3_FREE_IOPS)
+            gp3_target_throughput = 250 if size_gb > 170 else _GP3_FREE_THROUGHPUT_MBPS
+            gp3_extra_throughput = max(0, gp3_target_throughput - _GP3_FREE_THROUGHPUT_MBPS)
+            gp3_cost = (
+                size_gb * pricing["gp3"]
+                + gp3_extra_iops * _GP3_EXTRA_IOPS_PRICE
+                + gp3_extra_throughput * _GP3_EXTRA_THROUGHPUT_PRICE
+            )
+            savings = current_cost - gp3_cost
 
             if savings > 1:
                 # Only recommend if savings > $1/month

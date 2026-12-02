@@ -82,12 +82,10 @@ def analyze_workspaces() -> list[OptimizationRecommendation]:
                     )
                 )
 
-            ws_props = ws.get("WorkspaceProperties")
-            # As in the TypeScript: RunningMode lives under WorkspaceProperties and
-            # DescribeWorkspaces has no LastUserActivityTimestamp, so both read nothing.
-            running_mode = ws.get("RunningMode")
+            ws_props = ws.get("WorkspaceProperties") or {}
+            running_mode = ws_props.get("RunningMode") or ws.get("RunningMode")
             last_user_activity = ws.get("LastUserActivityTimestamp")
-            compute_type = (ws_props or {}).get("ComputeTypeName")
+            compute_type = ws_props.get("ComputeTypeName")
 
             if running_mode == "ALWAYS_ON" and compute_type and "PERFORMANCE" in compute_type:
                 recs.append(

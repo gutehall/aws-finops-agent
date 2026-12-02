@@ -117,7 +117,7 @@ class FunctionBasedAnalyzerAdapter:
                 service_name=self.service_name,
                 analyzed=True,
                 resource_count=len(recommendations),
-                total_monthly_cost=sum(_amount(r.estimated_monthly_savings) for r in recommendations),
+                total_monthly_cost=0.0,
                 recommendations=_right_sizing(recommendations),
                 waste_detected=_waste(recommendations),
                 metrics=ServiceMetrics(),

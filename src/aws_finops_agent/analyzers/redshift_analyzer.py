@@ -68,8 +68,9 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
     recommendations: list[OptimizationRecommendation] = []
 
     # Check for exclusion tags
-    tags: list[dict[str, Any]] = cluster.get("Tags") or []
-    record_identity(id=cluster_id, tags=tags)
+    raw_tags = cluster.get("Tags")
+    tags: list[dict[str, Any]] = raw_tags or []
+    record_identity(id=cluster_id, tags=raw_tags)
     tag_out: dict[str, str] = {}
     for tag in tags:
         if tag.get("Key") and tag.get("Value"):
@@ -82,11 +83,9 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
 
     cpu_metrics = _get_redshift_metric(cluster_id, "CPUUtilization", start_time, end_time)
     connections = _get_redshift_metric(cluster_id, "DatabaseConnections", start_time, end_time)
-    query_duration = _get_redshift_metric(cluster_id, "QueryDuration", start_time, end_time)
 
     avg_cpu = _calculate_average(cpu_metrics)
     avg_connections = _calculate_average(connections)
-    avg_query_duration = _calculate_average(query_duration)
 
     node_count = cluster.get("NumberOfNodes") or 1
     node_type: str = cluster.get("NodeType") or "unknown"
@@ -108,7 +107,7 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
         logger.warning("Failed to get Redshift pricing for %s, using estimate: %s", node_type, error)
         estimated_monthly_cost = node_count * 500  # Fallback estimate
 
-    # Check for paused cluster
+    # Check for paused cluster (compute billing is suspended while paused; only storage bills)
     if cluster.get("ClusterStatus") == "paused":
         recommendations.append(
             OptimizationRecommendation(
@@ -118,14 +117,18 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
                     "nodeType": cluster.get("NodeType"),
                     "nodeCount": node_count,
                     "status": cluster.get("ClusterStatus"),
-                    "monthlyCost": estimated_monthly_cost,
+                    "activeMonthlyComputeCost": estimated_monthly_cost,
                 },
                 recommended_configuration={},
-                estimated_monthly_savings=estimated_monthly_cost,
+                estimated_monthly_savings=0,
                 price_source=price_source,
-                confidence="HIGH",
+                confidence="MEDIUM",
                 action_type="TERMINATE",
-                reasoning="Redshift cluster is paused. Consider terminating if no longer needed.",
+                reasoning=(
+                    "Redshift cluster is paused (compute billing is suspended, but managed "
+                    "storage and snapshots still incur charges). Consider terminating if no "
+                    "longer needed."
+                ),
                 auto_executable=False,
                 tags=tag_out,
             )
@@ -198,32 +201,6 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
                     tags=tag_out,
                 )
             )
-
-    # Check for long-running queries (potential optimization opportunity)
-    if avg_query_duration > 300000:  # > 5 minutes
-        seconds = to_fixed(avg_query_duration / 1000, 2)
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=cluster_id,
-                resource_type="REDSHIFT",
-                current_configuration={
-                    "avgQueryDuration": seconds + " seconds",
-                    "monthlyCost": estimated_monthly_cost,
-                },
-                recommended_configuration={
-                    "suggestion": "Optimize queries and review table design",
-                },
-                estimated_monthly_savings=0,  # Indirect savings
-                confidence="LOW",
-                action_type="MODIFY",
-                reasoning=(
-                    f"Redshift cluster has long-running queries (avg {seconds}s). Consider "
-                    "optimizing queries and reviewing table design for better performance."
-                ),
-                auto_executable=False,
-                tags=tag_out,
-            )
-        )
 
     return recommendations
 

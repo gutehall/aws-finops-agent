@@ -77,8 +77,18 @@ class SavingsPlansService:
             if self._cached_plans is not None:
                 return self._cached_plans
             try:
-                response = self._client.describe_savings_plans(states=["active"])
-                self._cached_plans = list(response.get("savingsPlans") or [])
+                plans: list[dict[str, Any]] = []
+                next_token: str | None = None
+                while True:
+                    params: dict[str, Any] = {"states": ["active"]}
+                    if next_token:
+                        params["nextToken"] = next_token
+                    response = self._client.describe_savings_plans(**params)
+                    plans.extend(response.get("savingsPlans") or [])
+                    next_token = response.get("nextToken")
+                    if not next_token:
+                        break
+                self._cached_plans = plans
                 logger.info(
                     "[SavingsPlansService] Found %d active Savings Plan(s)",
                     len(self._cached_plans),

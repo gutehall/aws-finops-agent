@@ -363,8 +363,18 @@ def _analyze_s3_coverage() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
     try:
         # Get list of S3 buckets being monitored by Macie
-        response = macie_client.describe_buckets(maxResults=100)
-        bucket_count = len(response.get("buckets") or [])
+        buckets: list[dict[str, Any]] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"maxResults": 100}
+            if next_token:
+                params["nextToken"] = next_token
+            response = macie_client.describe_buckets(**params)
+            buckets.extend(response.get("buckets") or [])
+            next_token = response.get("nextToken")
+            if not next_token:
+                break
+        bucket_count = len(buckets)
 
         # High number of buckets being monitored
         if bucket_count > 50:

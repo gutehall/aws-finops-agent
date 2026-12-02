@@ -2,7 +2,6 @@
 
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
-from types import SimpleNamespace
 
 import pytest
 from botocore.stub import ANY, Stubber
@@ -27,7 +26,6 @@ from aws_finops_agent.analyzers.storage_analyzer import analyze_storage_services
 from aws_finops_agent.analyzers.workflow_analyzer import analyze_workflow_services
 from aws_finops_agent.aws.context import ScanContext
 from aws_finops_agent.aws.scan_scope import scan_scope
-from aws_finops_agent.models import WasteDetectionResult
 from aws_finops_agent.services.aws_pricing_service import clear_price_cache
 
 pytestmark = pytest.mark.usefixtures("aws_env")
@@ -137,14 +135,14 @@ def test_apigateway_reports_an_unused_cached_stage_with_legacy_pricing(ctx, stub
         [rec] = analyze_api_gateways()
 
     stubs.assert_done()
-    cost = 0.02 * 24 * 14 * 2
+    cost = 0.02 * 730
     assert (rec.resource_id, rec.action_type, rec.confidence) == ("a1/prod", "TERMINATE", "HIGH")
     assert rec.estimated_monthly_savings == pytest.approx(cost)
     assert rec.price_source == "legacy-table"
     assert rec.tags == {"team": "a"}
-    assert rec.recommended_configuration["estimatedSavings"] == "$13.44/month"
+    assert rec.recommended_configuration["estimatedSavings"] == "$14.60/month"
     assert rec.reasoning == (
-        "API stage has received 0 requests in the last 14 days. Consider removing if no "
+        "API stage has received 0 requests in the last 7 days. Consider removing if no "
         "longer needed."
     )
 
@@ -152,18 +150,7 @@ def test_apigateway_reports_an_unused_cached_stage_with_legacy_pricing(ctx, stub
 # ---------------------------------------------------------------- VPC
 
 
-def test_vpc_maps_nat_waste_and_reports_a_pending_peering(ctx, stubs, monkeypatch):
-    waste = WasteDetectionResult(
-        resource_id="vpce-1", resource_type="VPC_ENDPOINT", waste_type="unused",
-        severity="medium", estimated_monthly_cost=7.3, description="Unused endpoint",
-        recommendation="Delete it", auto_remediable=False,
-    )
-
-    class FakeNat:
-        def analyze(self):
-            return SimpleNamespace(waste_detected=[waste], recommendations=[])
-
-    monkeypatch.setattr(vpc_analyzer, "NatGatewayAnalyzer", FakeNat)
+def test_vpc_reports_a_pending_peering_without_duplicating_nat(ctx, stubs):
     ec2 = ctx.regional_client("ec2")
     stubs.ok(ec2, "describe_vpc_peering_connections", {"VpcPeeringConnections": [{
         "VpcPeeringConnectionId": "pcx-1",
@@ -174,13 +161,9 @@ def test_vpc_maps_nat_waste_and_reports_a_pending_peering(ctx, stubs, monkeypatc
     stubs.ok(ec2, "describe_vpcs", {"Vpcs": []})  # no multi-AZ VPC: no data transfer check
 
     with scan_scope(ctx):
-        nat, peering = vpc_analyzer.analyze_vpc()
+        [peering] = vpc_analyzer.analyze_vpc()
 
     stubs.assert_done()
-    assert (nat.resource_type, nat.action_type, nat.confidence) == (
-        "VPC_ENDPOINT", "TERMINATE", "MEDIUM",
-    )
-    assert nat.estimated_monthly_savings == 7.3
     assert (peering.resource_id, peering.resource_type, peering.action_type) == (
         "pcx-1", "VPC_PEERING", "TERMINATE",
     )
@@ -213,7 +196,7 @@ def test_elb_reports_no_healthy_targets_and_idle_usage(ctx, stubs):
     assert unhealthy.estimated_monthly_savings == pytest.approx(0.0225 * 730)
     assert idle.current_configuration["processedBytes"] == "0.00 MB"
     assert idle.reasoning == (
-        "Load balancer has very low usage (0.00 avg connections, 0.00 MB processed in 14 days). "
+        "Load balancer has very low usage (0.00 avg connections, 0.00 MB processed in 7 days). "
         "Consider removing if not needed."
     )
 
@@ -306,9 +289,7 @@ def test_directconnect_wraps_a_failed_listing(ctx, stubs):
 
 
 def test_networking_reports_a_transit_gateway_without_attachments(ctx, stubs):
-    ec2, dx = ctx.regional_client("ec2"), ctx.regional_client("directconnect")
-    stubs.ok(ctx.global_client("route53"), "list_hosted_zones", {"HostedZones": []})
-    stubs.ok(dx, "describe_connections", {"connections": []})
+    ec2 = ctx.regional_client("ec2")
     stubs.ok(ec2, "describe_transit_gateways", {"TransitGateways": [
         {"TransitGatewayId": "tgw-1", "State": "available", "Tags": [{"Key": "env", "Value": "p"}]},
         {"TransitGatewayId": "tgw-2", "State": "deleted"},
@@ -322,11 +303,11 @@ def test_networking_reports_a_transit_gateway_without_attachments(ctx, stubs):
     assert (rec.resource_id, rec.resource_type, rec.action_type) == (
         "tgw-1", "TRANSIT_GATEWAY", "TERMINATE",
     )
-    assert rec.estimated_monthly_savings == 36.5
+    assert rec.estimated_monthly_savings == 0
     assert rec.tags == {"env": "p"}
     assert rec.reasoning == (
-        "Transit Gateway has no attachments and is incurring $36.50/month in base costs. "
-        "Consider deleting if unused."
+        "Transit Gateway has no attachments. While an unattached Transit Gateway "
+        "incurs no hourly charge, consider deleting it to keep network topology clean."
     )
 
 
@@ -492,7 +473,7 @@ def test_mq_reports_an_oversized_low_traffic_broker(ctx, stubs):
     mq, cw = ctx.regional_client("mq"), ctx.regional_client("cloudwatch")
     stubs.ok(mq, "list_brokers", {"BrokerSummaries": [{"BrokerId": "b-1"}]})
     stubs.ok(mq, "describe_broker", {"BrokerId": "b-1", "HostInstanceType": "mq.m5.large"})
-    datapoints(stubs, cw, 7000, key="Sum")  # MessagesIn: 500/day over the 14-day divisor
+    datapoints(stubs, cw, 3500, key="Sum")  # MessagesIn: 500/day over the 7-day window
     datapoints(stubs, cw, key="Sum")  # MessagesOut
     datapoints(stubs, cw, 2)  # ActiveConnections
 

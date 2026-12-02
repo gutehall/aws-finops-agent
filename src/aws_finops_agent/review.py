@@ -111,13 +111,14 @@ def finding_id(service_name: str, finding: Finding) -> str:
 def collect_findings(
     results: Iterable[ServiceAnalysisResult],
 ) -> list[tuple[str, Finding]]:
-    """Every finding once as (service name, finding), highest savings first."""
+    """Every finding once as (service name, finding), keeping highest savings per key."""
     distinct: dict[str, tuple[str, Finding]] = {}
     for result in results:
         all_: list[Finding] = [*result.recommendations, *result.waste_detected]
         for finding in all_:
             key = finding_id(result.service_name, finding)
-            if key not in distinct:
+            existing = distinct.get(key)
+            if existing is None or savings_of(finding) > savings_of(existing[1]):
                 distinct[key] = (result.service_name, finding)
     return sorted(distinct.values(), key=lambda item: -savings_of(item[1]))
 

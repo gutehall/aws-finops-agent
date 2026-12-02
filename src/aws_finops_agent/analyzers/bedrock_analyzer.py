@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from typing import Any
 from typing import TypedDict
 
 from aws_finops_agent.aws.scan_scope import regional_client
@@ -161,15 +162,26 @@ def analyze_bedrock() -> list[OptimizationRecommendation]:
 
 def _get_active_model_ids() -> list[str]:
     try:
-        # As in the TypeScript: only the first page of ListMetrics is read.
-        resp = cw_client.list_metrics(Namespace="AWS/Bedrock", MetricName="Invocations")
         model_ids: dict[str, None] = {}
-        for metric in resp.get("Metrics") or []:
-            dim = next(
-                (d for d in metric.get("Dimensions") or [] if d.get("Name") == "ModelId"), None
-            )
-            if dim and dim.get("Value"):
-                model_ids[dim["Value"]] = None
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "Namespace": "AWS/Bedrock",
+                "MetricName": "Invocations",
+            }
+            if next_token:
+                params["NextToken"] = next_token
+            resp = cw_client.list_metrics(**params)
+            for metric in resp.get("Metrics") or []:
+                dim = next(
+                    (d for d in metric.get("Dimensions") or [] if d.get("Name") == "ModelId"),
+                    None,
+                )
+                if dim and dim.get("Value"):
+                    model_ids[dim["Value"]] = None
+            next_token = resp.get("NextToken")
+            if not next_token:
+                break
         return list(model_ids)
     except Exception as err:
         logger.warning("Could not list Bedrock model metrics %s", {"error": str(err)})
@@ -181,7 +193,7 @@ def _get_per_model_metrics(model_id: str) -> PerModelMetrics:
     start_time = end_time - timedelta(days=30)  # 30 days
     dimensions = [{"Name": "ModelId", "Value": model_id}]
 
-    def total(metric_name: str) -> float:
+    def fetch(metric_name: str, stat: str) -> list[dict[str, Any]]:
         try:
             response = cw_client.get_metric_statistics(
                 Namespace="AWS/Bedrock",
@@ -190,25 +202,27 @@ def _get_per_model_metrics(model_id: str) -> PerModelMetrics:
                 StartTime=start_time,
                 EndTime=end_time,
                 Period=86400,
-                Statistics=["Average"] if metric_name == "InvocationLatency" else ["Sum"],
+                Statistics=[stat],
             )
+            return list(response.get("Datapoints") or [])
         except Exception:
-            return 0
-        result: float = 0
-        for dp in response.get("Datapoints") or []:
-            value = dp.get("Sum")
-            if value is None:
-                value = dp.get("Average")
-            result += value if value is not None else 0
-        return result
+            return []
+
+    def total(metric_name: str) -> float:
+        return sum(float(dp.get("Sum") or 0) for dp in fetch(metric_name, "Sum"))
+
+    def average(metric_name: str) -> float:
+        dps = fetch(metric_name, "Average")
+        values = [float(dp["Average"]) for dp in dps if dp.get("Average") is not None]
+        return sum(values) / len(values) if values else 0.0
 
     return PerModelMetrics(
-        input_tokens=total("InputTokens"),
-        output_tokens=total("OutputTokens"),
+        input_tokens=total("InputTokenCount"),
+        output_tokens=total("OutputTokenCount"),
         invocations=total("Invocations"),
         cache_read_input_tokens=total("CacheReadInputTokenCount"),
         cache_write_input_tokens=total("CacheWriteInputTokenCount"),
-        avg_latency_ms=total("InvocationLatency"),
+        avg_latency_ms=average("InvocationLatency"),
     )
 
 

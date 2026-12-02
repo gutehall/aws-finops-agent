@@ -41,7 +41,12 @@ def analyze_msk_clusters() -> list[OptimizationRecommendation]:
                 continue
             try:
                 details = _get_cluster_details(arn)
-                metrics = _get_msk_metrics(arn)
+                cluster_name = (
+                    (details or {}).get("ClusterName")
+                    or cluster.get("ClusterName")
+                    or arn.split("/")[-1]
+                )
+                metrics = _get_msk_metrics(cluster_name)
                 recommendations.extend(_analyze_msk_cluster(details, metrics))
             except Exception:
                 logger.exception("Error analyzing MSK cluster %s", arn)
@@ -78,17 +83,15 @@ def _get_cluster_details(cluster_arn: str) -> dict[str, Any] | None:
         return None
 
 
-def _get_msk_metrics(cluster_arn: str) -> MskMetrics:
+def _get_msk_metrics(cluster_name: str) -> MskMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
-    # As in the TypeScript analyzer, the "Cluster Name" dimension gets the ARN's last segment.
-    dimension_value = cluster_arn.split("/")[-1]
 
     def average(metric_name: str) -> float:
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/Kafka",
             MetricName=metric_name,
-            Dimensions=[{"Name": "Cluster Name", "Value": dimension_value}],
+            Dimensions=[{"Name": "Cluster Name", "Value": cluster_name}],
             StartTime=start_time,
             EndTime=end_time,
             Period=3600,
@@ -103,7 +106,7 @@ def _get_msk_metrics(cluster_arn: str) -> MskMetrics:
         messages_in = average("MessagesInPerSec")
         return MskMetrics(bytes_in, bytes_out, messages_in)
     except Exception:
-        logger.warning("Could not fetch MSK metrics for %s", cluster_arn)
+        logger.warning("Could not fetch MSK metrics for %s", cluster_name)
         return MskMetrics(0, 0, 0)
 
 

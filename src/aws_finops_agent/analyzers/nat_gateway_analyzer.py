@@ -133,23 +133,43 @@ class NatGatewayAnalyzer:
 
     def _get_all_vpcs(self) -> list[dict[str, Any]]:
         try:
-            response = ec2_client.describe_vpcs()
-            return list(response.get("Vpcs") or [])
+            vpcs: list[dict[str, Any]] = []
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {}
+                if next_token:
+                    params["NextToken"] = next_token
+                response = ec2_client.describe_vpcs(**params)
+                vpcs.extend(response.get("Vpcs") or [])
+                next_token = response.get("NextToken")
+                if not next_token:
+                    break
+            return vpcs
         except Exception:
             logger.exception("Error getting VPCs")
             return []
 
     def _get_nat_gateways_for_vpc(self, vpc_id: str) -> list[dict[str, Any]]:
         try:
-            response = ec2_client.describe_nat_gateways(
-                Filter=[
-                    {"Name": "vpc-id", "Values": [vpc_id]},
-                    {"Name": "state", "Values": ["available"]},
-                ]
-            )
-            nat_gateways = list(response.get("NatGateways") or [])
-            for nat in nat_gateways:
-                record_identity(id=nat.get("NatGatewayId"), tags=nat.get("Tags") or [])
+            nat_gateways: list[dict[str, Any]] = []
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "Filter": [
+                        {"Name": "vpc-id", "Values": [vpc_id]},
+                        {"Name": "state", "Values": ["available"]},
+                    ]
+                }
+                if next_token:
+                    params["NextToken"] = next_token
+                response = ec2_client.describe_nat_gateways(**params)
+                page = list(response.get("NatGateways") or [])
+                for nat in page:
+                    record_identity(id=nat.get("NatGatewayId"), tags=nat.get("Tags"))
+                nat_gateways.extend(page)
+                next_token = response.get("NextToken")
+                if not next_token:
+                    break
             return nat_gateways
         except Exception:
             logger.exception("Error getting NAT Gateways for VPC %s:", vpc_id)
@@ -157,12 +177,20 @@ class NatGatewayAnalyzer:
 
     def _get_vpc_endpoints_for_vpc(self, vpc_id: str) -> list[dict[str, Any]]:
         try:
-            response = ec2_client.describe_vpc_endpoints(
-                Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
-            )
-            endpoints = list(response.get("VpcEndpoints") or [])
-            for endpoint in endpoints:
-                record_identity(id=endpoint.get("VpcEndpointId"), tags=endpoint.get("Tags") or [])
+            endpoints: list[dict[str, Any]] = []
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {"Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]}
+                if next_token:
+                    params["NextToken"] = next_token
+                response = ec2_client.describe_vpc_endpoints(**params)
+                page = list(response.get("VpcEndpoints") or [])
+                for endpoint in page:
+                    record_identity(id=endpoint.get("VpcEndpointId"), tags=endpoint.get("Tags"))
+                endpoints.extend(page)
+                next_token = response.get("NextToken")
+                if not next_token:
+                    break
             return endpoints
         except Exception:
             logger.exception("Error getting VPC Endpoints for VPC %s:", vpc_id)

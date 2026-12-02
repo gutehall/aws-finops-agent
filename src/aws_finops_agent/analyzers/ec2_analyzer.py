@@ -281,7 +281,8 @@ class EC2Analyzer:
                 continue
 
             instance_cost = self._get_instance_price(instance_type, _instance_region(instance))
-            total_cost += instance_cost
+            if _state(instance) == "running":
+                total_cost += instance_cost
 
             # Get metrics for the configured window
             metrics = self._get_instance_metrics(instance_id)
@@ -591,15 +592,23 @@ class EC2Analyzer:
         and size (EBS pricing, eu-west-1 approximation).
         """
         try:
-            response = ec2_client.describe_volumes(
-                Filters=[{"Name": "attachment.instance-id", "Values": [instance_id]}]
-            )
             total = 0.0
-            for vol in response.get("Volumes") or []:
-                volume_type = vol.get("VolumeType") or "gp3"
-                price_per_gb = _EBS_PRICE_PER_GB.get(volume_type, 0.08)
-                size = vol.get("Size")
-                total += (size if size is not None else 0) * price_per_gb
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {
+                    "Filters": [{"Name": "attachment.instance-id", "Values": [instance_id]}]
+                }
+                if next_token:
+                    params["NextToken"] = next_token
+                response = ec2_client.describe_volumes(**params)
+                for vol in response.get("Volumes") or []:
+                    volume_type = vol.get("VolumeType") or "gp3"
+                    price_per_gb = _EBS_PRICE_PER_GB.get(volume_type, 0.08)
+                    size = vol.get("Size")
+                    total += (size if size is not None else 0) * price_per_gb
+                next_token = response.get("NextToken")
+                if not next_token:
+                    break
             return total
         except Exception as error:
             logger.warning("[EC2Analyzer] Could not fetch EBS volumes for %s: %r", instance_id, error)
@@ -818,10 +827,11 @@ class EC2Analyzer:
         """Available instance sizes for a family, cheapest first, and their price source."""
         sizes: list[InstanceTypeInfo] = []
         quotes: list[PriceQuote] = []
+        prefix = f"{instance_family}."
 
         # Get all instance types in the family
         for instance_type, (v_cpus, memory_gb) in _INSTANCE_TYPE_SPECS.items():
-            if instance_type.startswith(instance_family):
+            if instance_type.startswith(prefix):
                 quote = self._quote_instance_price(instance_type, region)
                 if quote.price > 0:
                     quotes.append(quote)
@@ -831,6 +841,7 @@ class EC2Analyzer:
                             memory_gb=memory_gb,
                             network_performance="Up to 10 Gbps",  # Simplified
                             cost_per_month=quote.price,
+                            instance_type=instance_type,
                         )
                     )
 

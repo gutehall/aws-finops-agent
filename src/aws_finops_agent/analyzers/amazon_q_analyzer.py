@@ -48,9 +48,11 @@ def analyze_amazon_q() -> list[OptimizationRecommendation]:
             app_id = app["applicationId"]
             try:
                 app_detail = client.get_application(applicationId=app_id)
-                # As in the TypeScript: GetApplication returns the fields at the top level, so
-                # this nested `application` key is never present and every app is skipped.
-                application: dict[str, Any] | None = app_detail.get("application")
+                application: dict[str, Any] = (
+                    app_detail.get("application")
+                    if isinstance(app_detail.get("application"), dict)
+                    else app_detail
+                )
                 if not application or not application.get("applicationId"):
                     continue
 

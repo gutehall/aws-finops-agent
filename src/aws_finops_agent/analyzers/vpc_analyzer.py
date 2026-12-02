@@ -1,7 +1,7 @@
 """VPC Analyzer.
 
-Consolidates NAT Gateway, VPC Endpoint, VPC peering, and data transfer analysis.
-Reuses the NAT Gateway analyzer for NAT and endpoint logic; adds peering and data transfer.
+Analyzes VPC peering inefficiencies and cross-AZ data transfer in VPC context.
+(NAT Gateways and VPC Endpoints are handled by the dedicated NatGatewayAnalyzer.)
 """
 
 from __future__ import annotations
@@ -9,13 +9,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from aws_finops_agent.analyzers.nat_gateway_analyzer import NatGatewayAnalyzer
-from aws_finops_agent.aws.scan_scope import regional_client
-from aws_finops_agent.models import (
-    OptimizationConfidence,
-    OptimizationRecommendation,
-    OptimizationResourceType,
-)
+from aws_finops_agent.aws.scan_scope import regional_client, scan_region
+from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.services.data_transfer_optimization_service import (
     DataTransferOptimizationService,
 )
@@ -25,86 +20,18 @@ logger = logging.getLogger(__name__)
 
 ec2_client = regional_client("ec2")
 
-# The TypeScript threshold config has no override source, so its defaults always apply.
 INTER_AZ_COST_THRESHOLD_USD = 30
 
 
 def analyze_vpc() -> list[OptimizationRecommendation]:
-    """Network routing (NAT, endpoints), VPC peering inefficiencies, and data transfer."""
+    """VPC peering inefficiencies and cross-AZ data transfer."""
     try:
         return [
-            *_analyze_nat_gateway_routing(),
             *_analyze_vpc_peering_inefficiencies(),
             *_analyze_vpc_data_transfer_costs(),
         ]
     except Exception:
         logger.exception("VPC analysis failed")
-        return []
-
-
-def _severity_confidence(severity: str) -> OptimizationConfidence:
-    if severity in ("critical", "high"):
-        return "HIGH"
-    return "MEDIUM" if severity == "medium" else "LOW"
-
-
-def _analyze_nat_gateway_routing() -> list[OptimizationRecommendation]:
-    """Delegate NAT Gateway and VPC Endpoint analysis to NatGatewayAnalyzer, mapping its
-    result back to recommendations.
-    """
-    try:
-        result = NatGatewayAnalyzer().analyze()
-        recs: list[OptimizationRecommendation] = []
-
-        for waste in result.waste_detected:
-            resource_type: OptimizationResourceType = (
-                "VPC_ENDPOINT" if waste.resource_type == "VPC_ENDPOINT" else "NAT_GATEWAY"
-            )
-            recs.append(
-                OptimizationRecommendation(
-                    resource_id=waste.resource_id,
-                    resource_type=resource_type,
-                    current_configuration={
-                        "wasteType": waste.waste_type,
-                        "description": waste.description,
-                    },
-                    recommended_configuration={"action": waste.recommendation},
-                    estimated_monthly_savings=waste.estimated_monthly_cost,
-                    confidence=_severity_confidence(waste.severity),
-                    action_type=(
-                        "TERMINATE" if waste.waste_type in ("orphaned", "unused") else "MODIFY"
-                    ),
-                    reasoning=waste.description,
-                    auto_executable=waste.auto_remediable,
-                    tags={},
-                )
-            )
-
-        for rec in result.recommendations:
-            confidence: OptimizationConfidence = (
-                "HIGH"
-                if rec.confidence == "high"
-                else "MEDIUM"
-                if rec.confidence == "medium"
-                else "LOW"
-            )
-            recs.append(
-                OptimizationRecommendation(
-                    resource_id=rec.resource_id,
-                    resource_type=rec.resource_type,  # type: ignore[arg-type]
-                    current_configuration={"configuration": rec.current_configuration},
-                    recommended_configuration={"configuration": rec.recommended_configuration},
-                    estimated_monthly_savings=rec.estimated_monthly_savings,
-                    confidence=confidence,
-                    action_type="MODIFY",
-                    reasoning=rec.reasoning,
-                    auto_executable=False,
-                    tags={},
-                )
-            )
-        return recs
-    except Exception:
-        logger.exception("NAT Gateway routing analysis failed")
         return []
 
 
@@ -202,13 +129,19 @@ def _get_vpc_peering_connections() -> list[dict[str, Any]]:
 
 def _vpc_has_peering_routes(vpc_id: str, peering_connection_id: str) -> bool:
     try:
-        response = ec2_client.describe_route_tables(
-            Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
-        )
-        for rt in response.get("RouteTables") or []:
-            for route in rt.get("Routes") or []:
-                if route.get("VpcPeeringConnectionId") == peering_connection_id:
-                    return True
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]}
+            if next_token:
+                params["NextToken"] = next_token
+            response = ec2_client.describe_route_tables(**params)
+            for rt in response.get("RouteTables") or []:
+                for route in rt.get("Routes") or []:
+                    if route.get("VpcPeeringConnectionId") == peering_connection_id:
+                        return True
+            next_token = response.get("NextToken")
+            if not next_token:
+                break
         return False
     except Exception:
         return False
@@ -221,15 +154,21 @@ def _analyze_vpc_data_transfer_costs() -> list[OptimizationRecommendation]:
         if not _check_has_multi_az_vpcs():
             return recommendations
 
-        breakdown = DataTransferOptimizationService().get_data_transfer_cost_breakdown().breakdown
+        region = scan_region()
+        breakdown = (
+            DataTransferOptimizationService(region=region)
+            .get_data_transfer_cost_breakdown()
+            .breakdown
+        )
         inter_az_cost = breakdown.inter_az_cost
         if inter_az_cost >= INTER_AZ_COST_THRESHOLD_USD and inter_az_cost > 0:
             recommendations.append(
                 OptimizationRecommendation(
-                    resource_id="vpc-data-transfer-inter-az",
+                    resource_id=f"vpc-data-transfer-inter-az-{region}",
                     resource_type="DATA_TRANSFER",
                     current_configuration={
                         "category": "interAZ",
+                        "region": region,
                         "monthlyCostUsd": to_fixed(inter_az_cost, 2),
                         "vpcContext": True,
                     },
@@ -243,10 +182,10 @@ def _analyze_vpc_data_transfer_costs() -> list[OptimizationRecommendation]:
                     confidence="MEDIUM",
                     action_type="MODIFY",
                     reasoning=(
-                        f"Cross-AZ data transfer costs ${to_fixed(inter_az_cost, 2)}/month. "
-                        "VPCs span multiple Availability Zones. Consider consolidating workloads "
-                        "to fewer AZs where high availability is not required to reduce data "
-                        "transfer costs."
+                        f"Cross-AZ data transfer costs ${to_fixed(inter_az_cost, 2)}/month "
+                        f"in {region}. VPCs span multiple Availability Zones. Consider "
+                        "consolidating workloads to fewer AZs where high availability is "
+                        "not required to reduce data transfer costs."
                     ),
                     auto_executable=False,
                     tags={},
@@ -260,20 +199,37 @@ def _analyze_vpc_data_transfer_costs() -> list[OptimizationRecommendation]:
 
 def _check_has_multi_az_vpcs() -> bool:
     try:
-        for vpc in ec2_client.describe_vpcs().get("Vpcs") or []:
-            vpc_id = vpc.get("VpcId")
-            if not vpc_id:
-                continue
-            subnet_response = ec2_client.describe_subnets(
-                Filters=[{"Name": "vpc-id", "Values": [vpc_id]}]
-            )
-            azs = {
-                s.get("AvailabilityZone")
-                for s in subnet_response.get("Subnets") or []
-                if s.get("AvailabilityZone")
-            }
-            if len(azs) >= 2:
-                return True
+        vpc_token: str | None = None
+        while True:
+            vpc_params: dict[str, Any] = {}
+            if vpc_token:
+                vpc_params["NextToken"] = vpc_token
+            vpc_resp = ec2_client.describe_vpcs(**vpc_params)
+            for vpc in vpc_resp.get("Vpcs") or []:
+                vpc_id = vpc.get("VpcId")
+                if not vpc_id:
+                    continue
+                azs: set[str] = set()
+                sub_token: str | None = None
+                while True:
+                    sub_params: dict[str, Any] = {
+                        "Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]
+                    }
+                    if sub_token:
+                        sub_params["NextToken"] = sub_token
+                    subnet_response = ec2_client.describe_subnets(**sub_params)
+                    for subnet in subnet_response.get("Subnets") or []:
+                        az = subnet.get("AvailabilityZone")
+                        if az:
+                            azs.add(az)
+                    if len(azs) >= 2:
+                        return True
+                    sub_token = subnet_response.get("NextToken")
+                    if not sub_token:
+                        break
+            vpc_token = vpc_resp.get("NextToken")
+            if not vpc_token:
+                break
         return False
     except Exception:
         return False

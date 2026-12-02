@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from aws_finops_agent.aws.scan_scope import current_scan_context, global_client
-from aws_finops_agent.data.fallback_pricing import REGIONS
+from aws_finops_agent.data.fallback_pricing import FARGATE, REGIONS
 from aws_finops_agent.models import PriceSource
 from aws_finops_agent.utils.js_number import parse_float
 
@@ -104,14 +104,30 @@ _REGION_NAMES: dict[str, str] = {
     "eu-west-2": "EU (London)",
     "eu-west-3": "EU (Paris)",
     "eu-central-1": "EU (Frankfurt)",
+    "eu-central-2": "Europe (Zurich)",
     "eu-north-1": "EU (Stockholm)",
+    "eu-south-1": "EU (Milan)",
+    "eu-south-2": "Europe (Spain)",
+    "ap-east-1": "Asia Pacific (Hong Kong)",
     "ap-northeast-1": "Asia Pacific (Tokyo)",
     "ap-northeast-2": "Asia Pacific (Seoul)",
+    "ap-northeast-3": "Asia Pacific (Osaka)",
     "ap-southeast-1": "Asia Pacific (Singapore)",
     "ap-southeast-2": "Asia Pacific (Sydney)",
+    "ap-southeast-3": "Asia Pacific (Jakarta)",
+    "ap-southeast-4": "Asia Pacific (Melbourne)",
+    "ap-southeast-5": "Asia Pacific (Malaysia)",
+    "ap-southeast-7": "Asia Pacific (Thailand)",
     "ap-south-1": "Asia Pacific (Mumbai)",
+    "ap-south-2": "Asia Pacific (Hyderabad)",
     "sa-east-1": "South America (Sao Paulo)",
     "ca-central-1": "Canada (Central)",
+    "ca-west-1": "Canada West (Calgary)",
+    "me-south-1": "Middle East (Bahrain)",
+    "me-central-1": "Middle East (UAE)",
+    "af-south-1": "Africa (Cape Town)",
+    "il-central-1": "Israel (Tel Aviv)",
+    "mx-central-1": "Mexico (Central)",
 }
 
 _SERVICE_CODES: dict[str, str] = {
@@ -348,33 +364,14 @@ class AWSPricingService:
     def _get_fargate_fallback_price(
         pricing_type: FargatePricingType, region: str, architecture: FargateArchitecture
     ) -> float:
-        """Embedded Fargate rates per hour (updated 2026-03)."""
+        """Embedded Fargate rates per hour from fallback_pricing.FARGATE."""
         is_arm = architecture == "arm64"
-        # ARM (Graviton2) is ~20% cheaper than x86.
-        fallback: dict[str, dict[str, float]] = {
-            "vcpu": {
-                "us-east-1": 0.03238 if is_arm else 0.04048,
-                "us-east-2": 0.03238 if is_arm else 0.04048,
-                "us-west-1": 0.03471 if is_arm else 0.04335,
-                "us-west-2": 0.03238 if is_arm else 0.04048,
-                "eu-west-1": 0.03565 if is_arm else 0.04452,
-                "eu-central-1": 0.03638 if is_arm else 0.04543,
-                "ap-southeast-1": 0.03638 if is_arm else 0.04543,
-                "ap-northeast-1": 0.03638 if is_arm else 0.04543,
-            },
-            "memory": {
-                "us-east-1": 0.003560 if is_arm else 0.004445,
-                "us-east-2": 0.003560 if is_arm else 0.004445,
-                "us-west-1": 0.003815 if is_arm else 0.004769,
-                "us-west-2": 0.003560 if is_arm else 0.004445,
-                "eu-west-1": 0.003920 if is_arm else 0.004899,
-                "eu-central-1": 0.003999 if is_arm else 0.004997,
-                "ap-southeast-1": 0.003999 if is_arm else 0.004997,
-                "ap-northeast-1": 0.003999 if is_arm else 0.004997,
-            },
-        }
-        table = fallback[pricing_type]
-        return table.get(region, table["us-east-1"])
+        if pricing_type == "vcpu":
+            key = "vcpuPerHourArm64" if is_arm else "vcpuPerHour"
+        else:
+            key = "memoryGBPerHourArm64" if is_arm else "memoryGBPerHour"
+        region_table = FARGATE.get(region) or FARGATE["us-east-1"]
+        return region_table[key]
 
     # ------------------------------------------------------------------ Price List
 
@@ -417,11 +414,60 @@ class AWSPricingService:
                 _term_match("deploymentOption", "Single-AZ"),
                 _term_match("licenseModel", "No license required"),
             ]
-        return []
+        if service_code == "AmazonElastiCache":
+            return [
+                _term_match("instanceType", instance_type),
+                _term_match("location", region_name),
+                _term_match("locationType", "AWS Region"),
+            ]
+        if service_code == "AmazonES":
+            return [
+                _term_match("instanceType", instance_type),
+                _term_match("location", region_name),
+            ]
+        if service_code == "AmazonRedshift":
+            return [
+                _term_match("instanceType", instance_type),
+                _term_match("location", region_name),
+                _term_match("productFamily", "Compute Instance"),
+            ]
+        if service_code == "AmazonSageMaker":
+            return [
+                _term_match("instanceType", instance_type),
+                _term_match("location", region_name),
+            ]
+        if service_code == "AmazonS3":
+            return [
+                _term_match("location", region_name),
+                _term_match("storageClass", instance_type),
+                _term_match("productFamily", "Storage"),
+            ]
+        if service_code == "AmazonEFS":
+            return [
+                _term_match("location", region_name),
+                _term_match("storageClass", instance_type),
+                _term_match("productFamily", "Storage"),
+            ]
+        if service_code == "AmazonSQS":
+            return [
+                _term_match("location", region_name),
+                _term_match("queueType", instance_type),
+            ]
+        if service_code == "AmazonApiGateway":
+            return [
+                _term_match("location", region_name),
+                _term_match("usagetype", instance_type),
+            ]
+        if service_code == "AWSLambda":
+            return [
+                _term_match("location", region_name),
+                _term_match("group", instance_type),
+            ]
+        return [_term_match("location", region_name)]
 
     @staticmethod
     def _parse_pricing_data(price_item: str, service_code: str) -> float:
-        """Hourly on-demand price of the first term and dimension, as monthly (730 h)."""
+        """On-demand price of the first term and dimension; hourly rates scaled by 730 h."""
         try:
             product = json.loads(price_item)
             terms = (product.get("terms") or {}).get("OnDemand")
@@ -431,6 +477,14 @@ class AWSPricingService:
             price_dimensions = term["priceDimensions"]
             dimension = price_dimensions[_first_key(price_dimensions)]
             price_per_unit = parse_float(dimension["pricePerUnit"]["USD"])
+            unit = (dimension.get("unit") or "").lower()
+            if unit and (
+                "mo" in unit
+                or "month" in unit
+                or "request" in unit
+                or unit in ("gb", "quantity")
+            ):
+                return price_per_unit
             return price_per_unit * 730
         except Exception as error:
             logger.error("Error parsing pricing data: %r", error)

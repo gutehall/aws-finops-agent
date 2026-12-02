@@ -306,11 +306,28 @@ def join_identity(
     return joined
 
 
+def _arn_resource_matches(arn: str, id: str) -> bool:
+    """True when `arn` identifies `id` (full ARN, exact resource part, or final segment)."""
+    if arn == id:
+        return True
+    parts = arn.split(":", 5)
+    if len(parts) < 6:
+        return False
+    resource = parts[5]
+    if resource == id:
+        return True
+    if "/" in resource and resource.rsplit("/", 1)[1] == id:
+        return True
+    if ":" in resource and resource.rsplit(":", 1)[1] == id:
+        return True
+    return False
+
+
 def _match_arn(resources: list[dict[str, Any]], id: str) -> dict[str, Any] | None:
-    """The resource whose ARN ends with `/id` or `:id`. ARNs are only read, never built."""
+    """The resource whose ARN identifies `id`. ARNs are only read, never built."""
     for resource in resources:
         arn = resource.get("ResourceARN")
-        if arn is not None and (arn.endswith(f"/{id}") or arn.endswith(f":{id}")):
+        if arn is not None and _arn_resource_matches(arn, id):
             return resource
     return None
 

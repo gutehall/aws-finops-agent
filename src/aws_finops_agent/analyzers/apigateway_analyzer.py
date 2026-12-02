@@ -151,10 +151,11 @@ def _get_api_gateway_metrics(api: dict[str, Any], stage: dict[str, Any]) -> ApiG
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
     api_id: str = api["id"]
+    api_name: str = api.get("name") or api_id
     stage_name: str = stage.get("stageName") or ""
 
     def metric(name: str) -> list[dict[str, Any]]:
-        return _get_api_metric(api_id, stage_name, name, start_time, end_time)
+        return _get_api_metric(api_name, stage_name, name, start_time, end_time)
 
     request_count = metric("Count")
     cache_hit_count = metric("CacheHitCount")
@@ -180,9 +181,9 @@ def _get_api_gateway_metrics(api: dict[str, Any], stage: dict[str, Any]) -> ApiG
     transfer_quote = _get_api_gateway_pricing("dataTransfer", api_region)
 
     request_cost = total_requests * rest_quote.price
-    caching_cost = caching_quote.price * 24 * 14 if stage.get("cacheClusterEnabled") else 0
+    caching_cost_monthly = caching_quote.price * 730 if stage.get("cacheClusterEnabled") else 0.0
     data_transfer_cost = (total_data_processed / (1024 * 1024 * 1024)) * transfer_quote.price
-    monthly_cost = (request_cost + caching_cost + data_transfer_cost) * 2  # Extrapolate to monthly
+    monthly_cost = (request_cost + data_transfer_cost) * (30 / 7) + caching_cost_monthly
 
     return ApiGatewayMetrics(
         api_id=api_id,
@@ -216,12 +217,12 @@ def _average(datapoints: list[dict[str, Any]]) -> float:
 
 
 def _get_api_metric(
-    api_id: str, stage: str, metric_name: str, start_time: datetime, end_time: datetime
+    api_name: str, stage: str, metric_name: str, start_time: datetime, end_time: datetime
 ) -> list[dict[str, Any]]:
     response = cloudwatch_client.get_metric_statistics(
         Namespace="AWS/ApiGateway",
         MetricName=metric_name,
-        Dimensions=[{"Name": "ApiName", "Value": api_id}, {"Name": "Stage", "Value": stage}],
+        Dimensions=[{"Name": "ApiName", "Value": api_name}, {"Name": "Stage", "Value": stage}],
         StartTime=start_time,
         EndTime=end_time,
         Period=3600,  # 1 hour
@@ -294,7 +295,7 @@ def _analyze_api_gateway(
                 action_type="TERMINATE",
                 reasoning=(
                     f"API stage has received {js_str(metrics.request_count)} requests in the "
-                    "last 14 days. Consider removing if no longer needed."
+                    "last 7 days. Consider removing if no longer needed."
                 ),
                 auto_executable=False,
                 tags=metrics.tags,

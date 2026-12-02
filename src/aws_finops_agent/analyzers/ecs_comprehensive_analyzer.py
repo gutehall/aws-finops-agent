@@ -15,7 +15,7 @@ import re
 import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Literal
 
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.identity import record_identity
@@ -240,8 +240,8 @@ class ECSComprehensiveAnalyzer:
                 if service_waste:
                     result.waste_detected.append(service_waste)
 
-            # Analyze running tasks (sample)
-            for task in self._get_cluster_tasks(cluster_arn, 10):
+            # Analyze running tasks
+            for task in self._get_cluster_tasks(cluster_arn):
                 if task.get("launchType") == "FARGATE":
                     summary.fargate_task_count += 1
                 if task.get("launchType") == "EC2":
@@ -266,15 +266,27 @@ class ECSComprehensiveAnalyzer:
 
     def _get_all_clusters(self) -> list[dict[str, Any]]:
         try:
-            list_response = ecs_client.list_clusters(maxResults=100)
-            cluster_arns = list_response.get("clusterArns") or []
+            cluster_arns: list[str] = []
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {"maxResults": 100}
+                if next_token:
+                    params["nextToken"] = next_token
+                list_response = ecs_client.list_clusters(**params)
+                cluster_arns.extend(list_response.get("clusterArns") or [])
+                next_token = list_response.get("nextToken")
+                if not next_token:
+                    break
             if not cluster_arns:
                 return []
 
-            describe_response = ecs_client.describe_clusters(
-                clusters=cluster_arns, include=["STATISTICS", "TAGS"]
-            )
-            clusters = describe_response.get("clusters") or []
+            clusters: list[dict[str, Any]] = []
+            for start in range(0, len(cluster_arns), 100):
+                batch = cluster_arns[start : start + 100]
+                describe_response = ecs_client.describe_clusters(
+                    clusters=batch, include=["STATISTICS", "TAGS"]
+                )
+                clusters.extend(describe_response.get("clusters") or [])
             return [cluster for cluster in clusters if cluster.get("clusterName")]
         except Exception:
             logger.exception("Failed to get ECS clusters")
@@ -335,19 +347,32 @@ class ECSComprehensiveAnalyzer:
 
     def _get_cluster_services(self, cluster_arn: str) -> list[dict[str, Any]]:
         try:
-            list_response = ecs_client.list_services(cluster=cluster_arn, maxResults=100)
-            service_arns = list_response.get("serviceArns") or []
+            service_arns: list[str] = []
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": 100}
+                if next_token:
+                    params["nextToken"] = next_token
+                list_response = ecs_client.list_services(**params)
+                service_arns.extend(list_response.get("serviceArns") or [])
+                next_token = list_response.get("nextToken")
+                if not next_token:
+                    break
             if not service_arns:
                 return []
 
-            describe_response = ecs_client.describe_services(
-                cluster=cluster_arn, services=service_arns, include=["TAGS"]
-            )
-            services = describe_response.get("services") or []
-            # Described with include: ['TAGS'], so no tags means none.
-            for service in services:
-                record_identity(id=service.get("serviceName"), tags=service.get("tags") or [])
-            return list(services)
+            services: list[dict[str, Any]] = []
+            # DescribeServices accepts at most 10 services per request.
+            for i in range(0, len(service_arns), 10):
+                batch = service_arns[i : i + 10]
+                describe_response = ecs_client.describe_services(
+                    cluster=cluster_arn, services=batch, include=["TAGS"]
+                )
+                batch_services = describe_response.get("services") or []
+                for service in batch_services:
+                    record_identity(id=service.get("serviceName"), tags=service.get("tags") or [])
+                services.extend(batch_services)
+            return services
         except Exception:
             logger.exception("Failed to get services for cluster %s", cluster_arn)
             return []
@@ -416,20 +441,41 @@ class ECSComprehensiveAnalyzer:
             recommendations=recommendations,
         )
 
-    def _get_cluster_tasks(self, cluster_arn: str, max_tasks: int = 10) -> list[dict[str, Any]]:
+    def _get_cluster_tasks(
+        self, cluster_arn: str, max_tasks: int | None = None
+    ) -> list[dict[str, Any]]:
         try:
-            list_response = ecs_client.list_tasks(cluster=cluster_arn, maxResults=max_tasks)
-            task_arns = list_response.get("taskArns") or []
+            task_arns: list[str] = []
+            next_token: str | None = None
+            while True:
+                page_size = 100
+                if max_tasks is not None:
+                    remaining = max_tasks - len(task_arns)
+                    if remaining <= 0:
+                        break
+                    page_size = min(100, remaining)
+                params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": page_size}
+                if next_token:
+                    params["nextToken"] = next_token
+                list_response = ecs_client.list_tasks(**params)
+                task_arns.extend(list_response.get("taskArns") or [])
+                next_token = list_response.get("nextToken")
+                if not next_token:
+                    break
             if not task_arns:
                 return []
 
-            describe_response = ecs_client.describe_tasks(
-                cluster=cluster_arn, tasks=task_arns, include=["TAGS"]
-            )
-            tasks = describe_response.get("tasks") or []
-            for task in tasks:
-                record_identity(id=task.get("taskArn"), tags=task.get("tags") or [])
-            return list(tasks)
+            tasks: list[dict[str, Any]] = []
+            for start in range(0, len(task_arns), 100):
+                batch = task_arns[start : start + 100]
+                describe_response = ecs_client.describe_tasks(
+                    cluster=cluster_arn, tasks=batch, include=["TAGS"]
+                )
+                batch_tasks = describe_response.get("tasks") or []
+                for task in batch_tasks:
+                    record_identity(id=task.get("taskArn"), tags=task.get("tags"))
+                tasks.extend(batch_tasks)
+            return tasks
         except Exception:
             logger.exception("Failed to get tasks for cluster %s", cluster_arn)
             return []
@@ -622,18 +668,27 @@ class ECSComprehensiveAnalyzer:
 
     def _get_container_instances(self, cluster_arn: str) -> list[dict[str, Any]]:
         try:
-            list_response = ecs_client.list_tasks(
-                cluster=cluster_arn, launchType="EC2", maxResults=100
-            )
-            task_arns = list_response.get("taskArns") or []
-            if not task_arns:
+            instance_arns: list[str] = []
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": 100}
+                if next_token:
+                    params["nextToken"] = next_token
+                list_response = ecs_client.list_container_instances(**params)
+                instance_arns.extend(list_response.get("containerInstanceArns") or [])
+                next_token = list_response.get("nextToken")
+                if not next_token:
+                    break
+            if not instance_arns:
                 return []
 
-            # As the TypeScript analyzer: the task ARNs are passed as container instances.
-            describe_response = ecs_client.describe_container_instances(
-                cluster=cluster_arn, containerInstances=task_arns[:10]  # Sample
-            )
-            return list(describe_response.get("containerInstances") or [])
+            instances: list[dict[str, Any]] = []
+            for i in range(0, len(instance_arns), 100):
+                describe_response = ecs_client.describe_container_instances(
+                    cluster=cluster_arn, containerInstances=instance_arns[i : i + 100]
+                )
+                instances.extend(describe_response.get("containerInstances") or [])
+            return instances
         except Exception as error:
             logger.warning(
                 "Failed to get container instances for cluster %s: %r", cluster_arn, error
@@ -666,36 +721,50 @@ class ECSComprehensiveAnalyzer:
                 if task_def:
                     cpu = _parse_int(task_def.get("cpu") or "256")
                     memory_mb = _parse_int(task_def.get("memory") or "512")
-                    task_quote = self._estimate_task_cost("FARGATE", js_str(cpu), js_str(memory_mb))
+                    runtime_platform = task_def.get("runtimePlatform") or {}
+                    arch: Literal["x86_64", "arm64"] = (
+                        "arm64"
+                        if runtime_platform.get("cpuArchitecture") == "ARM64"
+                        else "x86_64"
+                    )
+                    task_quote = self._estimate_task_cost(
+                        "FARGATE", js_str(cpu), js_str(memory_mb), arch
+                    )
                     return PriceQuote(task_quote.price * task_count, task_quote.source)
             return legacy_price(task_count * 30)  # Fallback estimate
         # EC2 launch type - cost is attributed to cluster
         return legacy_price(0)
 
-    def _estimate_task_cost(self, launch_type: str, cpu: str, memory: str) -> PriceQuote:
+    def _estimate_task_cost(
+        self,
+        launch_type: str,
+        cpu: str,
+        memory: str,
+        architecture: Literal["x86_64", "arm64"] = "x86_64",
+    ) -> PriceQuote:
         if launch_type != "FARGATE":
             return legacy_price(0)  # EC2 costs are at cluster level
 
         try:
             region = scan_region()
-            vcpu_quote = self._pricing_service.quote_on_demand_price(
-                "AmazonECS", "Fargate-vCPU-Hours:perCPU", region
-            )
-            memory_quote = self._pricing_service.quote_on_demand_price(
-                "AmazonECS", "Fargate-GB-Hours:perGB", region
+            vcpu_quote = self._pricing_service.quote_fargate_price("vcpu", region, architecture)
+            memory_quote = self._pricing_service.quote_fargate_price(
+                "memory", region, architecture
             )
             cpu_units = _parse_int(cpu) / 1024  # Convert to vCPUs
             memory_gb = _parse_int(memory) / 1024  # Convert to GB
 
             hourly_cost = cpu_units * vcpu_quote.price + memory_gb * memory_quote.price
-            # Monthly cost
-            return PriceQuote(hourly_cost * 24 * 30, combined_source(vcpu_quote, memory_quote))
+            # Monthly cost (730 hours/month)
+            return PriceQuote(hourly_cost * 730, combined_source(vcpu_quote, memory_quote))
         except Exception as error:
             logger.warning("Failed to get Fargate pricing, using estimate: %r", error)
             # Fallback pricing
             cpu_units = _parse_int(cpu) / 1024
             memory_gb = _parse_int(memory) / 1024
-            return legacy_price((cpu_units * 0.04048 + memory_gb * 0.004445) * 24 * 30)
+            vcpu_rate = 0.03238 if architecture == "arm64" else 0.04048
+            mem_rate = 0.00356 if architecture == "arm64" else 0.004445
+            return legacy_price((cpu_units * vcpu_rate + memory_gb * mem_rate) * 730)
 
     def _generate_service_recommendations(
         self, service: ServiceAnalysis

@@ -24,7 +24,7 @@ def test_splits_actions_into_right_sizing_and_waste():
     ]
     out = FunctionBasedAnalyzerAdapter("RDS", lambda: recs).analyze()
     assert (out.service_name, out.analyzed, out.resource_count) == ("RDS", True, 4)
-    assert out.total_monthly_cost == 13  # NaN counts as 0
+    assert out.total_monthly_cost == 0.0  # Function analyzers report savings, not total service spend
     assert [(r.resource_id, r.confidence, r.price_source) for r in out.recommendations] == [
         ("resize", "high", "price-list"), ("modify", "low", None),
     ]

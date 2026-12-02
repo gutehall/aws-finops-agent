@@ -73,9 +73,14 @@ def analyze_kms() -> list[OptimizationRecommendation]:
             if key.get("KeyManager") == "AWS":
                 continue
 
-            # As in the TypeScript: KeyMetadata has no KeyRotationEnabled, so this is always unset.
-            key_rotation_enabled = key.get("KeyRotationEnabled")
-            if not key_rotation_enabled and key.get("KeyUsage") == "ENCRYPT_DECRYPT":
+            key_rotation_enabled: bool | None = None
+            if key.get("KeyUsage") == "ENCRYPT_DECRYPT":
+                try:
+                    rot = client.get_key_rotation_status(KeyId=key["KeyId"])
+                    key_rotation_enabled = bool(rot.get("KeyRotationEnabled"))
+                except Exception:
+                    logger.warning("Could not fetch key rotation status for %s", key["KeyId"])
+            if key_rotation_enabled is False and key.get("KeyUsage") == "ENCRYPT_DECRYPT":
                 recs.append(
                     OptimizationRecommendation(
                         resource_id=key["Arn"],
@@ -88,11 +93,7 @@ def analyze_kms() -> list[OptimizationRecommendation]:
                             "disabled. Enable rotation for security compliance."
                         ),
                         auto_executable=False,
-                        current_configuration={
-                            "keyRotationEnabled": (
-                                False if key_rotation_enabled is None else key_rotation_enabled
-                            )
-                        },
+                        current_configuration={"keyRotationEnabled": False},
                         recommended_configuration={"keyRotationEnabled": True},
                         tags={},
                     )
@@ -105,11 +106,11 @@ def analyze_kms() -> list[OptimizationRecommendation]:
                         resource_id=key["Arn"],
                         resource_type="KMS",
                         action_type="MODIFY",
-                        estimated_monthly_savings=1,
+                        estimated_monthly_savings=0,
                         confidence="LOW",
                         reasoning=(
-                            f"KMS key {key['KeyId']} has no aliases. Verify it is still in use; "
-                            "unused keys cost $1/month."
+                            f"KMS key {key['KeyId']} has no aliases. Verify via CloudTrail "
+                            "whether it is still in use (unused CMKs cost $1/month)."
                         ),
                         auto_executable=False,
                         current_configuration={"aliasCount": 0},
