@@ -1,0 +1,399 @@
+"""Storage Services Analyzer.
+
+Analyzes EFS, FSx, and Glacier for cost optimization opportunities.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from aws_finops_agent.aws.scan_scope import regional_client, scan_region
+from aws_finops_agent.config import get_config
+from aws_finops_agent.models import OptimizationRecommendation, PriceSource
+from aws_finops_agent.services.aws_pricing_service import combined_source, get_pricing_service
+from aws_finops_agent.utils.js_number import to_fixed
+
+logger = logging.getLogger(__name__)
+
+efs_client = regional_client("efs")
+fsx_client = regional_client("fsx")
+s3_client = regional_client("s3")
+cloudwatch_client = regional_client("cloudwatch")
+
+
+@dataclass
+class FileSystemMetrics:
+    size_bytes: float
+    iops: float
+    throughput_mbps: float
+
+
+def _dynamic_pricing_enabled() -> bool:
+    value = get_config("ENABLE_DYNAMIC_PRICING")
+    return value is not None and value.lower() == "true"
+
+
+def _analyze_efs_file_systems() -> list[OptimizationRecommendation]:
+    recommendations: list[OptimizationRecommendation] = []
+    try:
+        file_systems = _get_all_efs_file_systems()
+        logger.info("Found %d EFS file systems", len(file_systems))
+        for fs in file_systems:
+            fs_id = fs.get("FileSystemId")
+            if not fs_id:
+                continue
+            try:
+                rec = _analyze_efs_file_system(fs, _get_efs_metrics(fs_id))
+                if rec:
+                    recommendations.append(rec)
+            except Exception:
+                logger.exception("Error analyzing EFS %s", fs_id)
+    except Exception:
+        logger.exception("EFS analysis failed")
+    return recommendations
+
+
+def _analyze_fsx_file_systems() -> list[OptimizationRecommendation]:
+    recommendations: list[OptimizationRecommendation] = []
+    try:
+        file_systems = _get_all_fsx_file_systems()
+        logger.info("Found %d FSx file systems", len(file_systems))
+        for fs in file_systems:
+            fs_id = fs.get("FileSystemId")
+            if not fs_id:
+                continue
+            try:
+                rec = _analyze_fsx_file_system(fs, _get_fsx_metrics(fs_id))
+                if rec:
+                    recommendations.append(rec)
+            except Exception:
+                logger.exception("Error analyzing FSx %s", fs_id)
+    except Exception:
+        logger.exception("FSx analysis failed")
+    return recommendations
+
+
+def _analyze_glacier_storage() -> list[OptimizationRecommendation]:
+    """S3 buckets with Glacier storage class."""
+    recommendations: list[OptimizationRecommendation] = []
+    try:
+        buckets = _get_all_s3_buckets()
+        logger.info("Found %d S3 buckets to check for Glacier usage", len(buckets))
+        for bucket in buckets:
+            name = bucket.get("Name")
+            if not name:
+                continue
+            try:
+                rec = _analyze_glacier_bucket(name)
+                if rec:
+                    recommendations.append(rec)
+            except Exception:
+                logger.exception("Error analyzing Glacier bucket %s", name)
+    except Exception:
+        logger.exception("Glacier analysis failed")
+    return recommendations
+
+
+def analyze_storage_services() -> list[OptimizationRecommendation]:
+    logger.info("Starting storage services analysis (EFS, FSx, Glacier)...")
+    try:
+        recommendations = [
+            *_analyze_efs_file_systems(),
+            *_analyze_fsx_file_systems(),
+            *_analyze_glacier_storage(),
+        ]
+        logger.info("Generated %d storage service recommendations", len(recommendations))
+        return recommendations
+    except Exception:
+        logger.exception("Storage services analysis failed")
+        return []
+
+
+def _datapoints(
+    namespace: str,
+    metric_name: str,
+    dimensions: list[dict[str, str]],
+    statistic: str,
+) -> list[dict[str, Any]]:
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=7)
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace=namespace,
+        MetricName=metric_name,
+        Dimensions=dimensions,
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=86400,
+        Statistics=[statistic],
+    )
+    return list(response.get("Datapoints") or [])
+
+
+def _last_average(points: list[dict[str, Any]]) -> float:
+    return float(points[-1].get("Average") or 0) if points else 0
+
+
+def _mean_average(points: list[dict[str, Any]]) -> float:
+    return sum(dp.get("Average") or 0 for dp in points) / len(points) if points else 0
+
+
+# EFS Helper Functions
+def _get_all_efs_file_systems() -> list[dict[str, Any]]:
+    file_systems: list[dict[str, Any]] = []
+    marker: str | None = None
+    while True:
+        params: dict[str, Any] = {"MaxItems": 100}
+        if marker:
+            params["Marker"] = marker
+        response = efs_client.describe_file_systems(**params)
+        file_systems.extend(response.get("FileSystems") or [])
+        marker = response.get("NextMarker")
+        if not marker:
+            break
+    return file_systems
+
+
+def _get_efs_metrics(file_system_id: str) -> FileSystemMetrics:
+    dimensions = [{"Name": "FileSystemId", "Value": file_system_id}]
+    try:
+        size = _datapoints("AWS/EFS", "StorageBytes", dimensions, "Average")
+        iops = _datapoints("AWS/EFS", "ClientConnections", dimensions, "Average")
+        throughput = _datapoints("AWS/EFS", "PercentIOLimit", dimensions, "Average")
+        return FileSystemMetrics(
+            size_bytes=_last_average(size),
+            iops=_mean_average(iops),
+            throughput_mbps=_mean_average(throughput),
+        )
+    except Exception:
+        logger.warning("Could not fetch EFS metrics for %s", file_system_id)
+        return FileSystemMetrics(0, 0, 0)
+
+
+def _analyze_efs_file_system(
+    fs: dict[str, Any], metrics: FileSystemMetrics
+) -> OptimizationRecommendation | None:
+    fs_id = fs.get("FileSystemId")
+    if not fs_id:
+        return None
+
+    size_gb = metrics.size_bytes / (1024 * 1024 * 1024)
+    region = (fs.get("AvailabilityZoneName") or "")[:-1] or scan_region()
+
+    # Check for unused EFS (no connections)
+    if metrics.iops == 0 and size_gb < 1:
+        return OptimizationRecommendation(
+            resource_id=fs_id,
+            resource_type="EFS",
+            action_type="TERMINATE",
+            estimated_monthly_savings=size_gb * 0.30,  # EFS Standard pricing ~$0.30/GB-month
+            price_source="legacy-table",
+            confidence="HIGH",
+            reasoning=(
+                f"EFS file system appears unused (no I/O activity, {to_fixed(size_gb, 2)} GB)"
+            ),
+            auto_executable=False,
+            current_configuration={},
+            recommended_configuration={},
+            tags={},
+        )
+
+    # Check for lifecycle policy recommendation
+    life_cycle_state = fs.get("LifeCycleState")
+    if size_gb > 100 and not (life_cycle_state and "transitioning" in life_cycle_state):
+        standard_price = 0.30  # Default EFS Standard price
+        ia_price = 0.025  # Default EFS Infrequent Access price
+        price_source: PriceSource = "legacy-table"
+
+        if _dynamic_pricing_enabled():
+            try:
+                pricing = get_pricing_service()
+                standard_quote = pricing.quote_on_demand_price("AmazonEFS", "Standard", region)
+                ia_quote = pricing.quote_on_demand_price("AmazonEFS", "Infrequent Access", region)
+                standard_price = standard_quote.price or 0.30
+                ia_price = ia_quote.price or 0.025
+                if standard_quote.price and ia_quote.price:
+                    price_source = combined_source(standard_quote, ia_quote)
+            except Exception:
+                logger.warning("Failed to get dynamic EFS pricing, using defaults")
+
+        potential_savings = size_gb * (standard_price - ia_price) * 0.5  # Assume 50% moves to IA
+        if potential_savings > 10:
+            return OptimizationRecommendation(
+                resource_id=fs_id,
+                resource_type="EFS",
+                action_type="MODIFY",
+                estimated_monthly_savings=potential_savings,
+                price_source=price_source,
+                confidence="MEDIUM",
+                reasoning=(
+                    f"Large EFS file system ({to_fixed(size_gb, 2)} GB). Enable lifecycle "
+                    "management to automatically move infrequently accessed files to EFS-IA for "
+                    "cost savings."
+                ),
+                auto_executable=False,
+                current_configuration={"sizeGB": size_gb, "storageClass": "Standard"},
+                recommended_configuration={
+                    "enableLifecycleManagement": True,
+                    "targetStorageClass": "InfrequentAccess",
+                },
+                tags={},
+            )
+
+    return None
+
+
+# FSx Helper Functions
+def _get_all_fsx_file_systems() -> list[dict[str, Any]]:
+    file_systems: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"MaxResults": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = fsx_client.describe_file_systems(**params)
+        file_systems.extend(response.get("FileSystems") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return file_systems
+
+
+def _get_fsx_metrics(file_system_id: str) -> FileSystemMetrics:
+    dimensions = [{"Name": "FileSystemId", "Value": file_system_id}]
+    try:
+        size = _datapoints("AWS/FSx", "StorageBytes", dimensions, "Average")
+        reads = _datapoints("AWS/FSx", "DataReadBytes", dimensions, "Sum")
+        total_io = sum(dp.get("Sum") or 0 for dp in reads) if reads else 0
+        return FileSystemMetrics(
+            size_bytes=_last_average(size),
+            iops=total_io / (30 * 24 * 60 * 60),  # Average IOPS
+            throughput_mbps=total_io / (1024 * 1024) / (30 * 24 * 60 * 60),  # MB/s
+        )
+    except Exception:
+        logger.warning("Could not fetch FSx metrics for %s", file_system_id)
+        return FileSystemMetrics(0, 0, 0)
+
+
+def _analyze_fsx_file_system(
+    fs: dict[str, Any], metrics: FileSystemMetrics
+) -> OptimizationRecommendation | None:
+    fs_id = fs.get("FileSystemId")
+    if not fs_id:
+        return None
+
+    size_gb = metrics.size_bytes / (1024 * 1024 * 1024)
+
+    # Check for unused FSx
+    if metrics.iops == 0 and size_gb < 1:
+        return OptimizationRecommendation(
+            resource_id=fs_id,
+            resource_type="FSX",
+            action_type="TERMINATE",
+            estimated_monthly_savings=size_gb * 0.20,  # Approximate FSx pricing
+            price_source="legacy-table",
+            confidence="HIGH",
+            reasoning=(
+                f"FSx file system appears unused (no I/O activity, {to_fixed(size_gb, 2)} GB)"
+            ),
+            auto_executable=False,
+            current_configuration={},
+            recommended_configuration={},
+            tags={},
+        )
+
+    # Check for right-sizing opportunities based on throughput
+    if fs.get("FileSystemType") == "LUSTRE" and metrics.throughput_mbps < 100 and size_gb > 1000:
+        return OptimizationRecommendation(
+            resource_id=fs_id,
+            resource_type="FSX",
+            action_type="RESIZE",
+            estimated_monthly_savings=size_gb * 0.05,  # Approximate savings from right-sizing
+            price_source="legacy-table",
+            confidence="MEDIUM",
+            reasoning=(
+                "FSx Lustre file system has low throughput "
+                f"({to_fixed(metrics.throughput_mbps, 2)} MB/s) for its size. Consider "
+                "right-sizing to match actual usage."
+            ),
+            auto_executable=False,
+            current_configuration={"sizeGB": size_gb, "throughputMBps": metrics.throughput_mbps},
+            recommended_configuration={"optimizeForSize": True},
+            tags={},
+        )
+
+    return None
+
+
+# Glacier Helper Functions
+def _get_all_s3_buckets() -> list[dict[str, Any]]:
+    return list(s3_client.list_buckets().get("Buckets") or [])
+
+
+def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | None:
+    try:
+        # Get Glacier storage metrics
+        datapoints = _datapoints(
+            "AWS/S3",
+            "BucketSizeBytes",
+            [
+                {"Name": "BucketName", "Value": bucket_name},
+                {"Name": "StorageType", "Value": "GlacierStorage"},
+            ],
+            "Average",
+        )
+        if not datapoints:
+            return None
+
+        size_gb = _last_average(datapoints) / (1024 * 1024 * 1024)
+        if size_gb <= 100:
+            return None
+
+        # Check if data should be moved to Deep Archive for long-term storage
+        location = s3_client.get_bucket_location(Bucket=bucket_name)
+        region = location.get("LocationConstraint") or "us-east-1"
+
+        glacier_price = 0.0036  # Default Glacier Flexible Retrieval
+        deep_archive_price = 0.00099  # Default Glacier Deep Archive
+        price_source: PriceSource = "legacy-table"
+
+        if _dynamic_pricing_enabled():
+            try:
+                pricing = get_pricing_service()
+                glacier_quote = pricing.quote_on_demand_price(
+                    "AmazonS3", "Glacier Flexible Retrieval", region
+                )
+                deep_quote = pricing.quote_on_demand_price(
+                    "AmazonS3", "Glacier Deep Archive", region
+                )
+                glacier_price = glacier_quote.price or 0.0036
+                deep_archive_price = deep_quote.price or 0.00099
+                if glacier_quote.price and deep_quote.price:
+                    price_source = combined_source(glacier_quote, deep_quote)
+            except Exception:
+                logger.warning("Failed to get dynamic Glacier pricing, using defaults")
+
+        potential_savings = size_gb * (glacier_price - deep_archive_price)
+        if potential_savings > 5:
+            return OptimizationRecommendation(
+                resource_id=bucket_name,
+                resource_type="GLACIER",
+                action_type="MODIFY",
+                estimated_monthly_savings=potential_savings,
+                price_source=price_source,
+                confidence="MEDIUM",
+                reasoning=(
+                    f"Large Glacier storage ({to_fixed(size_gb, 2)} GB). Consider moving rarely "
+                    "accessed data to Glacier Deep Archive for additional cost savings."
+                ),
+                auto_executable=False,
+                current_configuration={"storageClass": "Glacier", "sizeGB": size_gb},
+                recommended_configuration={"storageClass": "Glacier Deep Archive"},
+                tags={},
+            )
+    except Exception:
+        # Bucket may not have Glacier storage or metrics may not be available
+        return None
+    return None

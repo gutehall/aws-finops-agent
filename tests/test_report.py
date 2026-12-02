@@ -1,0 +1,281 @@
+import hashlib
+import json
+import math
+import re
+import subprocess
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+import pytest
+
+from aws_finops_agent import cli
+from aws_finops_agent.models import (
+    BilledService,
+    Inventory,
+    RegionalSpend,
+    RightSizingRecommendation,
+    ServiceAnalysisResult,
+    ServiceMetrics,
+    ServiceNote,
+    Verdict,
+    WasteDetectionResult,
+)
+from aws_finops_agent.report import (
+    build_report,
+    esc,
+    finding_id,
+    money,
+    priority_of,
+    render_html,
+    render_json,
+)
+
+EC2 = "Amazon Elastic Compute Cloud - Compute"
+
+
+def service(service_name: str, spend: float, has_analyzer: bool) -> BilledService:
+    return BilledService(
+        service_name=service_name, aws_service_code="x", spend=spend, monthly_cost=spend,
+        usage_quantity=1, currency="USD", has_analyzer=has_analyzer,
+    )
+
+
+INVENTORY = Inventory(
+    start="2026-10-26", end="2026-11-25", days=30, currency="USD", total_spend=1500,
+    services=[service(EC2, 1200, True), service("Amazon Kendra", 300, False)],
+    by_region=[
+        RegionalSpend(service_name=EC2, region="eu-west-1", spend=1200),
+        RegionalSpend(service_name="Amazon Kendra", region="eu-west-1", spend=300),
+    ],
+)
+RESIZE = RightSizingRecommendation(
+    resource_id="i-0abc", resource_type="EC2 Instance", current_configuration="m5.2xlarge",
+    recommended_configuration="m5.large", estimated_monthly_savings=150, confidence="high",
+    reasoning="CPU under 5% for 30 days", name="web-1", tags={"team": "payments", "Name": "web-1"},
+    region="eu-west-1", price_source="price-list",
+)
+RESERVE = RESIZE.model_copy(update={
+    "recommended_configuration": "m5.2xlarge RI (1yr, No Upfront)",
+    "estimated_monthly_savings": 60, "commitment": True, "price_source": "legacy-table",
+})
+ORPHAN = WasteDetectionResult(
+    resource_id="vol-1", resource_type="EBS Volume", waste_type="orphaned", severity="medium",
+    estimated_monthly_cost=8, description="Unattached for 40 days.",
+    recommendation="Snapshot and delete.", auto_remediable=False, tags={}, region="eu-north-1",
+)
+RESULTS = [ServiceAnalysisResult(
+    service_name=EC2, analyzed=True, resource_count=2, total_monthly_cost=1200,
+    recommendations=[RESIZE, RESERVE], waste_detected=[ORPHAN], metrics=ServiceMetrics(),
+    analysis_time=1,
+)]
+
+
+@dataclass(frozen=True)
+class LLM:
+    status: str
+    provider: str | None = None
+    model: str | None = None
+    reason: str | None = None
+    text: str = ""
+
+
+NO_LLM = LLM(status="skipped", reason="--no-llm")
+
+
+@dataclass
+class Review:
+    verdicts: dict[str, Verdict] = field(default_factory=dict)
+    notes: list[ServiceNote] = field(default_factory=list)
+    llm: LLM = NO_LLM
+
+
+def make_input(review: Review | None = None, **extra):
+    kwargs = {
+        "account_id": "123456789012", "profile": "prod", "regions": ["eu-west-1", "eu-north-1"],
+        "generated": datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc), "inventory": INVENTORY,
+        "results": RESULTS, "review": review or Review(),
+        "warnings": ["Access denied: elasticache:DescribeCacheClusters in eu-north-1"],
+    }
+    kwargs.update(extra)
+    return kwargs
+
+
+class TestBuildReport:
+    def test_totals_commitments_apart_and_keeps_verdicts_as_labels_only(self):
+        fid = finding_id(EC2, RESIZE)
+        verdict = Verdict(verdict="false_positive", why="Batch host")
+        labelled = build_report(**make_input(Review(verdicts={fid: verdict})))
+        plain = build_report(**make_input())
+        assert labelled.savings.model_dump() == {
+            "total": 158, "waste": 8, "right_sizing": 150, "commitment": 60, "floor": 0,
+        }
+        assert labelled.savings == plain.savings
+        assert [f.id for f in labelled.findings] == [f.id for f in plain.findings]
+        assert next(f for f in labelled.findings if f.id == fid).verdict == verdict
+
+    def test_applies_the_savings_floor_to_the_findings_and_the_totals(self):
+        data = build_report(**make_input(min_savings=10))
+        assert [f.resource_type for f in data.findings] == ["EC2 Instance", "EC2 Instance"]
+        assert (data.savings.total, data.savings.waste, data.savings.commitment) == (150, 0, 60)
+        assert data.savings.floor == 10
+        assert len(build_report(**make_input(min_savings=math.nan)).findings) == 3
+
+    def test_marks_which_services_had_an_analyzer_run(self):
+        rows = [(s.service_name, s.analyzer) for s in build_report(**make_input()).services]
+        assert rows == [(EC2, "ran"), ("Amazon Kendra", "no analyzer")]
+
+    def test_ranks_priority_by_monthly_savings(self):
+        assert [priority_of(150), priority_of(20), priority_of(19.99)] == ["high", "medium", "low"]
+
+    def test_finding_id_matches_the_typescript_hash(self):
+        # sha256 of JSON.stringify(["svc","EBS Volume","vol-1","","waste","orphaned","d"]).
+        waste = ORPHAN.model_copy(update={"region": None, "description": "d"})
+        assert finding_id("svc", waste) == "f_" + hashlib.sha256(
+            b'["svc","EBS Volume","vol-1","","waste","orphaned","d"]'
+        ).hexdigest()[:12]
+
+    def test_generated_is_iso_with_milliseconds(self):
+        assert build_report(**make_input()).generated == "2026-11-25T12:00:00.000Z"
+
+
+@pytest.fixture(scope="module")
+def page() -> str:
+    review = Review(
+        verdicts={finding_id(EC2, RESIZE): Verdict(verdict="confirm", why="Idle for weeks")},
+        notes=[ServiceNote(service_name="Amazon Kendra", why="Index runs around the clock", spend=300)],
+        llm=LLM(status="ok", provider="ollama", model="llama3:8b"),
+    )
+    return render_html(build_report(**make_input(review)))
+
+
+class TestRenderHtml:
+    def test_is_one_self_contained_page_with_a_strict_csp_and_the_right_title(self, page):
+        assert (
+            'content="default-src \'none\'; style-src \'unsafe-inline\'; '
+            'script-src \'unsafe-inline\'"'
+        ) in page
+        assert "<title>aws-finops-agent</title>" in page
+        assert not re.search(r"<(link|img|iframe)\b|\bsrc=|url\(|@import|https?://", page)
+
+    def test_keeps_every_view_in_the_markup_unhidden_for_script_off_readers(self, page):
+        for view in ("view-summary", "view-findings", "view-spend"):
+            assert f'<div id="{view}">' in page
+        assert not re.search(r"<(div|section|article)[^>]*\shidden[\s>]", page)
+        for label in (">Summary<", ">Findings (3)<", ">Spend (2 services)<"):
+            assert label in page
+
+    def test_shows_the_summary_facts_cards_bars_and_llm_line(self, page):
+        for text in (
+            "123456789012", "prod", "eu-west-1, eu-north-1", "2026-11-25T12:00:00.000Z",
+            "LLM: ollama/llama3:8b responded", "$1,500.00", "$158.00/mo",
+            "plus $60.00/mo from commitments", "Spend by service and region",
+            "Top recommendations", "Top waste",
+        ):
+            assert text in page
+
+    def test_leads_each_card_with_id_name_and_tag_chips_then_facts_and_price_source(self, page):
+        card = page[page.index(f'id="{finding_id(EC2, RESIZE)}"'):]
+        order = [
+            "Resource id: <code>i-0abc</code>", "Name: <b>web-1</b>", "<b>team</b>=payments",
+            "Service:", "Region:", "Current:", "Recommended:", "Savings:", "Confidence:",
+            "Price source: <b>AWS Price List API (live)</b>", "CPU under 5% for 30 days",
+            "LLM verdict: <b>confirm</b>",
+        ]
+        positions = [card.find(text) for text in order]
+        assert all(p >= 0 for p in positions)
+        assert sorted(positions) == positions
+        assert "Published list figure (embedded table)" in page
+        assert "No tags" in page
+        top = page[page.index("Top recommendations"):page.index("Top waste")]
+        assert re.search(r'\$60\.00/mo</span> <span class="chip">commitment</span>', top)
+
+    def test_puts_unverified_notes_below_the_findings_and_warnings_at_the_top_of_spend(self, page):
+        assert page.index("Unverified notes") > page.index('id="findings"')
+        spend = page[page.index('<div id="view-spend">'):]
+        assert spend.index("Access denied") < spend.index("<table>")
+        assert "no analyzer" in spend
+        assert "Unverified notes" not in render_html(build_report(**make_input()))
+
+    def test_escapes_account_data(self):
+        hostile = RESIZE.model_copy(update={
+            "name": "<script>alert(1)</script>", "tags": {'"x': "<img onerror=1>"},
+        })
+        result = RESULTS[0].model_copy(update={"recommendations": [hostile], "waste_detected": []})
+        html = render_html(build_report(**make_input(results=[result])))
+        assert "<script>alert(1)</script>" not in html
+        assert "<img onerror" not in html
+        assert esc("<a href=\"x\">'&") == "&lt;a href=&quot;x&quot;&gt;&#39;&amp;"
+
+    def test_floor_line_and_bar_widths(self):
+        html = render_html(build_report(**make_input(min_savings=10)))
+        assert "Findings under $10.00/mo are left out." in html
+        assert 'style="width: 100.0%"' in html
+        assert 'style="width: 25.0%"' in html
+
+
+class TestRenderJson:
+    def test_writes_the_same_result_with_identity_price_source_and_llm_labels(self):
+        fid = finding_id(EC2, RESIZE)
+        data = build_report(**make_input(Review(
+            verdicts={fid: Verdict(verdict="unsure", why="Needs a look")},
+        )))
+        text = render_json(data)
+        assert text.endswith("}\n")
+        parsed = json.loads(text)
+        assert parsed == data.model_dump(mode="json", by_alias=True, exclude_none=True)
+        finding = next(f for f in parsed["findings"] if f["id"] == fid)
+        assert finding["name"] == "web-1"
+        assert finding["tags"]["team"] == "payments"
+        assert finding["region"] == "eu-west-1"
+        assert finding["priceSource"] == "price-list"
+        assert finding["verdict"]["verdict"] == "unsure"
+        assert parsed["llm"]["line"] == "LLM: skipped (--no-llm)"
+
+    def test_uses_typescript_key_names_order_and_number_format(self):
+        data = build_report(**make_input())
+        parsed = json.loads(render_json(data))
+        assert list(parsed) == [
+            "title", "accountId", "profile", "regions", "generated", "window", "currency",
+            "spend", "savings", "llm", "warnings", "services", "byRegion", "findings", "notes",
+        ]
+        assert list(parsed["savings"]) == ["total", "waste", "rightSizing", "commitment", "floor"]
+        assert list(parsed["findings"][0]) == [
+            "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags",
+            "region", "priceSource", "monthlySavings", "kind", "commitment",
+            "currentConfiguration", "recommendedConfiguration", "confidence", "reasoning",
+        ]
+        waste = next(f for f in parsed["findings"] if f["kind"] == "waste")
+        assert "name" not in waste and waste["reasoning"] == "Unattached for 40 days. Snapshot and delete."
+        # Whole numbers print like JSON.stringify: 1500, not 1500.0.
+        assert '"spend": 1500,' in render_json(data)
+        assert "error" not in parsed["services"][0]
+
+
+class TestOpenFile:
+    @pytest.mark.parametrize(
+        ("platform", "command"),
+        [("darwin", "open"), ("win32", "explorer.exe"), ("linux", "xdg-open")],
+    )
+    def test_uses_the_platform_opener_detached(self, monkeypatch, platform, command):
+        calls = []
+        monkeypatch.setattr(cli.sys, "platform", platform)
+        monkeypatch.setattr(
+            cli.subprocess, "Popen", lambda args, **kw: calls.append((args, kw))
+        )
+        cli._open_file("/tmp/r.html")
+        assert calls[0][0] == [command, "/tmp/r.html"]
+        assert calls[0][1]["start_new_session"] is True
+        assert calls[0][1]["stdout"] is subprocess.DEVNULL
+
+    def test_reports_a_missing_opener(self, monkeypatch, capsys):
+        def fail(*args, **kwargs):
+            raise FileNotFoundError("xdg-open")
+
+        monkeypatch.setattr(cli.subprocess, "Popen", fail)
+        cli._open_file("/tmp/r.html")
+        assert "Could not open /tmp/r.html; open it yourself." in capsys.readouterr().err
+
+
+def test_money_is_unchanged():
+    assert money(1500, "USD") == "$1,500.00"
+    assert money(1234.5, "EUR") == "EUR 1,234.50"

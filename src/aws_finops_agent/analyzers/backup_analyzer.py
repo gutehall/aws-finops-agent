@@ -1,0 +1,185 @@
+"""AWS Backup Analyzer.
+
+Analyzes AWS Backup vaults and recovery points for cost optimization opportunities.
+"""
+
+from __future__ import annotations
+
+import logging
+import math
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from aws_finops_agent.aws.scan_scope import regional_client
+from aws_finops_agent.models import OptimizationRecommendation
+
+logger = logging.getLogger(__name__)
+
+backup_client = regional_client("backup")
+cloudwatch_client = regional_client("cloudwatch")
+
+_DAY_SECONDS = 60 * 60 * 24
+
+
+@dataclass
+class BackupMetrics:
+    storage_bytes: float
+    number_of_recovery_points: float
+
+
+def analyze_backup_services() -> list[OptimizationRecommendation]:
+    logger.info("Starting AWS Backup analysis...")
+    try:
+        vaults = _get_all_backup_vaults()
+        logger.info("Found %d backup vaults", len(vaults))
+
+        recommendations: list[OptimizationRecommendation] = []
+        for vault in vaults:
+            name = vault.get("BackupVaultName")
+            if not name:
+                continue
+            try:
+                recovery_points = _get_recovery_points(name)
+                metrics = _get_backup_metrics(name)
+                recommendations.extend(_analyze_backup_vault(vault, recovery_points, metrics))
+            except Exception:
+                logger.exception("Error analyzing backup vault %s", name)
+
+        logger.info("Generated %d AWS Backup recommendations", len(recommendations))
+        return recommendations
+    except Exception:
+        logger.exception("AWS Backup analysis failed")
+        return []
+
+
+def _get_all_backup_vaults() -> list[dict[str, Any]]:
+    vaults: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"MaxResults": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = backup_client.list_backup_vaults(**params)
+        vaults.extend(response.get("BackupVaultList") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return vaults
+
+
+def _get_recovery_points(vault_name: str) -> list[dict[str, Any]]:
+    recovery_points: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"BackupVaultName": vault_name, "MaxResults": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = backup_client.list_recovery_points_by_backup_vault(**params)
+        recovery_points.extend(response.get("RecoveryPoints") or [])
+        next_token = response.get("NextToken")
+        # Limit to avoid excessive API calls
+        if not next_token or len(recovery_points) >= 1000:
+            break
+    return recovery_points
+
+
+def _get_backup_metrics(vault_name: str) -> BackupMetrics:
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=7)
+    try:
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/Backup",
+            MetricName="NumberOfRecoveryPoints",
+            Dimensions=[{"Name": "BackupVaultName", "Value": vault_name}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=["Average"],
+        )
+        datapoints = response.get("Datapoints") or []
+        last = (datapoints[-1].get("Average") or 0) if datapoints else 0
+        # Storage size would need additional API calls
+        return BackupMetrics(storage_bytes=0, number_of_recovery_points=last)
+    except Exception:
+        logger.warning("Could not fetch Backup metrics for %s", vault_name)
+        return BackupMetrics(0, 0)
+
+
+def _age_in_days(now: datetime, created: datetime) -> float:
+    return (now - created).total_seconds() / _DAY_SECONDS
+
+
+def _analyze_backup_vault(
+    vault: dict[str, Any], recovery_points: list[dict[str, Any]], metrics: BackupMetrics
+) -> list[OptimizationRecommendation]:
+    recommendations: list[OptimizationRecommendation] = []
+    name = vault.get("BackupVaultName")
+    if not name:
+        return recommendations
+
+    now = datetime.now(timezone.utc)
+
+    # Check for vaults with many old recovery points
+    old_points = [
+        rp
+        for rp in recovery_points
+        if rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) > 90
+    ]
+    if len(old_points) > 10:
+        # AWS Backup charges for storage (similar to S3); ~$0.10 per recovery point/month
+        estimated_monthly_cost = len(old_points) * 0.10
+        recommendations.append(
+            OptimizationRecommendation(
+                resource_id=name,
+                resource_type="BACKUP",
+                action_type="MODIFY",
+                # Assume 30% savings from cleanup
+                estimated_monthly_savings=estimated_monthly_cost * 0.3,
+                confidence="MEDIUM",
+                reasoning=(
+                    f"Backup vault has {len(old_points)} recovery points older than 90 days. "
+                    "Consider implementing a lifecycle policy to automatically delete old "
+                    "recovery points."
+                ),
+                auto_executable=False,
+                current_configuration={
+                    "recoveryPointsCount": len(recovery_points),
+                    "oldRecoveryPointsCount": len(old_points),
+                },
+                recommended_configuration={"enableLifecyclePolicy": True, "retentionDays": 90},
+                tags={},
+            )
+        )
+
+    # Check for vaults with no recent backups
+    recent_points = [
+        rp
+        for rp in recovery_points
+        if rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) < 30
+    ]
+    if recovery_points and not recent_points:
+        # As in the TypeScript analyzer, the first listed point stands for the last backup.
+        first_created = recovery_points[0].get("CreationDate")
+        last_backup_days = (
+            math.floor(_age_in_days(now, first_created)) if first_created else 0
+        )
+        recommendations.append(
+            OptimizationRecommendation(
+                resource_id=name,
+                resource_type="BACKUP",
+                action_type="MODIFY",
+                estimated_monthly_savings=0,  # No direct savings, but optimization opportunity
+                confidence="LOW",
+                reasoning=(
+                    "Backup vault has no recent recovery points (last backup older than 30 "
+                    "days). Verify backup plans are running correctly."
+                ),
+                auto_executable=False,
+                current_configuration={"lastBackupDays": last_backup_days},
+                recommended_configuration={"verifyBackupPlans": True},
+                tags={},
+            )
+        )
+
+    return recommendations

@@ -1,0 +1,272 @@
+"""CloudWatch Analyzer.
+
+Analyzes CloudWatch metrics, alarms and Logs for cost optimization opportunities.
+"""
+
+from __future__ import annotations
+
+import logging
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any
+
+from aws_finops_agent.aws.scan_scope import regional_client
+from aws_finops_agent.models import OptimizationRecommendation
+from aws_finops_agent.utils.js_number import js_str, to_fixed
+
+logger = logging.getLogger(__name__)
+
+cloudwatch_client = regional_client("cloudwatch")
+logs_client = regional_client("logs")
+
+
+@dataclass
+class LogGroupMetrics:
+    size_bytes: float
+    ingested_bytes: float
+    stored_bytes: float
+
+
+def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
+    """Analyze CloudWatch metrics and alarms."""
+    recommendations: list[OptimizationRecommendation] = []
+    try:
+        metrics = _get_all_cloudwatch_metrics()
+        alarms = _get_all_cloudwatch_alarms()
+        logger.info("Found %d CloudWatch metrics and %d alarms", len(metrics), len(alarms))
+
+        # Analyze custom metrics (cost more than standard metrics)
+        custom_metrics = [
+            m for m in metrics if m.get("Namespace") and not m["Namespace"].startswith("AWS/")
+        ]
+        if len(custom_metrics) > 100:
+            # $0.30 per custom metric per month
+            estimated_monthly_cost = (len(custom_metrics) - 100) * 0.30
+            recommendations.append(
+                OptimizationRecommendation(
+                    resource_id="CloudWatch Custom Metrics",
+                    resource_type="CLOUDWATCH",
+                    action_type="MODIFY",
+                    estimated_monthly_savings=estimated_monthly_cost,
+                    confidence="MEDIUM",
+                    reasoning=(
+                        f"High number of custom metrics ({len(custom_metrics)}). Consider "
+                        "consolidating or removing unused custom metrics. Each custom metric "
+                        "beyond the first 10,000 costs $0.30/month."
+                    ),
+                    auto_executable=False,
+                    current_configuration={"customMetricsCount": len(custom_metrics)},
+                    recommended_configuration={"consolidateMetrics": True, "targetCount": 100},
+                    tags={},
+                )
+            )
+
+        # Analyze alarms
+        inactive_alarms = [a for a in alarms if a.get("StateValue") in ("INSUFFICIENT_DATA", "OK")]
+        if len(inactive_alarms) > 50:
+            recommendations.append(
+                OptimizationRecommendation(
+                    resource_id="CloudWatch Alarms",
+                    resource_type="CLOUDWATCH",
+                    action_type="MODIFY",
+                    estimated_monthly_savings=0,  # Alarms are free, but cleanup is recommended
+                    confidence="LOW",
+                    reasoning=(
+                        f"Found {len(inactive_alarms)} inactive CloudWatch alarms. Consider "
+                        "cleaning up unused alarms to reduce clutter."
+                    ),
+                    auto_executable=False,
+                    current_configuration={"inactiveAlarmsCount": len(inactive_alarms)},
+                    recommended_configuration={"cleanupInactiveAlarms": True},
+                    tags={},
+                )
+            )
+    except Exception:
+        logger.exception("CloudWatch metrics analysis failed")
+    return recommendations
+
+
+def _analyze_cloudwatch_logs() -> list[OptimizationRecommendation]:
+    """Analyze CloudWatch Logs."""
+    recommendations: list[OptimizationRecommendation] = []
+    try:
+        log_groups = _get_all_log_groups()
+        logger.info("Found %d CloudWatch Log Groups", len(log_groups))
+
+        for log_group in log_groups:
+            name = log_group.get("logGroupName")
+            if not name:
+                continue
+            try:
+                metrics = _get_log_group_metrics(name)
+                rec = _analyze_log_group(log_group, metrics)
+                if rec:
+                    recommendations.append(rec)
+            except Exception:
+                logger.exception("Error analyzing log group %s", name)
+    except Exception:
+        logger.exception("CloudWatch Logs analysis failed")
+    return recommendations
+
+
+def analyze_cloudwatch() -> list[OptimizationRecommendation]:
+    logger.info("Starting CloudWatch analysis...")
+    try:
+        metrics_recs = _analyze_cloudwatch_metrics()
+        logs_recs = _analyze_cloudwatch_logs()
+        all_recommendations = [*metrics_recs, *logs_recs]
+        logger.info("Generated %d CloudWatch recommendations", len(all_recommendations))
+        return all_recommendations
+    except Exception:
+        logger.exception("CloudWatch analysis failed")
+        return []
+
+
+# Helper Functions
+
+
+def _get_all_cloudwatch_metrics() -> list[dict[str, Any]]:
+    metrics: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        response = (
+            cloudwatch_client.list_metrics(NextToken=next_token)
+            if next_token
+            else cloudwatch_client.list_metrics()
+        )
+        metrics.extend(response.get("Metrics") or [])
+        next_token = response.get("NextToken")
+        if not (next_token and len(metrics) < 10000):  # Limit to avoid excessive API calls
+            break
+    return metrics
+
+
+def _get_all_cloudwatch_alarms() -> list[dict[str, Any]]:
+    alarms: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"MaxRecords": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = cloudwatch_client.describe_alarms(**params)
+        alarms.extend(response.get("MetricAlarms") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return alarms
+
+
+def _get_all_log_groups() -> list[dict[str, Any]]:
+    log_groups: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"limit": 50}
+        if next_token:
+            params["nextToken"] = next_token
+        response = logs_client.describe_log_groups(**params)
+        log_groups.extend(response.get("logGroups") or [])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
+    return log_groups
+
+
+def _get_log_group_metrics(log_group_name: str) -> LogGroupMetrics:
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=7)  # 7 days
+
+    def datapoints(metric_name: str, statistic: str) -> list[dict[str, Any]]:
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/Logs",
+            MetricName=metric_name,
+            Dimensions=[{"Name": "LogGroupName", "Value": log_group_name}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=[statistic],
+        )
+        return list(response.get("Datapoints") or [])
+
+    try:
+        size = datapoints("IncomingBytes", "Sum")
+        ingested = datapoints("IncomingBytes", "Sum")
+        stored = datapoints("StoredBytes", "Average")
+        return LogGroupMetrics(
+            size_bytes=sum(dp.get("Sum") or 0 for dp in size),
+            ingested_bytes=sum(dp.get("Sum") or 0 for dp in ingested),
+            stored_bytes=(stored[-1].get("Average") or 0) if stored else 0,
+        )
+    except Exception:
+        logger.warning("Could not fetch CloudWatch Logs metrics for %s", log_group_name)
+        return LogGroupMetrics(0, 0, 0)
+
+
+def _analyze_log_group(
+    log_group: dict[str, Any], metrics: LogGroupMetrics
+) -> OptimizationRecommendation | None:
+    name = log_group.get("logGroupName")
+    if not name:
+        return None
+
+    stored_gb = metrics.stored_bytes / (1024 * 1024 * 1024)
+    retention = log_group.get("retentionInDays")
+
+    # Check for log groups without retention policy
+    if not retention and stored_gb > 1:
+        estimated_monthly_cost = stored_gb * 0.50  # $0.50 per GB/month for CloudWatch Logs
+        return OptimizationRecommendation(
+            resource_id=name,
+            resource_type="CLOUDWATCH",
+            action_type="MODIFY",
+            estimated_monthly_savings=estimated_monthly_cost * 0.5,  # Assume 50% with retention
+            confidence="HIGH",
+            reasoning=(
+                f"CloudWatch Log Group has no retention policy and {to_fixed(stored_gb, 2)} GB "
+                "stored. Set a retention policy (e.g., 30 days) to automatically delete old logs "
+                "and reduce costs."
+            ),
+            auto_executable=False,
+            current_configuration={"retentionInDays": "Never", "storedGB": stored_gb},
+            recommended_configuration={"retentionInDays": 30},
+            tags={},
+        )
+
+    # Check for log groups with very long retention
+    if retention and retention > 90 and stored_gb > 10:
+        estimated_monthly_cost = stored_gb * 0.50
+        potential_savings = estimated_monthly_cost * 0.3  # Assume 30% with shorter retention
+        return OptimizationRecommendation(
+            resource_id=name,
+            resource_type="CLOUDWATCH",
+            action_type="MODIFY",
+            estimated_monthly_savings=potential_savings,
+            confidence="MEDIUM",
+            reasoning=(
+                f"CloudWatch Log Group has long retention ({js_str(retention)} days) and "
+                f"{to_fixed(stored_gb, 2)} GB stored. Consider reducing retention period to "
+                "30-90 days unless compliance requires longer retention."
+            ),
+            auto_executable=False,
+            current_configuration={"retentionInDays": retention, "storedGB": stored_gb},
+            recommended_configuration={"retentionInDays": 30},
+            tags={},
+        )
+
+    # Check for unused log groups (no ingestion)
+    if metrics.ingested_bytes == 0 and stored_gb < 0.1:
+        return OptimizationRecommendation(
+            resource_id=name,
+            resource_type="CLOUDWATCH",
+            action_type="TERMINATE",
+            estimated_monthly_savings=0,  # No cost if no data, but cleanup recommended
+            confidence="MEDIUM",
+            reasoning=(
+                "CloudWatch Log Group has no recent log ingestion. Consider deleting if unused."
+            ),
+            auto_executable=False,
+            current_configuration={},
+            recommended_configuration={},
+            tags={},
+        )
+
+    return None
