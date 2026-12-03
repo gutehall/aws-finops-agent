@@ -7,3 +7,13 @@ build/
 .pytest_cache/
 .mypy_cache/
 .ruff_cache/
+dist/
+node_modules/
+.coverage
+htmlcov/
+.env
+.env.*
+!.env.example
+.linear
+.DS_Store
+aws-finops-report.html

@@ -1,0 +1,45 @@
+name: Bug report
+description: A crash, a wrong finding or amount, or output that does not match the docs.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Security issues go through private reporting, not here. See [SECURITY.md](https://github.com/gutehall/aws-finops-agent/blob/main/SECURITY.md).
+
+        Do not paste AWS keys, account ids, resource ids or report files. Redact them.
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: Output of `aws-finops-agent --version`, and how you installed it (PyPI, pipx, git tag).
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS and Python version. With a model review, the model and server (Ollama or OpenAI-compatible).
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command
+      description: The command you ran, with flags. Replace the profile name if it is sensitive.
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened
+      description: What you saw, and what you expected instead. For a wrong finding, name the analyzer and the price source the card shows.
+    validations:
+      required: true
+  - type: textarea
+    id: output
+    attributes:
+      label: Terminal output or traceback
+      description: Run with `LOG_LEVEL=info` if you can. Redact account data.
+      render: text

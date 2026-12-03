@@ -1,0 +1,38 @@
+name: Feature or analyzer request
+description: A new analyzer, a new check in an existing analyzer, or another improvement.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        The scan stays read-only: it calls only Describe, Get, List and BatchGet APIs, and never changes your account. Requests to remediate resources or assume roles are out of scope.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: Kind
+      options:
+        - New analyzer for a service
+        - New check in an existing analyzer
+        - Report or CLI improvement
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem
+      description: What waste or saving is missed today, or what is hard to do? Include rough spend if it helps show the value.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposal
+      description: What should the tool find or show? For an analyzer, name the AWS service as Cost Explorer shows it.
+    validations:
+      required: true
+  - type: textarea
+    id: aws-calls
+    attributes:
+      label: AWS calls needed
+      description: The read-only API calls and IAM actions the check needs, if you know them (for example `ec2:DescribeVolumes`).
