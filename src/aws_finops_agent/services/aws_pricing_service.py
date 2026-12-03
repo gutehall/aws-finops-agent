@@ -1,14 +1,27 @@
 """AWS Pricing Service.
 
-Fetches prices from the AWS Price List API with an embedded fallback, cached in memory
-for the process. Nothing is written to disk.
+Fetches prices from the AWS Price List API with an embedded fallback. Quotes are cached in
+memory for the process (L1) and, unless disabled, in a local SQLite file with a TTL (L2), so
+repeat scans do not ask the Price List API again. Only live quotes are written to disk; the
+cache is transport, so a cached live quote keeps its `price-list` source.
+
+Environment:
+    FINOPS_AGENT_PRICE_CACHE             `0`, `false`, `off` or `no` keeps prices in memory only
+    FINOPS_AGENT_PRICE_CACHE_PATH        SQLite file (default
+                                         `$XDG_CACHE_HOME/aws-finops-agent/prices.sqlite`,
+                                         `~/.cache/...` when XDG_CACHE_HOME is unset)
+    FINOPS_AGENT_PRICE_CACHE_TTL_HOURS   hours a stored quote stays fresh (default 24)
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import math
+import os
+import sqlite3
 import threading
+import time
 from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -56,6 +69,159 @@ def combined_source(*quotes: PriceQuote) -> PriceSource:
     return "legacy-table" if any(q.source == "legacy-table" for q in quotes) else "price-list"
 
 
+DEFAULT_PRICE_CACHE_TTL_HOURS = 24.0
+# An expired quote is still preferred over the embedded table when AWS fails, up to this age.
+MAX_STALE_PRICE_SECONDS = 30 * 24 * 3600
+# Bump when a key's query or the meaning of its stored price changes, so old rows are ignored.
+_STORE_KEY_VERSION = "v1"
+_DISABLED = {"0", "false", "off", "no"}
+
+
+@dataclass(frozen=True)
+class PriceCacheConfig:
+    """Where the persistent price cache lives and how long a quote stays fresh."""
+
+    path: str
+    ttl_seconds: float
+
+
+def price_cache_config(env: dict[str, str] | None = None) -> PriceCacheConfig | None:
+    """The persistent cache settings from the environment, or None when it is disabled."""
+    env = dict(os.environ) if env is None else env
+    if env.get("FINOPS_AGENT_PRICE_CACHE", "").strip().lower() in _DISABLED:
+        return None
+    xdg = env.get("XDG_CACHE_HOME") or ""
+    path = env.get("FINOPS_AGENT_PRICE_CACHE_PATH") or os.path.join(
+        xdg if os.path.isabs(xdg) else os.path.expanduser("~/.cache"),
+        "aws-finops-agent",
+        "prices.sqlite",
+    )
+    hours = parse_float(env.get("FINOPS_AGENT_PRICE_CACHE_TTL_HOURS") or "")
+    if not (math.isfinite(hours) and hours >= 0):
+        hours = DEFAULT_PRICE_CACHE_TTL_HOURS
+    return PriceCacheConfig(path=path, ttl_seconds=hours * 3600)
+
+
+class _PriceStore:
+    """Live quotes in SQLite (`key`, `price`, `fetched_at`). Each call opens its own
+    connection, so worker threads never share one. A file that cannot be opened or written
+    is logged once and the scan carries on with the memory cache only.
+    """
+
+    _warned: set[str] = set()
+    _warned_lock = threading.Lock()
+
+    def __init__(self, config: PriceCacheConfig) -> None:
+        self.config = config
+
+    def _connect(self) -> sqlite3.Connection:
+        directory = os.path.dirname(self.config.path)
+        if directory:
+            os.makedirs(directory, exist_ok=True)
+        connection = sqlite3.connect(self.config.path, timeout=5)
+        try:
+            connection.execute(
+                "CREATE TABLE IF NOT EXISTS prices"
+                " (key TEXT PRIMARY KEY, price REAL NOT NULL, fetched_at REAL NOT NULL)"
+            )
+        except BaseException:
+            connection.close()
+            raise
+        return connection
+
+    def _failed(self, error: Exception) -> None:
+        with self._warned_lock:
+            first = self.config.path not in self._warned
+            self._warned.add(self.config.path)
+        if first:
+            logger.warning(
+                "Price cache unavailable, using memory only %s",
+                {"path": self.config.path, "error": repr(error)},
+            )
+
+    def get(self, key: str) -> tuple[float, bool] | None:
+        """The stored price and whether it is still fresh, or None when there is none or it
+        is too old to use even as a stale fallback. A time in the future counts as stale.
+        """
+        try:
+            connection = self._connect()
+            try:
+                row = connection.execute(
+                    "SELECT price, fetched_at FROM prices WHERE key = ?",
+                    (f"{_STORE_KEY_VERSION}|{key}",),
+                ).fetchone()
+            finally:
+                connection.close()
+        except (sqlite3.Error, OSError) as error:
+            self._failed(error)
+            return None
+        if row is None:
+            return None
+        price, age = float(row[0]), time.time() - float(row[1])
+        if age > MAX_STALE_PRICE_SECONDS:
+            return None
+        return price, 0 <= age < self.config.ttl_seconds
+
+    def put(self, key: str, price: float) -> None:
+        try:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute(
+                        "INSERT OR REPLACE INTO prices (key, price, fetched_at) VALUES (?, ?, ?)",
+                        (f"{_STORE_KEY_VERSION}|{key}", price, time.time()),
+                    )
+            finally:
+                connection.close()
+        except (sqlite3.Error, OSError) as error:
+            self._failed(error)
+
+    def clear(self) -> None:
+        if not os.path.exists(self.config.path):
+            return
+        try:
+            connection = self._connect()
+            try:
+                with connection:
+                    connection.execute("DELETE FROM prices")
+            finally:
+                connection.close()
+        except (sqlite3.Error, OSError) as error:
+            self._failed(error)
+
+
+def _price_store() -> _PriceStore | None:
+    config = price_cache_config()
+    return _PriceStore(config) if config is not None else None
+
+
+def _resolve_quote(
+    key: str, fetch: Callable[[], float], fallback: Callable[[Exception], PriceQuote]
+) -> PriceQuote:
+    """A fresh stored quote, else a live one (stored), else a stale stored one, else
+    `fallback`. Only live quotes are stored; fallbacks are retried on the next run.
+    """
+    store = _price_store()
+    stored = store.get(key) if store is not None else None
+    if stored is not None and stored[1]:
+        logger.info("Price cache hit %s", {"key": key})
+        return list_price(stored[0])
+    try:
+        price = fetch()
+    except Exception as error:
+        if stored is not None:
+            logger.warning(
+                "Using expired cached price %s",
+                {"key": key, "price": stored[0], "error": repr(error)},
+            )
+            return list_price(stored[0])
+        return fallback(error)
+    if store is not None:
+        logger.info("Price cache miss, stored live price %s", {"key": key})
+        store.put(key, price)
+    return list_price(price)
+
+
 # Process-level price cache keyed by the full query. Failures are cached too, so a key
 # that cannot be priced is not retried for every resource. A Future per key lets threads
 # asking for the same key at once share one lookup.
@@ -63,7 +229,9 @@ _price_cache: dict[str, Future[PriceQuote]] = {}
 _price_cache_lock = threading.Lock()
 
 
-def _cached_quote(key: str, lookup: Callable[[], PriceQuote]) -> PriceQuote:
+def _cached_quote(
+    key: str, fetch: Callable[[], float], fallback: Callable[[Exception], PriceQuote]
+) -> PriceQuote:
     with _price_cache_lock:
         entry = _price_cache.get(key)
         owner = entry is None
@@ -72,7 +240,7 @@ def _cached_quote(key: str, lookup: Callable[[], PriceQuote]) -> PriceQuote:
             _price_cache[key] = entry
     if owner:
         try:
-            entry.set_result(lookup())
+            entry.set_result(_resolve_quote(key, fetch, fallback))
         except Exception as error:
             entry.set_exception(error)
         except BaseException as error:
@@ -85,9 +253,12 @@ def _cached_quote(key: str, lookup: Callable[[], PriceQuote]) -> PriceQuote:
 
 
 def clear_price_cache() -> None:
-    """Forget every cached price (tests)."""
+    """Forget every cached price, in memory and in the persistent cache file (tests)."""
     with _price_cache_lock:
         _price_cache.clear()
+    store = _price_store()
+    if store is not None:
+        store.clear()
 
 
 def _first_key(mapping: dict[str, Any]) -> str:
@@ -163,7 +334,7 @@ class PricingError(Exception):
 class AWSPricingService:
     """Prices from the Price List API and DescribeSpotPriceHistory, else embedded tables.
 
-    Prices are cached in the process-level cache above.
+    Prices are cached in the process-level cache above, backed by the persistent cache.
     """
 
     def __init__(self) -> None:
@@ -179,32 +350,33 @@ class AWSPricingService:
     def quote_on_demand_price(
         self, service_code: str, instance_type: str, region: str
     ) -> PriceQuote:
-        """On-demand price with its source: the Price List API, else the embedded fallback
-        table. Raises PricingError when neither has a price.
+        """On-demand price with its source: the Price List API (or its cached quote), else
+        the embedded fallback table. Raises PricingError when neither has a price.
         """
 
-        def lookup() -> PriceQuote:
-            try:
-                return list_price(self._fetch_price_from_api(service_code, instance_type, region))
-            except Exception as error:
+        def fallback(error: Exception) -> PriceQuote:
+            logger.warning(
+                "Error fetching pricing %s",
+                {"serviceCode": service_code, "instanceType": instance_type,
+                 "region": region, "error": repr(error)},
+            )
+            fallback_price = self._get_fallback_price(service_code, instance_type, region)
+            if fallback_price > 0:
                 logger.warning(
-                    "Error fetching pricing %s",
+                    "Using fallback pricing %s",
                     {"serviceCode": service_code, "instanceType": instance_type,
-                     "region": region, "error": repr(error)},
+                     "region": region, "price": fallback_price},
                 )
-                fallback_price = self._get_fallback_price(service_code, instance_type, region)
-                if fallback_price > 0:
-                    logger.warning(
-                        "Using fallback pricing %s",
-                        {"serviceCode": service_code, "instanceType": instance_type,
-                         "region": region, "price": fallback_price},
-                    )
-                    return legacy_price(fallback_price)
-                raise PricingError(
-                    f"Unable to determine pricing for {service_code} {instance_type} in {region}"
-                ) from error
+                return legacy_price(fallback_price)
+            raise PricingError(
+                f"Unable to determine pricing for {service_code} {instance_type} in {region}"
+            ) from error
 
-        return _cached_quote(f"ondemand|{service_code}|{instance_type}|{region}", lookup)
+        return _cached_quote(
+            f"ondemand|{service_code}|{instance_type}|{region}",
+            lambda: self._fetch_price_from_api(service_code, instance_type, region),
+            fallback,
+        )
 
     # ------------------------------------------------------------------ spot
 
@@ -217,25 +389,24 @@ class AWSPricingService:
     def quote_spot_price(
         self, instance_type: str, region: str, availability_zone: str | None = None
     ) -> PriceQuote:
-        def lookup() -> PriceQuote:
-            try:
-                return list_price(
-                    self._fetch_spot_price_from_api(instance_type, region, availability_zone)
-                )
-            except Exception as error:
-                logger.warning(
-                    "Error fetching spot pricing %s",
-                    {"instanceType": instance_type, "region": region, "error": repr(error)},
-                )
-                on_demand = self.get_on_demand_price("AmazonEC2", instance_type, region)
-                fallback_price = on_demand * 0.3
-                logger.warning(
-                    "Using spot fallback pricing %s",
-                    {"instanceType": instance_type, "region": region, "price": fallback_price},
-                )
-                return legacy_price(fallback_price)
+        def fallback(error: Exception) -> PriceQuote:
+            logger.warning(
+                "Error fetching spot pricing %s",
+                {"instanceType": instance_type, "region": region, "error": repr(error)},
+            )
+            on_demand = self.get_on_demand_price("AmazonEC2", instance_type, region)
+            fallback_price = on_demand * 0.3
+            logger.warning(
+                "Using spot fallback pricing %s",
+                {"instanceType": instance_type, "region": region, "price": fallback_price},
+            )
+            return legacy_price(fallback_price)
 
-        return _cached_quote(f"spot|{instance_type}|{region}|{availability_zone or ''}", lookup)
+        return _cached_quote(
+            f"spot|{instance_type}|{region}|{availability_zone or ''}",
+            lambda: self._fetch_spot_price_from_api(instance_type, region, availability_zone),
+            fallback,
+        )
 
     # ------------------------------------------------------------------ reserved
 
@@ -248,27 +419,26 @@ class AWSPricingService:
     def quote_ri_pricing(
         self, instance_type: str, region: str, term: RITerm, payment_option: RIPaymentOption
     ) -> PriceQuote:
-        def lookup() -> PriceQuote:
-            try:
-                return list_price(
-                    self._fetch_ri_price_from_api(instance_type, region, term, payment_option)
-                )
-            except Exception as error:
-                logger.warning(
-                    "Error fetching RI pricing %s",
-                    {"instanceType": instance_type, "region": region, "term": term,
-                     "paymentOption": payment_option, "error": repr(error)},
-                )
-                on_demand = self.get_on_demand_price("AmazonEC2", instance_type, region)
-                fallback_price = on_demand * self._get_ri_fallback_discount(term, payment_option)
-                logger.warning(
-                    "Using RI fallback pricing %s",
-                    {"instanceType": instance_type, "region": region, "term": term,
-                     "paymentOption": payment_option, "price": fallback_price},
-                )
-                return legacy_price(fallback_price)
+        def fallback(error: Exception) -> PriceQuote:
+            logger.warning(
+                "Error fetching RI pricing %s",
+                {"instanceType": instance_type, "region": region, "term": term,
+                 "paymentOption": payment_option, "error": repr(error)},
+            )
+            on_demand = self.get_on_demand_price("AmazonEC2", instance_type, region)
+            fallback_price = on_demand * self._get_ri_fallback_discount(term, payment_option)
+            logger.warning(
+                "Using RI fallback pricing %s",
+                {"instanceType": instance_type, "region": region, "term": term,
+                 "paymentOption": payment_option, "price": fallback_price},
+            )
+            return legacy_price(fallback_price)
 
-        return _cached_quote(f"ri|{instance_type}|{region}|{term}|{payment_option}", lookup)
+        return _cached_quote(
+            f"ri|{instance_type}|{region}|{term}|{payment_option}",
+            lambda: self._fetch_ri_price_from_api(instance_type, region, term, payment_option),
+            fallback,
+        )
 
     # ------------------------------------------------------------------ batch
 
@@ -305,22 +475,21 @@ class AWSPricingService:
         region: str,
         architecture: FargateArchitecture = "x86_64",
     ) -> PriceQuote:
-        def lookup() -> PriceQuote:
-            try:
-                return list_price(
-                    self._fetch_fargate_price_from_api(pricing_type, region, architecture)
-                )
-            except Exception as error:
-                logger.warning(
-                    "Falling back to embedded Fargate pricing %s",
-                    {"pricingType": pricing_type, "region": region,
-                     "architecture": architecture, "error": repr(error)},
-                )
-                return legacy_price(
-                    self._get_fargate_fallback_price(pricing_type, region, architecture)
-                )
+        def fallback(error: Exception) -> PriceQuote:
+            logger.warning(
+                "Falling back to embedded Fargate pricing %s",
+                {"pricingType": pricing_type, "region": region,
+                 "architecture": architecture, "error": repr(error)},
+            )
+            return legacy_price(
+                self._get_fargate_fallback_price(pricing_type, region, architecture)
+            )
 
-        return _cached_quote(f"fargate|{pricing_type}|{region}|{architecture}", lookup)
+        return _cached_quote(
+            f"fargate|{pricing_type}|{region}|{architecture}",
+            lambda: self._fetch_fargate_price_from_api(pricing_type, region, architecture),
+            fallback,
+        )
 
     def _fetch_fargate_price_from_api(
         self, pricing_type: FargatePricingType, region: str, architecture: FargateArchitecture

@@ -80,7 +80,14 @@ Resources tagged `CostOptimization=disabled` are left out of the report.
 
 ## How prices are sourced
 
-- **Live prices:** each analyzer prices resources from the AWS Price List API, and from spot price history for spot prices. Prices are cached in memory for the run and nothing is written to disk. These findings show **Price source: AWS Price List API (live)**.
+- **Live prices:** each analyzer prices resources from the AWS Price List API, and from spot price history for spot prices. These findings show **Price source: AWS Price List API (live)**.
+- **Price cache:** live on-demand, spot, Reserved Instance and Fargate quotes are kept in memory for the run and in a local SQLite file across runs, so a repeat scan does not ask the Price List API again for a price it already has. A cached live quote still shows as live: the cache only stores it, it is not a third price source. Embedded fallback figures are never stored. When a stored quote has expired and the Price List call fails, the expired quote is used (with a warning) before the embedded table, if it is no more than 30 days old. `LOG_LEVEL=info` logs each cache hit and miss.
+
+  | Setting | Default | Meaning |
+  | --- | --- | --- |
+  | `FINOPS_AGENT_PRICE_CACHE` | on | `0`, `false`, `off` or `no` keeps prices in memory only, as before. |
+  | `FINOPS_AGENT_PRICE_CACHE_PATH` | `$XDG_CACHE_HOME/aws-finops-agent/prices.sqlite` (`~/.cache/...` when unset) | The cache file. Delete it to clear the cache. |
+  | `FINOPS_AGENT_PRICE_CACHE_TTL_HOURS` | `24` | Hours a stored quote stays fresh before it is fetched again. |
 - **When the Price List call fails:** the analyzer uses its embedded figures instead. These are mostly a table of published list prices, but some are estimates: a spot price is taken as 30% of on-demand, and a reservation as a fixed discount. Those findings show **Published list figure (embedded table)**, so treat them as approximate.
 - **When neither has a price:** the price stays at zero, and a recommendation with no savings is left out.
 - **Commitments:** reservation and Savings Plan recommendations are totalled separately and never added to waste.
@@ -103,7 +110,7 @@ Only self-hosted models are used. There is no cloud provider and no API key.
 | `OLLAMA_TEMPERATURE` | `0` | Sampling temperature, 0 to 2. 0 gives the same answer for the same findings. |
 | `OLLAMA_THINK` | `false` | `true` lets a thinking model (for example `qwen3`) reason before it answers. Off, it answers directly, which is faster. |
 | `OLLAMA_KEEP_ALIVE` | `10m` | How long Ollama keeps the model loaded after the last call. |
-| `LOG_LEVEL` | `warn` | `info` also prints Ollama's token counts and time for each call. |
+| `LOG_LEVEL` | `warn` | `info` also prints Ollama's token counts and time for each call, and price cache hits and misses. |
 
 At most five batches of findings are sent, highest savings first. Account data goes inside data markers and is treated as data, never as instructions.
 
