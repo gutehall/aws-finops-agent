@@ -20,6 +20,7 @@ from typing import Any, NoReturn
 from aws_finops_agent import __version__
 from aws_finops_agent.config import DEFAULT_CONCURRENCY, DEFAULT_DAYS
 from aws_finops_agent.models import ReportData, ServiceAnalysisResult
+from aws_finops_agent.policy import TagPolicy, load_policy
 from aws_finops_agent.progress import Progress
 from aws_finops_agent.report import money
 
@@ -45,6 +46,12 @@ Options:
   --no-llm                Skip the local model review
   --version               Print the version and exit
   -h, --help              Show this help
+
+Environment:
+  FINOPS_POLICY_FILE      Tag policy JSON file (default: ./finops-policy.json if it exists)
+  FINOPS_REQUIRED_TAGS    Required tag keys, comma-separated; overrides the file
+  FINOPS_ENVIRONMENT_TAG  Tag key that names the environment (default: Environment)
+  FINOPS_NON_PROD_VALUES  Environment values that mark non-prod, comma-separated
 """
 
 
@@ -350,6 +357,9 @@ def format_summary(data: ReportData, html_path: str, json_path: str | None = Non
             lines.append(
                 f"  {i}. {money(f.monthly_savings, c)}/mo  {who}  {f.service_name}{region}  {what}{mark}"
             )
+    missing = sum(1 for f in data.findings if f.kind == "governance")
+    if missing:
+        lines.append(f"Tag policy: {missing} resources missing required tags")
     lines.append(data.llm.line)
     if data.warnings:
         lines.append(f"Warnings: {len(data.warnings)} (listed in the report's Spend view)")
@@ -357,6 +367,17 @@ def format_summary(data: ReportData, html_path: str, json_path: str | None = Non
     if json_path:
         lines.append(f"JSON: {json_path}")
     return lines
+
+
+def policy_line(policy: TagPolicy) -> str:
+    """The progress line naming an active tag policy and where it came from."""
+    parts = []
+    if policy.checks_tags:
+        parts.append(f"required {', '.join(policy.required_tags)}")
+    if policy.checks_environment:
+        parts.append(f"non-prod {policy.environment_tag}={','.join(policy.non_prod_values)}")
+    source = f" ({policy.source})" if policy.source else ""
+    return f"Tag policy{source}: {' · '.join(parts)}"
 
 
 def _yellow(line: str) -> str:
@@ -527,6 +548,11 @@ def _scan(options: CliOptions) -> int:
             no_analyzer = "" if s.has_analyzer else " (no analyzer)"
             progress.info(f"  {s.service_name}: {money(s.spend, inventory.currency)}{no_analyzer}")
 
+        policy, policy_warnings = load_policy()
+        warnings.extend(policy_warnings)
+        if policy.checks_tags or policy.checks_environment:
+            progress.info(policy_line(policy))
+
         to_analyze = inventory.services
         if options.service:
             to_analyze = [s for s in inventory.services if s.service_name == options.service]
@@ -575,6 +601,7 @@ def _scan(options: CliOptions) -> int:
         data = build_report(
             account_id=account_id, profile=options.profile, regions=regions, inventory=inventory,
             results=results, review=review, warnings=warnings, min_savings=options.min_savings,
+            policy=policy,
         )
         html_path = str(Path(options.out).resolve())
         Path(html_path).write_text(render_html(data), encoding="utf-8")

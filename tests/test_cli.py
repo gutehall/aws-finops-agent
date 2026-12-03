@@ -241,7 +241,10 @@ class TestMain:
         assert "  --concurrency <n>       Analyzers in flight at once (default: 4)\n" in USAGE
         assert "  --out <file>            HTML report path (default: aws-finops-report.html)\n" in USAGE
         assert "  --version               Print the version and exit\n" in USAGE
-        assert USAGE.endswith("  -h, --help              Show this help\n")
+        assert "  -h, --help              Show this help\n\nEnvironment:\n" in USAGE
+        assert USAGE.endswith(
+            "  FINOPS_NON_PROD_VALUES  Environment values that mark non-prod, comma-separated\n"
+        )
 
     def test_missing_scan_step_is_reported_not_faked(self, monkeypatch):
         def missing(module, name):

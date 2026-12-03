@@ -5,6 +5,7 @@ Both come from the same `ReportData`, so the page and `--json` never disagree.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -28,8 +29,10 @@ from aws_finops_agent.models import (
     ServiceAnalysisResult,
     ServiceRow,
 )
+from aws_finops_agent.policy import TagPolicy
 from aws_finops_agent.review import (
     ReviewLike,
+    _stringify,
     collect_findings,
     finding_id,
     savings_of,
@@ -75,10 +78,13 @@ def build_report(
     generated: datetime | None = None,
     warnings: Sequence[str] | None = None,
     min_savings: float | None = None,
+    policy: TagPolicy | None = None,
 ) -> ReportData:
     """Assemble the result once. Model verdicts are attached as labels; they change nothing else.
 
     `min_savings` (`--min-savings`): findings below this monthly amount leave the page and the totals.
+    `policy`: adds $0 governance findings for missing required tags (never dropped by the floor,
+    never totalled), and marks and sorts non-prod findings last. Dollar amounts never change.
     """
     floor = (
         max(float(min_savings), 0.0)
@@ -117,6 +123,11 @@ def build_report(
                 severity=f.severity,
                 reasoning=" ".join(part for part in (f.description, f.recommendation) if part),
             ))
+
+    governance = _governance_findings(results, policy) if policy and policy.checks_tags else []
+    if policy and policy.checks_environment:
+        findings = _non_prod_last(findings, policy)
+        governance = _non_prod_last(governance, policy)
 
     def total(pick: Callable[[ReportFinding], bool]) -> float:
         return sum((f.monthly_savings for f in findings if pick(f)), 0.0)
@@ -178,9 +189,53 @@ def build_report(
         warnings=list(warnings or []),
         services=services,
         by_region=[RegionalSpend.model_validate(r.model_dump()) for r in inventory.by_region],
-        findings=findings,
+        findings=[*findings, *governance],
         notes=list(review.notes),
     )
+
+
+def governance_id(service_name: str, resource_type: str, resource_id: str, region: str | None) -> str:
+    """`f_<12 hex>` for a resource's governance finding: one per resource."""
+    payload = _stringify(["governance", service_name, resource_type, resource_id, region or ""])
+    return f"f_{hashlib.sha256(payload.encode('utf-8')).hexdigest()[:12]}"
+
+
+def _governance_findings(
+    results: Sequence[ServiceAnalysisResult], policy: TagPolicy
+) -> list[ReportFinding]:
+    """One $0 finding per resource missing required tags, over every finding before the floor.
+
+    Resources with unknown tags (None) are not judged. Opted-out resources are skipped.
+    """
+    # identity pulls in boto3; the CLI imports this module for --help, so load it only here.
+    from aws_finops_agent.identity import is_excluded
+
+    seen: set[tuple[str, str, str]] = set()
+    out: list[ReportFinding] = []
+    for service_name, f in collect_findings(results):
+        key = (service_name, f.region or "", f.resource_id)
+        if key in seen:
+            continue
+        seen.add(key)
+        if f.tags is None or is_excluded(f.tags):
+            continue
+        missing = policy.missing(f.tags)
+        if not missing:
+            continue
+        out.append(ReportFinding(
+            id=governance_id(service_name, f.resource_type, f.resource_id, f.region),
+            kind="governance", commitment=False, priority="low", service_name=service_name,
+            resource_id=f.resource_id, resource_type=f.resource_type, name=f.name, tags=f.tags,
+            region=f.region, monthly_savings=0.0, missing_tags=missing,
+            reasoning=f"Missing required tag(s): {', '.join(missing)} (required by the tag policy).",
+        ))
+    return out
+
+
+def _non_prod_last(findings: list[ReportFinding], policy: TagPolicy) -> list[ReportFinding]:
+    """Mark non-prod findings and move them after the rest, keeping each group's order."""
+    marked = [f.model_copy(update={"environment": policy.non_prod(f.tags)}) for f in findings]
+    return sorted(marked, key=lambda f: f.environment is not None)
 
 
 def _iso(when: datetime) -> str:
@@ -195,13 +250,18 @@ def _iso(when: datetime) -> str:
 _FINDING_KEYS = {
     "right-size": [
         "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
-        "priceSource", "monthlySavings", "verdict", "kind", "commitment", "currentConfiguration",
-        "recommendedConfiguration", "confidence", "reasoning",
+        "priceSource", "monthlySavings", "verdict", "environment", "kind", "commitment",
+        "currentConfiguration", "recommendedConfiguration", "confidence", "reasoning",
     ],
     "waste": [
         "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
-        "priceSource", "monthlySavings", "verdict", "kind", "commitment", "wasteType", "severity",
-        "reasoning",
+        "priceSource", "monthlySavings", "verdict", "environment", "kind", "commitment",
+        "wasteType", "severity", "reasoning",
+    ],
+    "governance": [
+        "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
+        "priceSource", "monthlySavings", "verdict", "environment", "kind", "commitment",
+        "missingTags", "reasoning",
     ],
 }
 
@@ -297,11 +357,16 @@ def _card(f: ReportFinding, currency: str) -> str:
     if f.kind == "right-size":
         facts.append(f"<span>Current: <b>{esc(f.current_configuration)}</b></span>")
         facts.append(f"<span>Recommended: <b>{esc(f.recommended_configuration)}</b></span>")
-    else:
+    elif f.kind == "waste":
         facts.append(f"<span>Waste: <b>{esc(f.waste_type)}</b></span>")
-    facts.append(
-        f'<span>Savings: <b class="save">{esc(money(f.monthly_savings, currency))}/mo</b></span>'
-    )
+    if f.kind == "governance":
+        facts.append(f"<span>Missing tags: <b>{esc(', '.join(f.missing_tags or []))}</b></span>")
+    else:
+        facts.append(
+            f'<span>Savings: <b class="save">{esc(money(f.monthly_savings, currency))}/mo</b></span>'
+        )
+    if f.environment is not None:
+        facts.append(f"<span>Environment: <b>{esc(f.environment)}</b> (non-prod)</span>")
     if f.confidence:
         facts.append(f"<span>Confidence: <b>{esc(f.confidence)}</b></span>")
     if f.severity:
@@ -566,6 +631,11 @@ def render_html(data: ReportData) -> str:
     )
     days = data.window.days
     n_findings = len(data.findings)
+    n_governance = count(lambda f: f.kind == "governance")
+    # Only with a tag policy, so a default page is unchanged.
+    governance_filter = (
+        f'\n      {_filter("kind", "governance", "Governance", n_governance)}' if n_governance else ""
+    )
 
     return f"""<!doctype html>
 <html lang="en">
@@ -620,7 +690,7 @@ def render_html(data: ReportData) -> str:
     <nav class="tabs" aria-label="Filter findings">
       {_filter("kind", "all", "All", n_findings, True)}
       {_filter("kind", "waste", "Waste", count(lambda f: f.kind == "waste"))}
-      {_filter("kind", "right-size", "Right-size", count(lambda f: f.kind == "right-size"))}
+      {_filter("kind", "right-size", "Right-size", count(lambda f: f.kind == "right-size"))}{governance_filter}
       <span class="sep" aria-hidden="true"></span>
       {_filter("priority", "all", "Any priority", n_findings, True)}
       {priorities}

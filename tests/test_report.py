@@ -11,6 +11,7 @@ import pytest
 from aws_finops_agent import cli
 from aws_finops_agent.models import (
     BilledService,
+    ReportFinding,
     Inventory,
     RegionalSpend,
     RightSizingRecommendation,
@@ -20,8 +21,10 @@ from aws_finops_agent.models import (
     Verdict,
     WasteDetectionResult,
 )
+from aws_finops_agent.policy import TagPolicy
 from aws_finops_agent.report import (
     build_report,
+    governance_id,
     esc,
     finding_id,
     money,
@@ -288,6 +291,140 @@ class TestOpenFile:
         monkeypatch.setattr(cli.subprocess, "Popen", fail)
         cli._open_file("/tmp/r.html")
         assert "Could not open /tmp/r.html; open it yourself." in capsys.readouterr().err
+
+
+OWNER = TagPolicy(required_tags=("Owner", "CostCenter"))
+
+
+def governance(data) -> list[ReportFinding]:
+    return [f for f in data.findings if f.kind == "governance"]
+
+
+def with_findings(*findings):
+    recs = [f for f in findings if isinstance(f, RightSizingRecommendation)]
+    waste = [f for f in findings if isinstance(f, WasteDetectionResult)]
+    return [RESULTS[0].model_copy(update={"recommendations": recs, "waste_detected": waste})]
+
+
+class TestTagPolicy:
+    def test_no_policy_or_an_empty_one_changes_nothing(self):
+        plain = build_report(**make_input())
+        assert governance(plain) == []
+        assert all(f.environment is None for f in plain.findings)
+        empty = build_report(**make_input(policy=TagPolicy()))
+        assert render_json(empty) == render_json(plain)
+        assert render_html(empty) == render_html(plain)
+        assert 'data-kind="governance"' not in render_html(plain)
+
+    def test_one_governance_finding_per_resource_listing_the_missing_keys(self):
+        # RESIZE and RESERVE are the same instance; ORPHAN has no tags at all.
+        data = build_report(**make_input(policy=OWNER))
+        rows = governance(data)
+        assert [(f.resource_id, f.missing_tags) for f in rows] == [
+            ("i-0abc", ["Owner", "CostCenter"]), ("vol-1", ["Owner", "CostCenter"]),
+        ]
+        first = rows[0]
+        assert (first.priority, first.monthly_savings, first.commitment) == ("low", 0.0, False)
+        assert (first.name, first.region, first.price_source, first.verdict) == (
+            "web-1", "eu-west-1", None, None,
+        )
+        assert first.reasoning == (
+            "Missing required tag(s): Owner, CostCenter (required by the tag policy)."
+        )
+        assert first.id == governance_id(EC2, "EC2 Instance", "i-0abc", "eu-west-1")
+        assert first.id == "f_" + hashlib.sha256(
+            f'["governance","{EC2}","EC2 Instance","i-0abc","eu-west-1"]'.encode()
+        ).hexdigest()[:12]
+        # Dollar findings first, in their usual order.
+        assert [f.kind for f in data.findings] == [
+            "right-size", "right-size", "waste", "governance", "governance",
+        ]
+
+    def test_tagged_unknown_and_opted_out_resources_are_silent(self):
+        tagged = RESIZE.model_copy(update={"tags": {"Owner": "a", "CostCenter": "b"}})
+        unknown = ORPHAN.model_copy(update={"tags": None})
+        opted_out = ORPHAN.model_copy(update={
+            "resource_id": "vol-2", "tags": {"CostOptimization": "disabled"},
+        })
+        data = build_report(**make_input(
+            results=with_findings(tagged, unknown, opted_out), policy=OWNER,
+        ))
+        assert governance(data) == []
+
+    def test_a_blank_value_counts_as_missing(self):
+        blank = RESIZE.model_copy(update={"tags": {"Owner": " ", "CostCenter": "b"}})
+        data = build_report(**make_input(results=with_findings(blank), policy=OWNER))
+        assert [f.missing_tags for f in governance(data)] == [["Owner"]]
+
+    def test_min_savings_keeps_governance_and_totals_are_unchanged(self):
+        plain = build_report(**make_input(min_savings=1000))
+        data = build_report(**make_input(min_savings=1000, policy=OWNER))
+        assert [f.kind for f in data.findings] == ["governance", "governance"]
+        assert data.savings == plain.savings
+        assert build_report(**make_input(policy=OWNER)).savings == build_report(
+            **make_input()
+        ).savings
+
+    def test_json_and_html_show_governance_rows(self):
+        data = build_report(**make_input(policy=OWNER))
+        parsed = json.loads(render_json(data))["findings"]
+        gov = [f for f in parsed if f["kind"] == "governance"]
+        assert list(gov[0]) == [
+            "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
+            "monthlySavings", "kind", "commitment", "missingTags", "reasoning",
+        ]
+        assert gov[0]["missingTags"] == ["Owner", "CostCenter"]
+        html = render_html(data)
+        assert 'data-kind="governance"' in html
+        assert '<span class="kind">governance</span>' in html
+        assert "<span>Missing tags: <b>Owner, CostCenter</b></span>" in html
+        assert (
+            '<button type="button" data-kind="governance" aria-pressed="false" '
+            'aria-controls="findings">Governance (2)</button>'
+        ) in html
+        card = html[html.index('<article class="finding" data-kind="governance"'):]
+        card = card[:card.index("</article>")]
+        assert "Savings:" not in card
+
+    def test_summary_counts_resources_missing_tags(self):
+        lines = cli.format_summary(build_report(**make_input(policy=OWNER)), "r.html")
+        assert "Tag policy: 2 resources missing required tags" in lines
+        assert not any(
+            "Tag policy" in line for line in cli.format_summary(build_report(**make_input()), "r.html")
+        )
+
+    def test_non_prod_findings_are_marked_and_sorted_after_prod(self):
+        dev = ORPHAN.model_copy(update={
+            "resource_id": "vol-dev", "estimated_monthly_cost": 500, "tags": {"Environment": "Dev"},
+        })
+        results = with_findings(RESIZE, RESERVE, ORPHAN, dev)
+        policy = TagPolicy(required_tags=("Owner",), non_prod_values=("dev",))
+        plain = build_report(**make_input(results=results))
+        data = build_report(**make_input(results=results, policy=policy))
+        assert [f.resource_id for f in plain.findings] == ["vol-dev", "i-0abc", "i-0abc", "vol-1"]
+        dollars = [f for f in data.findings if f.kind != "governance"]
+        assert [(f.resource_id, f.environment) for f in dollars] == [
+            ("i-0abc", None), ("i-0abc", None), ("vol-1", None), ("vol-dev", "Dev"),
+        ]
+        assert [f.resource_id for f in governance(data)] == ["i-0abc", "vol-1", "vol-dev"]
+        assert governance(data)[-1].environment == "Dev"
+        assert data.savings == plain.savings
+        assert sorted(f.monthly_savings for f in dollars) == sorted(
+            f.monthly_savings for f in plain.findings
+        )
+        assert "<span>Environment: <b>Dev</b> (non-prod)</span>" in render_html(data)
+        assert json.loads(render_json(data))["findings"][3]["environment"] == "Dev"
+
+    def test_environment_check_off_keeps_the_order(self):
+        dev = ORPHAN.model_copy(update={
+            "resource_id": "vol-dev", "estimated_monthly_cost": 500, "tags": {"Environment": "dev"},
+        })
+        results = with_findings(RESIZE, ORPHAN, dev)
+        plain = build_report(**make_input(results=results))
+        data = build_report(**make_input(
+            results=results, policy=TagPolicy(environment_tag="Environment"),
+        ))
+        assert data.findings == plain.findings
 
 
 def test_money_is_unchanged():
