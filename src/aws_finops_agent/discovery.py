@@ -22,6 +22,17 @@ class _GroupTotal:
     currency: str = "USD"
 
 
+def cost_window(days: int = DEFAULT_DAYS, now: datetime | None = None) -> tuple[str, str]:
+    """The Cost Explorer window as (start, end) dates: `days` days back from today (UTC)."""
+    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
+        raise ValueError(f"days must be a positive integer, got {days}")
+    if now is None:
+        now = datetime.now(UTC)
+    elif now.tzinfo is None:
+        now = now.replace(tzinfo=UTC)
+    return _iso_date(now - timedelta(days=days)), _iso_date(now)
+
+
 def discover_services(
     ctx: ScanContext, days: int = DEFAULT_DAYS, now: datetime | None = None
 ) -> Inventory:
@@ -29,14 +40,7 @@ def discover_services(
 
     Cost Explorer is the only cost source; services without an analyzer stay in the inventory.
     """
-    if isinstance(days, bool) or not isinstance(days, int) or days < 1:
-        raise ValueError(f"days must be a positive integer, got {days}")
-    if now is None:
-        now = datetime.now(UTC)
-    elif now.tzinfo is None:
-        now = now.replace(tzinfo=UTC)
-    end = _iso_date(now)
-    start = _iso_date(now - timedelta(days=days))
+    start, end = cost_window(days, now)
     base: dict[str, Any] = {
         "TimePeriod": {"Start": start, "End": end},
         "Granularity": "MONTHLY",

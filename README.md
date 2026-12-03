@@ -190,6 +190,10 @@ The report is a single HTML file. CSS and script are inline, nothing is loaded f
 - **Findings:** one card per recommendation or waste item, filterable by kind and priority. With a [tag policy](#tag-policy-optional), resources missing required tags also get a **Governance** card and filter. Each card shows the resource id, name, tags, region, configuration, savings, confidence, reasoning, price source and any model verdict.
 - **Spend:** every billed service, its cost for the window, and whether an analyzer ran. Warnings are listed first.
 
+## Editor integration (MCP)
+
+`aws-finops-agent-mcp` is a local MCP server on stdio. Cursor, Kiro, Claude Code and VS Code can run a read-only scan and read the findings, without writing a report file. It is an optional extra: `pip install "aws-finops-agent[mcp]"`. See [docs/MCP.md](docs/MCP.md) for the editor setup and the tools.
+
 ## Development
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and checks.
