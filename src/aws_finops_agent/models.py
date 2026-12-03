@@ -17,7 +17,7 @@ PriceSource = Literal["price-list", "legacy-table"]
 WasteType = Literal["orphaned", "idle", "oversized", "unused", "duplicate"]
 Severity = Literal["low", "medium", "high", "critical"]
 Confidence = Literal["low", "medium", "high"]
-FindingKind = Literal["waste", "right-size"]
+FindingKind = Literal["waste", "right-size", "governance"]
 Priority = Literal["high", "medium", "low"]
 VerdictValue = Literal["confirm", "false_positive", "unsure"]
 LLMStatus = Literal["ok", "fallback", "skipped", "invalid", "partial"]
@@ -289,6 +289,10 @@ class ReportFinding(Model):
     confidence: str | None = None
     reasoning: str
     verdict: Verdict | None = None
+    # Governance findings: the policy's required tag keys this resource lacks.
+    missing_tags: list[str] | None = None
+    # The non-prod Environment tag value; set only when the policy's non-prod check matched.
+    environment: str | None = None
 
 
 class ServiceRow(Model):

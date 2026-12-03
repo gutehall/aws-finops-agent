@@ -46,7 +46,7 @@ aws-finops-agent --profile prod --no-llm
 - **`--regions`**: the regions to scan. The default is the profile's `region` in the shared config, otherwise `eu-west-1`. Regional analyzers run once in each region. Global ones (S3, CloudFront, Route 53, Support) run once per scan. Cost Explorer and the Price List API are always called in `us-east-1`.
 - **`--days`**: the Cost Explorer window. The default is 30.
 - **`--service`**: analyze only one Cost Explorer service. Use the exact name the report's Spend view shows.
-- **`--min-savings`**: findings below this monthly amount are left out of the report and the totals. The summary states the floor.
+- **`--min-savings`**: findings below this monthly amount are left out of the report and the totals. The summary states the floor. Governance rows from the [tag policy](#tag-policy-optional) are $0 by design and are always kept.
 - **`--concurrency`**: how many analyzers run at once. The default is 4 and the maximum is 32. The highest-spend services start first.
 - **`--out`**: the HTML report path. The default is `aws-finops-report.html`.
 - **`--json <file>`**: also write the same result, including the model's labels, as JSON.
@@ -77,6 +77,38 @@ The scan reads:
 If a call is denied, that analyzer's result becomes a warning and the other analyzers continue.
 
 Resources tagged `CostOptimization=disabled` are left out of the report.
+
+## Tag policy (optional)
+
+A tag policy adds two checks. Both are off by default, and without a policy the report is unchanged.
+
+- **Required tags:** each resource behind a finding that lacks a required tag key, or has it with a blank value, gets one **governance** row listing the missing keys.
+- **Non-prod environments:** findings whose environment tag holds a non-prod value are marked (for example **Environment: dev (non-prod)**) and listed after the prod and untagged findings.
+
+Put the policy in `finops-policy.json` in the directory you run the scan from. All keys are optional:
+
+```json
+{
+  "requiredTags": ["Owner", "CostCenter"],
+  "environmentTag": "Environment",
+  "nonProdValues": ["dev", "test", "sandbox"]
+}
+```
+
+Environment variables override the file, field by field, when they are set and not blank:
+
+| Variable | Meaning |
+| --- | --- |
+| `FINOPS_POLICY_FILE` | Read this file instead of `./finops-policy.json`. |
+| `FINOPS_REQUIRED_TAGS` | Required tag keys, comma-separated, e.g. `Owner,CostCenter`. |
+| `FINOPS_ENVIRONMENT_TAG` | The tag key that names the environment. The default is `Environment`. |
+| `FINOPS_NON_PROD_VALUES` | Environment values that mark non-prod, comma-separated. Matched without regard to case. |
+
+- Only `./finops-policy.json` in the working directory, or the path in `FINOPS_POLICY_FILE`, is read. Home and parent directories are never searched.
+- An invalid file (unreadable, not JSON, an unknown key, or a wrong type) is ignored entirely, with a warning. An invalid environment variable is ignored on its own, with a warning.
+- Governance rows have $0 savings and are never counted in the totals. `--min-savings` does not drop them.
+- A resource whose tags could not be read is not judged. Resources tagged `CostOptimization=disabled` are still left out.
+- Non-prod marking only changes the order of the findings. Savings and totals stay the same.
 
 ## How prices are sourced
 
@@ -141,6 +173,7 @@ When the scan finishes, the terminal prints:
 - the spend in the window
 - the estimated monthly savings
 - the top five items
+- with a tag policy, how many resources miss required tags
 - one LLM status line
 - the report path
 
@@ -154,7 +187,7 @@ open aws-finops-report.html       # macOS
 The report is a single HTML file. CSS and script are inline, nothing is loaded from outside, and the Content Security Policy is `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`. The file can be shared or archived on its own, and every section still shows with JavaScript off. It has three views:
 
 - **Summary:** spend and savings cards, spend bars by service and region, and the top recommendations and waste.
-- **Findings:** one card per recommendation or waste item, filterable by kind and priority. Each card shows the resource id, name, tags, region, configuration, savings, confidence, reasoning, price source and any model verdict.
+- **Findings:** one card per recommendation or waste item, filterable by kind and priority. With a [tag policy](#tag-policy-optional), resources missing required tags also get a **Governance** card and filter. Each card shows the resource id, name, tags, region, configuration, savings, confidence, reasoning, price source and any model verdict.
 - **Spend:** every billed service, its cost for the window, and whether an analyzer ran. Warnings are listed first.
 
 ## Development
