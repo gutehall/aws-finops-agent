@@ -1,10 +1,21 @@
 # aws-finops-agent
 
-A local command-line tool that scans one AWS account and writes a self-contained HTML report of cost savings. The scan is read-only, and it runs on your machine with your own AWS profile. A local model can optionally label the findings.
+A local command-line tool that scans one AWS account and writes a self-contained HTML report of cost savings. It is for engineers and FinOps teams who want a cost review they can run themselves, without a SaaS product or access granted to a third party.
+
+- **Local:** it runs on your machine with your own AWS profile. Nothing is sent anywhere except AWS, and your own model server if you set one up.
+- **Read-only:** it calls only Describe, Get, List and BatchGet APIs, and never changes your account.
+- **Open source:** MIT licensed. See [LICENSE](LICENSE).
 
 ```bash
 aws-finops-agent --profile prod --out report.html --open
 ```
+
+## Limitations
+
+- **One account per run.** The tool never assumes a role. To scan another account, run it with that account's profile.
+- **Cost Explorer is required.** It is the only cost source, so Cost Explorer must be enabled in the account, and the profile needs `ce:GetCostAndUsage`.
+- **Self-hosted models only.** The optional model review uses Ollama or an OpenAI-compatible server you run. There is no cloud model provider.
+- **Recommendations, not remediation.** The report tells you what to change. It never changes anything, and you decide what to act on. Savings are estimates from list prices.
 
 ## Install
 
@@ -194,9 +205,11 @@ The report is a single HTML file. CSS and script are inline, nothing is loaded f
 
 `aws-finops-agent-mcp` is a local MCP server on stdio. Cursor, Kiro, Claude Code and VS Code can run a read-only scan and read the findings, without writing a report file. It is an optional extra: `pip install "aws-finops-agent[mcp]"`. See [docs/MCP.md](docs/MCP.md) for the editor setup and the tools.
 
-## Development
+## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and checks.
+Bug reports, analyzer requests and pull requests are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for the dev setup and checks, and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md). Changes per release are in [CHANGELOG.md](CHANGELOG.md).
+
+Report security issues privately, as described in [SECURITY.md](SECURITY.md), not in a public issue.
 
 ## License
 

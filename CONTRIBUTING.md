@@ -1,5 +1,17 @@
 # Contributing
 
+Thanks for helping. Bug reports, analyzer requests and pull requests are all welcome. Everyone taking part follows the [code of conduct](CODE_OF_CONDUCT.md). Report security issues privately, as described in [SECURITY.md](SECURITY.md), never in a public issue or pull request.
+
+## Propose a change
+
+1. For anything larger than a small fix, open an issue first, so we can agree on the approach before you write code.
+2. Fork the repository and create a branch from `main`.
+3. Set up the dev environment and make your change, with tests (see below).
+4. Run the three checks. CI runs the same ones and must pass.
+5. Open a pull request against `main` and fill in the checklist. If the change is user-facing, update `README.md` and add a line to `CHANGELOG.md`.
+
+Never put real AWS keys, account ids or report data in code, tests, fixtures or issues. Tests run against stubbed AWS clients, so you do not need an AWS account to contribute.
+
 ## Development setup
 
 You need Python 3.11 or newer.
@@ -13,7 +25,7 @@ Run the checks before you open a pull request. CI runs the same three:
 
 ```sh
 .venv/bin/pytest -q
-.venv/bin/ruff check src tests
+.venv/bin/ruff check src tests scripts
 .venv/bin/mypy src
 ```
 
@@ -51,7 +63,9 @@ When you add a call, add its IAM action to `iam/read-only-policy.json`. When you
 the last call to an action, remove the action. `tests/test_policy.py` fails if the policy
 and the code disagree.
 
-## Releases
+## Releases (maintainers)
+
+This section is for maintainers. Contributors do not need to bump the version or tag anything.
 
 Releases come from `main` as a `vX.Y.Z` tag. Not every merge needs one.
 
