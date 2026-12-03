@@ -1,6 +1,6 @@
 """Workflow Services Analyzer.
 
-Analyzes Step Functions state machines and EventBridge rules.
+Analyzes Step Functions state machines, EventBridge rules and EventBridge archives.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ WORKFLOW_PRICING: dict[str, float] = {
     "EVENTBRIDGE_REQUESTS": 0.000001,  # $1.00 per million requests
     "EVENTBRIDGE_CUSTOM_BUS_INGESTION": 0.000001,  # $1.00 per million events ingested
     "EVENTBRIDGE_THIRD_PARTY_EVENTS": 0.000002,  # $2.00 per million events from third-party SaaS
+    "EVENTBRIDGE_ARCHIVE_STORAGE_GB_MONTH": 0.10,  # $0.10 per GB-month of archived events
 }
 
 StateMachineType = Literal["STANDARD", "EXPRESS"]
@@ -69,7 +70,11 @@ class EventBridgeMetrics:
 def analyze_workflow_services() -> list[OptimizationRecommendation]:
     logger.info("Starting Step Functions and EventBridge analysis...")
     try:
-        recommendations = [*_analyze_step_functions(), *_analyze_event_bridge_rules()]
+        recommendations = [
+            *_analyze_step_functions(),
+            *_analyze_event_bridge_rules(),
+            *_analyze_event_bridge_archives(),
+        ]
         logger.info(
             "Generated %d workflow service optimization recommendations", len(recommendations)
         )
@@ -119,6 +124,57 @@ def _analyze_event_bridge_rules() -> list[OptimizationRecommendation]:
     except Exception:
         logger.exception("EventBridge analysis failed")
         return []
+
+
+def _analyze_event_bridge_archives() -> list[OptimizationRecommendation]:
+    logger.info("Analyzing EventBridge archives...")
+    try:
+        archives = _get_all_event_bridge_archives()
+        logger.info("Found %d EventBridge archives to analyze", len(archives))
+        return [rec for archive in archives if (rec := _analyze_event_bridge_archive(archive))]
+    except Exception:
+        logger.exception("EventBridge archive analysis failed")
+        return []
+
+
+def _get_all_event_bridge_archives() -> list[dict[str, Any]]:
+    archives: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"Limit": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = event_bridge_client.list_archives(**params)
+        archives.extend(response.get("Archives") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return archives
+
+
+def _analyze_event_bridge_archive(archive: dict[str, Any]) -> OptimizationRecommendation | None:
+    """An archive with no retention (`RetentionDays` unset or 0) keeps every event forever."""
+    name = archive.get("ArchiveName")
+    if not name or archive.get("RetentionDays"):
+        return None
+    size_gb = (archive.get("SizeBytes") or 0) / (1024 * 1024 * 1024)
+    monthly_cost = size_gb * WORKFLOW_PRICING["EVENTBRIDGE_ARCHIVE_STORAGE_GB_MONTH"]
+    return OptimizationRecommendation(
+        resource_id=name,
+        resource_type="EVENTBRIDGE",
+        action_type="MODIFY",
+        estimated_monthly_savings=monthly_cost * 0.5,  # Assume 50% with retention
+        confidence="MEDIUM",
+        reasoning=(
+            f"EventBridge archive has no retention and keeps events forever "
+            f"({to_fixed(size_gb, 2)} GB, {js_str(archive.get('EventCount') or 0)} events "
+            "stored). Set a retention period (e.g., 30 days) so old events are deleted."
+        ),
+        auto_executable=False,
+        current_configuration={"retentionDays": "Never", "sizeGB": size_gb},
+        recommended_configuration={"retentionDays": 30},
+        tags={},
+    )
 
 
 def _get_all_state_machines() -> list[dict[str, Any]]:

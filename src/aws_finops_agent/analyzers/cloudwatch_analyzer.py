@@ -11,7 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aws_finops_agent.aws.scan_scope import regional_client
-from aws_finops_agent.models import OptimizationRecommendation
+from aws_finops_agent.models import OptimizationConfidence, OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_str, to_fixed
 
 logger = logging.getLogger(__name__)
@@ -214,25 +214,9 @@ def _analyze_log_group(
     stored_gb = raw_stored / (1024 * 1024 * 1024)
     retention = log_group.get("retentionInDays")
 
-    # Check for log groups without retention policy
-    if not retention and stored_gb > 1:
-        estimated_monthly_cost = stored_gb * 0.03  # $0.03 per GB/month for CloudWatch Logs storage
-        return OptimizationRecommendation(
-            resource_id=name,
-            resource_type="CLOUDWATCH",
-            action_type="MODIFY",
-            estimated_monthly_savings=estimated_monthly_cost * 0.5,  # Assume 50% with retention
-            confidence="HIGH",
-            reasoning=(
-                f"CloudWatch Log Group has no retention policy and {to_fixed(stored_gb, 2)} GB "
-                "stored. Set a retention policy (e.g., 30 days) to automatically delete old logs "
-                "and reduce costs."
-            ),
-            auto_executable=False,
-            current_configuration={"retentionInDays": "Never", "storedGB": stored_gb},
-            recommended_configuration={"retentionInDays": 30},
-            tags={},
-        )
+    # Check for log groups without retention policy (1 GB and up: the priced finding)
+    if not retention and stored_gb >= 1:
+        return _no_retention(name, stored_gb, "HIGH")
 
     # Check for log groups with very long retention
     if retention and retention > 90 and stored_gb > 10:
@@ -272,4 +256,31 @@ def _analyze_log_group(
             tags={},
         )
 
+    # Small log groups with no retention still keep data forever. The estimate is small, so
+    # `--min-savings` can hide it, but the finding is there when the floor is 0.
+    if not retention:
+        return _no_retention(name, stored_gb, "MEDIUM")
+
     return None
+
+
+def _no_retention(
+    name: str, stored_gb: float, confidence: OptimizationConfidence
+) -> OptimizationRecommendation:
+    estimated_monthly_cost = stored_gb * 0.03  # $0.03 per GB/month for CloudWatch Logs storage
+    return OptimizationRecommendation(
+        resource_id=name,
+        resource_type="CLOUDWATCH",
+        action_type="MODIFY",
+        estimated_monthly_savings=estimated_monthly_cost * 0.5,  # Assume 50% with retention
+        confidence=confidence,
+        reasoning=(
+            f"CloudWatch Log Group has no retention policy and {to_fixed(stored_gb, 2)} GB "
+            "stored. Set a retention policy (e.g., 30 days) to automatically delete old logs "
+            "and reduce costs."
+        ),
+        auto_executable=False,
+        current_configuration={"retentionInDays": "Never", "storedGB": stored_gb},
+        recommended_configuration={"retentionInDays": 30},
+        tags={},
+    )

@@ -382,6 +382,7 @@ def test_apigateway_uses_api_name_dimension_and_step_functions_uses_arn(env):
             "StartTime": ANY, "EndTime": ANY, "Period": ANY, "Statistics": ANY,
         })
     stubs.ok(ctx.regional_client("events"), "list_rules", {"Rules": []})
+    stubs.ok(ctx.regional_client("events"), "list_archives", {"Archives": []})
 
     with scan_scope(ctx):
         sfn_recs = analyze_workflow_services()
@@ -609,6 +610,7 @@ def test_cloudwatch_logs_storage_uses_storage_rate_not_ingestion_rate(env):
     stubs.assert_done()
     # 100 GB * $0.03/GB-mo * 0.5 = $1.50 (previously inflated to $25.00 using $0.50 ingestion rate).
     assert rec.estimated_monthly_savings == pytest.approx(1.50)
+    assert rec.confidence == "HIGH"
 
 
 def test_ebs_gp3_accounts_for_baseline_and_excess_iops_throughput():
@@ -838,3 +840,26 @@ def test_kinesis_paginates_stream_shards(env):
     # 4 shards total across 2 pages -> 4 * $0.015/hr * 730 = $43.80/mo
     assert "4 shard(s)" in rec.reasoning
     assert rec.estimated_monthly_savings == pytest.approx(4 * 0.015 * 730)
+
+
+def test_cloudwatch_flags_a_small_log_group_with_no_retention(env):
+    ctx, stubs = env
+    cw, logs = ctx.regional_client("cloudwatch"), ctx.regional_client("logs")
+    stubs.ok(cw, "list_metrics", {"Metrics": []})
+    stubs.ok(cw, "describe_alarms", {"MetricAlarms": []})
+    stubs.ok(logs, "describe_log_groups", {"logGroups": [
+        {"logGroupName": "/aws/lambda/small", "storedBytes": int(0.2 * 1024**3)},
+        {"logGroupName": "/aws/lambda/kept", "storedBytes": int(0.2 * 1024**3), "retentionInDays": 14},
+    ]})
+    for _ in range(2):
+        stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 1000}]})
+        stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 1000}]})
+        stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
+
+    with scan_scope(ctx):
+        [rec] = analyze_cloudwatch()
+
+    stubs.assert_done()
+    assert (rec.resource_id, rec.action_type, rec.confidence) == ("/aws/lambda/small", "MODIFY", "MEDIUM")
+    assert rec.estimated_monthly_savings == pytest.approx(0.2 * 0.03 * 0.5, rel=1e-6)
+    assert rec.current_configuration["retentionInDays"] == "Never"
