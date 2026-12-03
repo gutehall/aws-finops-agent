@@ -39,3 +39,10 @@ def _fresh_llm_caches():
     yield
     llm._SHOW_CACHE.clear()
     llm._SCHEMA_REJECTED.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_persistent_price_cache(monkeypatch, tmp_path):
+    """Tests price in memory only unless they turn the SQLite cache on; never ~/.cache."""
+    monkeypatch.setenv("FINOPS_AGENT_PRICE_CACHE", "off")
+    monkeypatch.setenv("FINOPS_AGENT_PRICE_CACHE_PATH", str(tmp_path / "prices.sqlite"))
