@@ -15,7 +15,7 @@ In a virtual environment:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install "aws-finops-agent==0.2.0"
+pip install "aws-finops-agent==1.0.0"
 aws-finops-agent --version
 ```
 
@@ -30,7 +30,7 @@ pipx install aws-finops-agent
 From the release tag on GitHub, without PyPI:
 
 ```bash
-pip install "git+https://github.com/gutehall/aws-finops-agent@v0.2.0"
+pip install "git+https://github.com/gutehall/aws-finops-agent@v1.0.0"
 ```
 
 ## Choosing a profile and regions
