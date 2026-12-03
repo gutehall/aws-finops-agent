@@ -35,16 +35,26 @@ def analyze_backup_services() -> list[OptimizationRecommendation]:
         logger.info("Found %d backup vaults", len(vaults))
 
         recommendations: list[OptimizationRecommendation] = []
+        points_by_vault: dict[str, list[dict[str, Any]]] = {}
         for vault in vaults:
             name = vault.get("BackupVaultName")
             if not name:
                 continue
             try:
                 recovery_points = _get_recovery_points(name)
+                points_by_vault[name] = recovery_points
                 metrics = _get_backup_metrics(name)
                 recommendations.extend(_analyze_backup_vault(vault, recovery_points, metrics))
             except Exception:
                 logger.exception("Error analyzing backup vault %s", name)
+
+        try:
+            for plan in _get_backup_plans():
+                rec = _analyze_backup_plan(plan, points_by_vault)
+                if rec:
+                    recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing backup plans")
 
         logger.info("Generated %d AWS Backup recommendations", len(recommendations))
         return recommendations
@@ -66,6 +76,33 @@ def _get_all_backup_vaults() -> list[dict[str, Any]]:
         if not next_token:
             break
     return vaults
+
+
+def _get_backup_plans() -> list[dict[str, Any]]:
+    """Every backup plan with its id, name and rules (`GetBackupPlan` per listed plan)."""
+    plans: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"MaxResults": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = backup_client.list_backup_plans(**params)
+        for summary in response.get("BackupPlansList") or []:
+            plan_id = summary.get("BackupPlanId")
+            if not plan_id:
+                continue
+            detail = backup_client.get_backup_plan(BackupPlanId=plan_id)
+            plans.append(
+                {
+                    "BackupPlanId": plan_id,
+                    "BackupPlanName": summary.get("BackupPlanName") or plan_id,
+                    "Rules": (detail.get("BackupPlan") or {}).get("Rules") or [],
+                }
+            )
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return plans
 
 
 def _get_recovery_points(vault_name: str) -> list[dict[str, Any]]:
@@ -191,3 +228,61 @@ def _analyze_backup_vault(
         )
 
     return recommendations
+
+
+def _analyze_backup_plan(
+    plan: dict[str, Any], points_by_vault: dict[str, list[dict[str, Any]]]
+) -> OptimizationRecommendation | None:
+    """One finding per plan whose rules never delete recovery points (no delete-after)."""
+    plan_id = plan["BackupPlanId"]
+    never = [
+        rule
+        for rule in plan.get("Rules") or []
+        if not (rule.get("Lifecycle") or {}).get("DeleteAfterDays")
+    ]
+    if not never:
+        return None
+
+    # Recovery points the never-expiring rules created, from their target vaults.
+    points = [
+        rp
+        for rule in never
+        for rp in points_by_vault.get(rule.get("TargetBackupVaultName") or "", [])
+        if (rp.get("CreatedBy") or {}).get("BackupPlanId") == plan_id
+        and (rp.get("CreatedBy") or {}).get("BackupRuleId") == rule.get("RuleId")
+    ]
+    # Points older than 90 days belong to the vault check's estimate; price only the newer
+    # ones so the two findings do not count the same storage twice. Same rates as the vault
+    # check: ~$0.05/GB-month warm storage, else $0.10 per point without a size.
+    now = datetime.now(timezone.utc)
+    recent = [
+        rp
+        for rp in points
+        if not (rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) > 90)
+    ]
+    estimated_monthly_cost = sum(
+        (size / (1024 * 1024 * 1024)) * 0.05 if (size := rp.get("BackupSizeInBytes")) else 0.10
+        for rp in recent
+    )
+    rule_names = [str(rule.get("RuleName") or rule.get("RuleId") or "?") for rule in never]
+    return OptimizationRecommendation(
+        resource_id=plan_id,
+        resource_type="BACKUP",
+        action_type="MODIFY",
+        # Assume 30% savings once old recovery points expire, as for the vault check
+        estimated_monthly_savings=estimated_monthly_cost * 0.3,
+        confidence="MEDIUM",
+        reasoning=(
+            f"Backup plan {plan['BackupPlanName']} has rules that never delete recovery points "
+            f"({', '.join(rule_names)}). {len(points)} recovery points from these rules are "
+            "stored and vault storage keeps growing. Set a delete-after lifecycle on each rule."
+        ),
+        auto_executable=False,
+        current_configuration={
+            "backupPlanName": plan["BackupPlanName"],
+            "rulesWithoutDeleteAfter": rule_names,
+            "recoveryPointsCount": len(points),
+        },
+        recommended_configuration={"deleteAfterDays": 35},
+        tags={},
+    )

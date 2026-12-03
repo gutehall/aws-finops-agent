@@ -424,6 +424,7 @@ def test_workflow_reports_a_failing_state_machine_and_an_unused_rule(ctx, stubs)
     stubs.ok(events, "list_rules", {"Rules": [{"Name": "nightly", "Arn": "arn:rule"}]})
     stubs.ok(events, "describe_rule", {"State": "ENABLED"})
     empty_metrics(stubs, cw, 3)
+    stubs.ok(events, "list_archives", {"Archives": []}, {"Limit": 100})
 
     with scan_scope(ctx):
         flow, rule = analyze_workflow_services()
@@ -439,6 +440,32 @@ def test_workflow_reports_a_failing_state_machine_and_an_unused_rule(ctx, stubs)
         "EventBridge rule has matched 0 events in the last 14 days and is currently ENABLED. "
         "Consider removing if no longer needed."
     )
+
+
+def test_workflow_flags_eventbridge_archives_with_no_retention(ctx, stubs):
+    sfn, events = ctx.regional_client("stepfunctions"), ctx.regional_client("events")
+    stubs.ok(sfn, "list_state_machines", {"stateMachines": []})
+    stubs.ok(events, "list_rules", {"Rules": []})
+    stubs.ok(events, "list_archives", {"Archives": [
+        {"ArchiveName": "forever", "RetentionDays": 0, "SizeBytes": 4 * 1024**3, "EventCount": 12},
+        {"ArchiveName": "unset", "SizeBytes": 1024**3},
+        {"ArchiveName": "finite", "RetentionDays": 30, "SizeBytes": 8 * 1024**3},
+    ]}, {"Limit": 100})
+
+    with scan_scope(ctx):
+        forever, unset = analyze_workflow_services()
+
+    stubs.assert_done()
+    assert (forever.resource_id, forever.resource_type, forever.action_type) == (
+        "forever", "EVENTBRIDGE", "MODIFY",
+    )
+    assert forever.estimated_monthly_savings == pytest.approx(4 * 0.10 * 0.5)
+    assert forever.reasoning == (
+        "EventBridge archive has no retention and keeps events forever (4.00 GB, 12 events "
+        "stored). Set a retention period (e.g., 30 days) so old events are deleted."
+    )
+    assert unset.resource_id == "unset"
+    assert unset.current_configuration == {"retentionDays": "Never", "sizeGB": 1.0}
 
 
 # ---------------------------------------------------------------- MSK
@@ -557,6 +584,7 @@ def test_backup_reports_old_recovery_points_and_no_recent_backup(ctx, stubs):
         for i in range(11)
     ]})
     datapoints(stubs, cw)
+    stubs.ok(backup, "list_backup_plans", {"BackupPlansList": []}, {"MaxResults": 100})
 
     with scan_scope(ctx):
         old, stale = analyze_backup_services()
@@ -567,3 +595,48 @@ def test_backup_reports_old_recovery_points_and_no_recent_backup(ctx, stubs):
     assert old.current_configuration == {"recoveryPointsCount": 11, "oldRecoveryPointsCount": 11}
     assert stale.current_configuration == {"lastBackupDays": 100}
     assert stale.confidence == "LOW"
+
+
+def test_backup_flags_plan_rules_that_never_delete_recovery_points(ctx, stubs):
+    backup, cw = ctx.regional_client("backup"), ctx.regional_client("cloudwatch")
+    stubs.ok(backup, "list_backup_vaults", {"BackupVaultList": [{"BackupVaultName": "vault"}]})
+    stubs.ok(backup, "list_recovery_points_by_backup_vault", {"RecoveryPoints": [
+        {"RecoveryPointArn": f"arn:rp:{i}", "CreationDate": NOW - timedelta(days=1 + i),
+         "BackupSizeInBytes": 10 * 1024**3,
+         "CreatedBy": {"BackupPlanId": "forever", "BackupRuleId": "r-daily"}}
+        for i in range(3)
+    ] + [
+        # No size: $0.10 per point. Older than 90 days: left to the vault check.
+        {"RecoveryPointArn": "arn:rp:nosize", "CreationDate": NOW - timedelta(days=5),
+         "CreatedBy": {"BackupPlanId": "forever", "BackupRuleId": "r-daily"}},
+        {"RecoveryPointArn": "arn:rp:old", "CreationDate": NOW - timedelta(days=120),
+         "BackupSizeInBytes": 100 * 1024**3,
+         "CreatedBy": {"BackupPlanId": "forever", "BackupRuleId": "r-daily"}},
+    ]})
+    datapoints(stubs, cw)
+    stubs.ok(backup, "list_backup_plans", {"BackupPlansList": [
+        {"BackupPlanId": "forever", "BackupPlanName": "keep-all"},
+        {"BackupPlanId": "finite", "BackupPlanName": "monthly"},
+    ]}, {"MaxResults": 100})
+    stubs.ok(backup, "get_backup_plan", {"BackupPlan": {"BackupPlanName": "keep-all", "Rules": [
+        {"RuleName": "daily", "RuleId": "r-daily", "TargetBackupVaultName": "vault"},
+        {"RuleName": "weekly", "RuleId": "r-weekly", "TargetBackupVaultName": "vault",
+         "Lifecycle": {"MoveToColdStorageAfterDays": 30}},
+    ]}}, {"BackupPlanId": "forever"})
+    stubs.ok(backup, "get_backup_plan", {"BackupPlan": {"BackupPlanName": "monthly", "Rules": [
+        {"RuleName": "m", "RuleId": "r-m", "TargetBackupVaultName": "vault",
+         "Lifecycle": {"DeleteAfterDays": 35}},
+    ]}}, {"BackupPlanId": "finite"})
+
+    with scan_scope(ctx):
+        [rec] = analyze_backup_services()
+
+    stubs.assert_done()
+    assert (rec.resource_id, rec.resource_type, rec.action_type) == ("forever", "BACKUP", "MODIFY")
+    assert rec.confidence == "MEDIUM"
+    assert rec.estimated_monthly_savings == pytest.approx((30 * 0.05 + 0.10) * 0.3)
+    assert rec.current_configuration == {
+        "backupPlanName": "keep-all",
+        "rulesWithoutDeleteAfter": ["daily", "weekly"],
+        "recoveryPointsCount": 5,
+    }
