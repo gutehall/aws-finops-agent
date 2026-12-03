@@ -12,7 +12,7 @@ import os
 import re
 import subprocess
 import sys
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, NoReturn
@@ -23,6 +23,7 @@ from aws_finops_agent.models import ReportData, ServiceAnalysisResult
 from aws_finops_agent.policy import TagPolicy, load_policy
 from aws_finops_agent.progress import Progress
 from aws_finops_agent.report import money
+from aws_finops_agent.scan import REGION_NAME, warnings_from
 
 DEFAULT_OUT = "aws-finops-report.html"
 TOP_ITEMS = 5
@@ -223,7 +224,7 @@ def parse_cli(argv: Sequence[str]) -> CliOptions | None:
         if not regions:
             raise UsageError("--regions needs at least one region")
     for region in regions or []:
-        if not re.fullmatch(r"[a-z]{2}(-[a-z]+)+-[0-9]+", region):
+        if not REGION_NAME.fullmatch(region):
             raise UsageError(f"--regions: not a region name: {region}")
     raw_profile = _str_value(values, "profile")
     profile = _trim(raw_profile) if raw_profile is not None else None
@@ -297,23 +298,6 @@ def _non_negative(flag: str, raw: str | None, fallback: float) -> float:
 
 
 # ---------------------------------------------------------------- summary
-
-_DENIED = re.compile(r"AccessDenied|not authorized|UnauthorizedOperation", re.IGNORECASE)
-
-
-def warnings_from(results: Iterable[ServiceAnalysisResult]) -> list[str]:
-    """Failed analyzers become warnings; the other analyzers have already continued."""
-    warnings = []
-    for r in results:
-        if r.analyzed or not r.error:
-            continue
-        where = f"{r.service_name}{f' in {r.region}' if r.region else ''}"
-        if _DENIED.search(r.error):
-            warnings.append(f"Access denied for {where}: {r.error}")
-        else:
-            warnings.append(f"{where}: {r.error}")
-    return warnings
-
 
 def _js(value: str | None) -> str:
     """A possibly missing string as a JavaScript template literal prints it."""

@@ -36,15 +36,21 @@ Homepage = "https://github.com/gutehall/aws-finops-agent"
 Issues = "https://github.com/gutehall/aws-finops-agent/issues"
 
 [project.optional-dependencies]
+# The stdio MCP server for editors (aws-finops-agent-mcp). mcp 2 renamed FastMCP to MCPServer.
+mcp = [
+  "mcp>=2,<3",
+]
 dev = [
   "pytest>=8.2.0",
   "ruff>=0.6.0",
   "mypy>=1.11.0",
   "types-requests>=2.32.0",
+  "mcp>=2,<3",
 ]
 
 [project.scripts]
 aws-finops-agent = "aws_finops_agent.cli:app"
+aws-finops-agent-mcp = "aws_finops_agent.mcp.server:main"
 
 [tool.ruff]
 line-length = 100
