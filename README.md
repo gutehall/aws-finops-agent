@@ -31,28 +31,29 @@ aws-finops-agent --profile prod --service "Amazon Simple Storage Service" --no-l
 | Flag | Default | Meaning |
 | --- | --- | --- |
 | `--profile` | default credential chain | AWS profile, including SSO and `credential_process` profiles. |
-| `--regions` | profile's `region`, else `eu-west-1` | Comma-separated regions. Global analyzers (S3, CloudFront, Route 53, Support) run once per scan. |
+| `--regions` | profile's `region`, else `eu-west-1` | Comma-separated regions. Global analyzers (S3, CloudFront, Route 53, Support) run once per scan. Cost Explorer and Price List are always called in `us-east-1`. |
 | `--days` | `30` | Cost Explorer window. |
 | `--service` | all | Analyze one Cost Explorer service, named as in the report's Spend view. |
-| `--min-savings` | none | Leave out findings below this monthly amount. |
+| `--min-savings` | `0` | Leave out findings below this monthly amount. Tag policy governance rows are always kept. |
 | `--concurrency` | `4` | Analyzers run at once, max 32. Highest-spend services start first. |
 | `--out` | `aws-finops-report.html` | HTML report path. |
-| `--json <file>` | | Also write the result as JSON. |
+| `--json <file>` | | Also write the result, including the model's labels, as JSON. |
 | `--open` | | Open the report when the scan finishes. |
 | `--no-llm` | | Skip the local model review. |
+| `--version`, `--help` | | Print the version or the usage, then exit. |
 
-The report is a single HTML file with no external loads, readable with JavaScript off. It has a **Summary**, a filterable **Findings** view, and a **Spend** view listing every billed service and whether an analyzer ran.
+The report is a single HTML file with inline CSS and script, no external loads, and the Content Security Policy `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`. Every section shows with JavaScript off. It has a **Summary**, a filterable **Findings** view, and a **Spend** view listing every billed service and whether an analyzer ran.
 
 ## Limitations
 
 - **One account per run.** The tool never assumes a role. Run it once per account profile.
-- **Cost Explorer is required.** It is the only cost source.
+- **Cost Explorer is required.** It is the only cost source, so it must be enabled and the profile needs `ce:GetCostAndUsage`.
 - **Self-hosted models only.** The optional model review uses Ollama or an OpenAI-compatible server you run.
 - **Recommendations, not remediation.** Savings are estimates from list prices. You decide what to act on.
 
 ## Permissions and what is read
 
-Attach [`iam/read-only-policy.json`](https://github.com/gutehall/aws-finops-agent/blob/main/iam/read-only-policy.json) to the role or user behind your profile. It lists every action the scan calls; tests fail if the code and the policy disagree, or if the source calls anything but `describe_*`, `get_*`, `list_*` or `batch_get_*`.
+Attach [`iam/read-only-policy.json`](https://github.com/gutehall/aws-finops-agent/blob/main/iam/read-only-policy.json) to the role or user behind your profile. It lists every action the scan calls, plus `ce:GetCostForecast`, `timestream:DescribeEndpoints` (Timestream endpoint discovery) and `ecs:ListTagsForResource` (ECS tags). Tests fail if the code and the policy disagree, or if the source calls anything but `describe_*`, `get_*`, `list_*` or `batch_get_*`.
 
 ```bash
 aws iam create-policy --policy-name aws-finops-agent-read-only \
@@ -64,8 +65,8 @@ The scan reads Cost Explorer spend, Price List and spot prices, each analyzed se
 ## More
 
 - [docs/CONFIGURATION.md](https://github.com/gutehall/aws-finops-agent/blob/main/docs/CONFIGURATION.md): tag policy, price sources and cache, local model review.
-- [docs/MCP.md](https://github.com/gutehall/aws-finops-agent/blob/main/docs/MCP.md): `aws-finops-agent-mcp`, a local stdio MCP server for Cursor, Kiro, Claude Code and VS Code.
-- [CONTRIBUTING.md](https://github.com/gutehall/aws-finops-agent/blob/main/CONTRIBUTING.md), [CHANGELOG.md](https://github.com/gutehall/aws-finops-agent/blob/main/CHANGELOG.md), [SECURITY.md](https://github.com/gutehall/aws-finops-agent/blob/main/SECURITY.md) (report security issues privately).
+- [docs/MCP.md](https://github.com/gutehall/aws-finops-agent/blob/main/docs/MCP.md): `aws-finops-agent-mcp`, a local stdio MCP server for Cursor, Kiro, Claude Code and VS Code. Install with `pip install "aws-finops-agent[mcp]"`.
+- [CONTRIBUTING.md](https://github.com/gutehall/aws-finops-agent/blob/main/CONTRIBUTING.md), [CHANGELOG.md](https://github.com/gutehall/aws-finops-agent/blob/main/CHANGELOG.md), [CODE_OF_CONDUCT.md](https://github.com/gutehall/aws-finops-agent/blob/main/CODE_OF_CONDUCT.md), [SECURITY.md](https://github.com/gutehall/aws-finops-agent/blob/main/SECURITY.md) (report security issues privately).
 
 ## License
 
