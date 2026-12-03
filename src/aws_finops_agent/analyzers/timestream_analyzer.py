@@ -62,83 +62,78 @@ def _get_tables_for_db(database_name: str) -> list[str]:
 
 def analyze_timestream() -> list[OptimizationRecommendation]:
     logger.info("Starting Timestream analysis")
-    try:
-        databases = _get_all_databases()
-        recommendations: list[OptimizationRecommendation] = []
+    databases = _get_all_databases()
+    recommendations: list[OptimizationRecommendation] = []
 
-        for db_name in databases:
-            try:
-                client.describe_database(DatabaseName=db_name)
-                tables = _get_tables_for_db(db_name)
+    for db_name in databases:
+        try:
+            client.describe_database(DatabaseName=db_name)
+            tables = _get_tables_for_db(db_name)
 
-                for table_name in tables:
-                    try:
-                        table = client.describe_table(
-                            DatabaseName=db_name, TableName=table_name
-                        ).get("Table")
-                        if not table:
-                            continue
-                        retention = table.get("RetentionProperties")
-                        if not retention:
-                            continue
+            for table_name in tables:
+                try:
+                    table = client.describe_table(
+                        DatabaseName=db_name, TableName=table_name
+                    ).get("Table")
+                    if not table:
+                        continue
+                    retention = table.get("RetentionProperties")
+                    if not retention:
+                        continue
 
-                        magnetic = retention.get("MagneticStoreRetentionPeriodInDays")
-                        magnetic = 0 if magnetic is None else magnetic
-                        memory = retention.get("MemoryStoreRetentionPeriodInHours")
-                        memory = 0 if memory is None else memory
-                        resource_id = table.get("Arn") or f"{db_name}/{table_name}"
+                    magnetic = retention.get("MagneticStoreRetentionPeriodInDays")
+                    magnetic = 0 if magnetic is None else magnetic
+                    memory = retention.get("MemoryStoreRetentionPeriodInHours")
+                    memory = 0 if memory is None else memory
+                    resource_id = table.get("Arn") or f"{db_name}/{table_name}"
 
-                        if magnetic > MAGNETIC_RETENTION_DAYS_THRESHOLD:
-                            recommendations.append(
-                                OptimizationRecommendation(
-                                    resource_id=resource_id,
-                                    resource_type="TIMESTREAM",
-                                    action_type="MODIFY",
-                                    estimated_monthly_savings=min(magnetic * 0.01, 50),
-                                    confidence="MEDIUM",
-                                    reasoning=(
-                                        f"Timestream table {table_name} has magnetic store "
-                                        f"retention of {js_str(magnetic)} days. Consider reducing "
-                                        f"to {MAGNETIC_RETENTION_DAYS_THRESHOLD} days if long-term "
-                                        "storage is not required."
-                                    ),
-                                    auto_executable=False,
-                                    current_configuration={"magneticStoreRetentionDays": magnetic},
-                                    recommended_configuration={
-                                        "magneticStoreRetentionDays": MAGNETIC_RETENTION_DAYS_THRESHOLD
-                                    },
-                                    tags={},
-                                )
+                    if magnetic > MAGNETIC_RETENTION_DAYS_THRESHOLD:
+                        recommendations.append(
+                            OptimizationRecommendation(
+                                resource_id=resource_id,
+                                resource_type="TIMESTREAM",
+                                action_type="MODIFY",
+                                estimated_monthly_savings=min(magnetic * 0.01, 50),
+                                confidence="MEDIUM",
+                                reasoning=(
+                                    f"Timestream table {table_name} has magnetic store "
+                                    f"retention of {js_str(magnetic)} days. Consider reducing "
+                                    f"to {MAGNETIC_RETENTION_DAYS_THRESHOLD} days if long-term "
+                                    "storage is not required."
+                                ),
+                                auto_executable=False,
+                                current_configuration={"magneticStoreRetentionDays": magnetic},
+                                recommended_configuration={
+                                    "magneticStoreRetentionDays": MAGNETIC_RETENTION_DAYS_THRESHOLD
+                                },
+                                tags={},
                             )
+                        )
 
-                        if memory > MEMORY_RETENTION_HOURS_THRESHOLD:
-                            recommendations.append(
-                                OptimizationRecommendation(
-                                    resource_id=resource_id,
-                                    resource_type="TIMESTREAM",
-                                    action_type="MODIFY",
-                                    estimated_monthly_savings=10,
-                                    confidence="LOW",
-                                    reasoning=(
-                                        f"Timestream table {table_name} has memory store "
-                                        f"retention of {js_str(memory)} hours. Hot storage is "
-                                        "expensive; consider shorter retention for non-critical "
-                                        "data."
-                                    ),
-                                    auto_executable=False,
-                                    current_configuration={"memoryStoreRetentionHours": memory},
-                                    recommended_configuration={"memoryStoreRetentionHours": 24},
-                                    tags={},
-                                )
+                    if memory > MEMORY_RETENTION_HOURS_THRESHOLD:
+                        recommendations.append(
+                            OptimizationRecommendation(
+                                resource_id=resource_id,
+                                resource_type="TIMESTREAM",
+                                action_type="MODIFY",
+                                estimated_monthly_savings=10,
+                                confidence="LOW",
+                                reasoning=(
+                                    f"Timestream table {table_name} has memory store "
+                                    f"retention of {js_str(memory)} hours. Hot storage is "
+                                    "expensive; consider shorter retention for non-critical "
+                                    "data."
+                                ),
+                                auto_executable=False,
+                                current_configuration={"memoryStoreRetentionHours": memory},
+                                recommended_configuration={"memoryStoreRetentionHours": 24},
+                                tags={},
                             )
-                    except Exception:
-                        pass  # Best effort: ignore this failure.
-            except Exception:
-                logger.warning("Timestream DescribeDatabase failed %s", {"databaseName": db_name})
+                        )
+                except Exception:
+                    pass  # Best effort: ignore this failure.
+        except Exception:
+            logger.warning("Timestream DescribeDatabase failed %s", {"databaseName": db_name})
 
-        logger.info("Timestream analysis complete %s", {"recommendations": len(recommendations)})
-        return recommendations
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing and reports no findings.
-        logger.exception("Timestream analysis failed")
-        return []
+    logger.info("Timestream analysis complete %s", {"recommendations": len(recommendations)})
+    return recommendations

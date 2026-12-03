@@ -184,6 +184,9 @@ class ServiceAnalysisResult(Model):
     error: str | None = None
     # Region the analyzer ran in; None for global analyzers.
     region: str | None = None
+    # Cost Explorer service names this run covers (siblings sharing one analyzer included);
+    # the report matches its service rows on these, since service_name is the analyzer's own.
+    billed_services: list[str] = []
 
 
 class DynamicAnalysisResult(Model):

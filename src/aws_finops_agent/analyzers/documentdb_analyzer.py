@@ -35,28 +35,23 @@ class DocumentDBMetrics:
 
 def analyze_documentdb() -> list[OptimizationRecommendation]:
     logger.info("Starting DocumentDB analysis...")
-    try:
-        clusters = _get_all_documentdb_clusters()
-        logger.info("Found %d DocumentDB clusters", len(clusters))
+    clusters = _get_all_documentdb_clusters()
+    logger.info("Found %d DocumentDB clusters", len(clusters))
 
-        recommendations: list[OptimizationRecommendation] = []
-        for cluster in clusters:
-            cluster_id = cluster.get("DBClusterIdentifier")
-            if not cluster_id:
-                continue
-            try:
-                instances = _get_cluster_instances(cluster_id)
-                metrics = _get_documentdb_metrics(cluster_id)
-                recommendations.extend(_analyze_documentdb_cluster(cluster, instances, metrics))
-            except Exception:
-                logger.exception("Error analyzing DocumentDB cluster %s", cluster_id)
+    recommendations: list[OptimizationRecommendation] = []
+    for cluster in clusters:
+        cluster_id = cluster.get("DBClusterIdentifier")
+        if not cluster_id:
+            continue
+        try:
+            instances = _get_cluster_instances(cluster_id)
+            metrics = _get_documentdb_metrics(cluster_id)
+            recommendations.extend(_analyze_documentdb_cluster(cluster, instances, metrics))
+        except Exception:
+            logger.exception("Error analyzing DocumentDB cluster %s", cluster_id)
 
-        logger.info("Generated %d DocumentDB recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing and reports no findings.
-        logger.exception("DocumentDB analysis failed")
-        return []
+    logger.info("Generated %d DocumentDB recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_documentdb_clusters() -> list[dict[str, Any]]:

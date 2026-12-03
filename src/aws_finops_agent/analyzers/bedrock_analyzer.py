@@ -102,90 +102,82 @@ class PerModelMetrics:
 
 def analyze_bedrock() -> list[OptimizationRecommendation]:
     logger.info("Starting Amazon Bedrock analysis...")
-    try:
-        recommendations: list[OptimizationRecommendation] = []
+    recommendations: list[OptimizationRecommendation] = []
 
-        active_models = _get_active_model_ids()
-        batch_jobs_exist = _has_batch_jobs()
-        inference_profiles = _get_inference_profiles()
+    active_models = _get_active_model_ids()
+    batch_jobs_exist = _has_batch_jobs()
+    inference_profiles = _get_inference_profiles()
 
-        if len(active_models) == 0:
-            return []
-
-        for model_id in active_models:
-            metrics = _get_per_model_metrics(model_id)
-            pricing = MODEL_PRICING.get(model_id)
-
-            monthly_cost = (
-                ((metrics.input_tokens / 1000) * pricing["inputPer1K"])
-                + ((metrics.output_tokens / 1000) * pricing["outputPer1K"])
-                if pricing
-                else _estimate_cost_fallback(metrics.input_tokens, metrics.output_tokens)
-            )
-
-            if monthly_cost < 1:
-                continue  # skip negligible
-
-            # 1. Model efficiency
-            efficiency_rec = _make_model_efficiency_recommendation(
-                model_id, metrics, monthly_cost, pricing
-            )
-            if efficiency_rec:
-                recommendations.append(efficiency_rec)
-
-            # 2. Batch inference opportunity
-            batch_rec = _make_batch_inference_recommendation(
-                model_id, metrics, monthly_cost, batch_jobs_exist
-            )
-            if batch_rec:
-                recommendations.append(batch_rec)
-
-            # 3. Prompt caching
-            cache_rec = _make_prompt_caching_recommendation(model_id, metrics, monthly_cost, pricing)
-            if cache_rec:
-                recommendations.append(cache_rec)
-
-        # 4. Cross-region inference
-        cross_region_rec = _make_cross_region_recommendation(active_models, inference_profiles)
-        if cross_region_rec:
-            recommendations.append(cross_region_rec)
-
-        logger.info("Generated %d Amazon Bedrock recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("Amazon Bedrock analysis failed")
+    if len(active_models) == 0:
         return []
+
+    for model_id in active_models:
+        metrics = _get_per_model_metrics(model_id)
+        pricing = MODEL_PRICING.get(model_id)
+
+        monthly_cost = (
+            ((metrics.input_tokens / 1000) * pricing["inputPer1K"])
+            + ((metrics.output_tokens / 1000) * pricing["outputPer1K"])
+            if pricing
+            else _estimate_cost_fallback(metrics.input_tokens, metrics.output_tokens)
+        )
+
+        if monthly_cost < 1:
+            continue  # skip negligible
+
+        # 1. Model efficiency
+        efficiency_rec = _make_model_efficiency_recommendation(
+            model_id, metrics, monthly_cost, pricing
+        )
+        if efficiency_rec:
+            recommendations.append(efficiency_rec)
+
+        # 2. Batch inference opportunity
+        batch_rec = _make_batch_inference_recommendation(
+            model_id, metrics, monthly_cost, batch_jobs_exist
+        )
+        if batch_rec:
+            recommendations.append(batch_rec)
+
+        # 3. Prompt caching
+        cache_rec = _make_prompt_caching_recommendation(model_id, metrics, monthly_cost, pricing)
+        if cache_rec:
+            recommendations.append(cache_rec)
+
+    # 4. Cross-region inference
+    cross_region_rec = _make_cross_region_recommendation(active_models, inference_profiles)
+    if cross_region_rec:
+        recommendations.append(cross_region_rec)
+
+    logger.info("Generated %d Amazon Bedrock recommendations", len(recommendations))
+    return recommendations
 
 
 # ─── Per-model metrics ───────────────────────────────────────────────────────
 
 
 def _get_active_model_ids() -> list[str]:
-    try:
-        model_ids: dict[str, None] = {}
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {
-                "Namespace": "AWS/Bedrock",
-                "MetricName": "Invocations",
-            }
-            if next_token:
-                params["NextToken"] = next_token
-            resp = cw_client.list_metrics(**params)
-            for metric in resp.get("Metrics") or []:
-                dim = next(
-                    (d for d in metric.get("Dimensions") or [] if d.get("Name") == "ModelId"),
-                    None,
-                )
-                if dim and dim.get("Value"):
-                    model_ids[dim["Value"]] = None
-            next_token = resp.get("NextToken")
-            if not next_token:
-                break
-        return list(model_ids)
-    except Exception as err:
-        logger.warning("Could not list Bedrock model metrics %s", {"error": str(err)})
-        return []
+    model_ids: dict[str, None] = {}
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {
+            "Namespace": "AWS/Bedrock",
+            "MetricName": "Invocations",
+        }
+        if next_token:
+            params["NextToken"] = next_token
+        resp = cw_client.list_metrics(**params)
+        for metric in resp.get("Metrics") or []:
+            dim = next(
+                (d for d in metric.get("Dimensions") or [] if d.get("Name") == "ModelId"),
+                None,
+            )
+            if dim and dim.get("Value"):
+                model_ids[dim["Value"]] = None
+        next_token = resp.get("NextToken")
+        if not next_token:
+            break
+    return list(model_ids)
 
 
 def _get_per_model_metrics(model_id: str) -> PerModelMetrics:

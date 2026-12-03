@@ -45,78 +45,65 @@ def _dynamic_pricing_enabled() -> bool:
 
 def _analyze_efs_file_systems() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        file_systems = _get_all_efs_file_systems()
-        logger.info("Found %d EFS file systems", len(file_systems))
-        for fs in file_systems:
-            fs_id = fs.get("FileSystemId")
-            if not fs_id:
-                continue
-            try:
-                rec = _analyze_efs_file_system(fs, _get_efs_metrics(fs_id))
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing EFS %s", fs_id)
-    except Exception:
-        logger.exception("EFS analysis failed")
+    file_systems = _get_all_efs_file_systems()
+    logger.info("Found %d EFS file systems", len(file_systems))
+    for fs in file_systems:
+        fs_id = fs.get("FileSystemId")
+        if not fs_id:
+            continue
+        try:
+            rec = _analyze_efs_file_system(fs, _get_efs_metrics(fs_id))
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing EFS %s", fs_id)
     return recommendations
 
 
 def _analyze_fsx_file_systems() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        file_systems = _get_all_fsx_file_systems()
-        logger.info("Found %d FSx file systems", len(file_systems))
-        for fs in file_systems:
-            fs_id = fs.get("FileSystemId")
-            if not fs_id:
-                continue
-            try:
-                rec = _analyze_fsx_file_system(fs, _get_fsx_metrics(fs_id))
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing FSx %s", fs_id)
-    except Exception:
-        logger.exception("FSx analysis failed")
+    file_systems = _get_all_fsx_file_systems()
+    logger.info("Found %d FSx file systems", len(file_systems))
+    for fs in file_systems:
+        fs_id = fs.get("FileSystemId")
+        if not fs_id:
+            continue
+        try:
+            rec = _analyze_fsx_file_system(fs, _get_fsx_metrics(fs_id))
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing FSx %s", fs_id)
     return recommendations
 
 
 def _analyze_glacier_storage() -> list[OptimizationRecommendation]:
     """S3 buckets with Glacier storage class."""
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        buckets = _get_all_s3_buckets()
-        logger.info("Found %d S3 buckets to check for Glacier usage", len(buckets))
-        for bucket in buckets:
-            name = bucket.get("Name")
-            if not name:
-                continue
-            try:
-                rec = _analyze_glacier_bucket(name)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Glacier bucket %s", name)
-    except Exception:
-        logger.exception("Glacier analysis failed")
+    buckets = _get_all_s3_buckets()
+    logger.info("Found %d S3 buckets to check for Glacier usage", len(buckets))
+    for bucket in buckets:
+        name = bucket.get("Name")
+        if not name:
+            continue
+        try:
+            rec = _analyze_glacier_bucket(name)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing Glacier bucket %s", name)
     return recommendations
 
 
 def analyze_storage_services() -> list[OptimizationRecommendation]:
     logger.info("Starting storage services analysis (EFS, FSx, Glacier)...")
-    try:
-        recommendations = [
-            *_analyze_efs_file_systems(),
-            *_analyze_fsx_file_systems(),
-            *_analyze_glacier_storage(),
-        ]
-        logger.info("Generated %d storage service recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("Storage services analysis failed")
-        return []
+    recommendations = [
+        *_analyze_efs_file_systems(),
+        *_analyze_fsx_file_systems(),
+        *_analyze_glacier_storage(),
+    ]
+    logger.info("Generated %d storage service recommendations", len(recommendations))
+    return recommendations
 
 
 def _datapoints(

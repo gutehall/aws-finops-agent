@@ -29,32 +29,28 @@ class MqMetrics:
 
 def analyze_mq_brokers() -> list[OptimizationRecommendation]:
     logger.info("Starting Amazon MQ analysis...")
-    try:
-        brokers = _get_all_mq_brokers()
-        logger.info("Found %d MQ brokers", len(brokers))
+    brokers = _get_all_mq_brokers()
+    logger.info("Found %d MQ brokers", len(brokers))
 
-        recommendations: list[OptimizationRecommendation] = []
-        for broker in brokers:
-            broker_id = broker.get("BrokerId")
-            if not broker_id:
-                continue
-            try:
-                details = _get_broker_details(broker_id)
-                broker_name = (
-                    (details or {}).get("BrokerName")
-                    or broker.get("BrokerName")
-                    or broker_id
-                )
-                metrics = _get_mq_metrics(broker_name)
-                recommendations.extend(_analyze_mq_broker(details, metrics))
-            except Exception:
-                logger.exception("Error analyzing MQ broker %s", broker_id)
+    recommendations: list[OptimizationRecommendation] = []
+    for broker in brokers:
+        broker_id = broker.get("BrokerId")
+        if not broker_id:
+            continue
+        try:
+            details = _get_broker_details(broker_id)
+            broker_name = (
+                (details or {}).get("BrokerName")
+                or broker.get("BrokerName")
+                or broker_id
+            )
+            metrics = _get_mq_metrics(broker_name)
+            recommendations.extend(_analyze_mq_broker(details, metrics))
+        except Exception:
+            logger.exception("Error analyzing MQ broker %s", broker_id)
 
-        logger.info("Generated %d Amazon MQ recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("Amazon MQ analysis failed")
-        return []
+    logger.info("Generated %d Amazon MQ recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_mq_brokers() -> list[dict[str, Any]]:

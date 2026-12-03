@@ -39,21 +39,18 @@ def _stale_days() -> int:
 def analyze_ecr_repositories() -> list[OptimizationRecommendation]:
     logger.info("Starting ECR repositories analysis...")
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        repositories = _get_all_ecr_repositories()
-        logger.info("Found %d ECR repositories", len(repositories))
-        stale_days = _stale_days()
-        for repo in repositories:
-            name = repo.get("repositoryName")
-            if not name:
-                continue
-            try:
-                images = _get_repository_images(name)
-                recommendations.extend(_analyze_repository(repo, images, stale_days))
-            except Exception:
-                logger.exception("Error analyzing ECR repository %s", name)
-    except Exception:
-        logger.exception("ECR analysis failed")
+    repositories = _get_all_ecr_repositories()
+    logger.info("Found %d ECR repositories", len(repositories))
+    stale_days = _stale_days()
+    for repo in repositories:
+        name = repo.get("repositoryName")
+        if not name:
+            continue
+        try:
+            images = _get_repository_images(name)
+            recommendations.extend(_analyze_repository(repo, images, stale_days))
+        except Exception:
+            logger.exception("Error analyzing ECR repository %s", name)
 
     logger.info("Generated %d ECR recommendations", len(recommendations))
     return recommendations

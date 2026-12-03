@@ -36,33 +36,29 @@ class WafMetrics:
 
 def analyze_waf() -> list[OptimizationRecommendation]:
     logger.info("Starting WAF analysis...")
-    try:
-        recommendations: list[OptimizationRecommendation] = []
+    recommendations: list[OptimizationRecommendation] = []
 
-        # Analyze both REGIONAL and CLOUDFRONT scopes
-        regional = _get_all_web_acls("REGIONAL")
-        cloudfront = _get_all_web_acls("CLOUDFRONT")
-        all_web_acls = [(acl, "REGIONAL") for acl in regional] + [
-            (acl, "CLOUDFRONT") for acl in cloudfront
-        ]
-        logger.info("Found %d WebACLs", len(all_web_acls))
+    # Analyze both REGIONAL and CLOUDFRONT scopes
+    regional = _get_all_web_acls("REGIONAL")
+    cloudfront = _get_all_web_acls("CLOUDFRONT")
+    all_web_acls = [(acl, "REGIONAL") for acl in regional] + [
+        (acl, "CLOUDFRONT") for acl in cloudfront
+    ]
+    logger.info("Found %d WebACLs", len(all_web_acls))
 
-        for acl_summary, scope in all_web_acls:
-            acl_id, name = acl_summary.get("Id"), acl_summary.get("Name")
-            if not acl_id or not name:
-                continue
-            try:
-                web_acl = _get_web_acl_details(acl_id, name, scope)
-                metrics = _get_waf_metrics(name, scope)
-                recommendations.extend(_analyze_web_acl(web_acl, metrics, scope))
-            except Exception:
-                logger.exception("Error analyzing WebACL %s", name)
+    for acl_summary, scope in all_web_acls:
+        acl_id, name = acl_summary.get("Id"), acl_summary.get("Name")
+        if not acl_id or not name:
+            continue
+        try:
+            web_acl = _get_web_acl_details(acl_id, name, scope)
+            metrics = _get_waf_metrics(name, scope)
+            recommendations.extend(_analyze_web_acl(web_acl, metrics, scope))
+        except Exception:
+            logger.exception("Error analyzing WebACL %s", name)
 
-        logger.info("Generated %d WAF recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("WAF analysis failed")
-        return []
+    logger.info("Generated %d WAF recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_web_acls(scope: str) -> list[dict[str, Any]]:

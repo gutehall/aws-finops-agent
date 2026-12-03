@@ -201,6 +201,28 @@ def test_elb_reports_no_healthy_targets_and_idle_usage(ctx, stubs):
     )
 
 
+def test_elb_estimates_lcu_cost_from_average_gb_per_hour(ctx, stubs):
+    elb, cw = ctx.regional_client("elbv2"), ctx.regional_client("cloudwatch")
+    stubs.ok(elb, "describe_load_balancers", {"LoadBalancers": [{
+        "LoadBalancerArn": "arn:aws:elasticloadbalancing:eu-west-1:1:loadbalancer/app/web/123",
+        "LoadBalancerName": "web",
+        "Type": "application",
+    }]})
+    stubs.ok(elb, "describe_target_groups", {"TargetGroups": [{"TargetGroupArn": "arn:tg"}]})
+    stubs.ok(elb, "describe_target_health", {"TargetHealthDescriptions": [
+        {"TargetHealth": {"State": "unhealthy"}},
+    ]})
+    datapoints(stubs, cw, 50)  # ActiveConnectionCount
+    datapoints(stubs, cw, 168 * 1024**3, key="Sum")  # ProcessedBytes: 1 GB/hour for 7 days
+
+    with scan_scope(ctx):
+        unhealthy = analyze_load_balancers()[0]
+
+    stubs.assert_done()
+    assert unhealthy.action_type == "TERMINATE"
+    assert unhealthy.estimated_monthly_savings == pytest.approx(0.0225 * 730 + 0.008 * 730)
+
+
 def test_elb_raises_when_load_balancers_cannot_be_listed(ctx, stubs):
     stubs.error(ctx.regional_client("elbv2"), "describe_load_balancers")
     with scan_scope(ctx), pytest.raises(Exception, match="denied"):
@@ -640,3 +662,20 @@ def test_backup_flags_plan_rules_that_never_delete_recovery_points(ctx, stubs):
         "rulesWithoutDeleteAfter": ["daily", "weekly"],
         "recoveryPointsCount": 5,
     }
+
+
+def test_apigateway_cache_savings_extrapolate_the_7_day_request_count(monkeypatch):
+    from aws_finops_agent.analyzers import apigateway_analyzer as gw
+    from aws_finops_agent.services.aws_pricing_service import legacy_price
+
+    prices = {"caching": 0.02, "restApiRequests": 3.5e-6}
+    monkeypatch.setattr(gw, "_get_api_gateway_pricing", lambda kind, region: legacy_price(prices[kind]))
+    metrics = gw.ApiGatewayMetrics(
+        api_id="a", api_name="api", api_type="REST", stage="prod", request_count=7_000_000,
+        cache_hit_count=0, cache_miss_count=0, integration_latency=0, latency=0, error_count=0,
+        client_error_count=0, server_error_count=0, data_processed=0, tags={},
+        monthly_cost=0, price_source="legacy-table", analysis_date="",
+    )
+    out = gw._get_cache_optimization(metrics, {"cacheClusterEnabled": False}, "eu-west-1")
+    # 30M requests a month x 30% hits x 2 x request price, less a month of 0.5 GB cache.
+    assert out["estimatedSavings"] == pytest.approx(30e6 * 0.3 * 3.5e-6 * 2 - 0.02 * 24 * 30)

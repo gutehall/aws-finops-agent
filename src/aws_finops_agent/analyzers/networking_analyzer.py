@@ -56,32 +56,25 @@ def _round2(value: float) -> float:
 
 def _analyze_transit_gateways() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        gateways = _get_all_transit_gateways()
-        logger.info("Found %d Transit Gateways", len(gateways))
-        for gateway in gateways:
-            gateway_id = gateway.get("TransitGatewayId")
-            if not gateway_id:
-                continue
-            try:
-                attachments = _get_transit_gateway_attachments(gateway_id)
-                recommendations.extend(_analyze_transit_gateway(gateway, attachments))
-            except Exception:
-                logger.exception("Error analyzing Transit Gateway %s", gateway_id)
-    except Exception:
-        logger.exception("Transit Gateway analysis failed")
+    gateways = _get_all_transit_gateways()
+    logger.info("Found %d Transit Gateways", len(gateways))
+    for gateway in gateways:
+        gateway_id = gateway.get("TransitGatewayId")
+        if not gateway_id:
+            continue
+        try:
+            attachments = _get_transit_gateway_attachments(gateway_id)
+            recommendations.extend(_analyze_transit_gateway(gateway, attachments))
+        except Exception:
+            logger.exception("Error analyzing Transit Gateway %s", gateway_id)
     return recommendations
 
 
 def analyze_networking_services() -> list[OptimizationRecommendation]:
     logger.info("Starting networking services analysis (Transit Gateway)...")
-    try:
-        recommendations = _analyze_transit_gateways()
-        logger.info("Generated %d networking service recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("Networking services analysis failed")
-        return []
+    recommendations = _analyze_transit_gateways()
+    logger.info("Generated %d networking service recommendations", len(recommendations))
+    return recommendations
 
 
 # Transit Gateway Helper Functions

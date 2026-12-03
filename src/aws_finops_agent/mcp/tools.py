@@ -67,8 +67,9 @@ class ScanCancelled(BaseException):
 
 # --- The scan and its cache -----------------------------------------------------------------
 
-# (profile, regions, days, service, min_savings, use_llm)
-Key = tuple[str | None, tuple[str, ...], int, str | None, float, bool]
+# (profile, regions, days, service, min_savings, concurrency, use_llm). Concurrency is part
+# of the key: it can change which analyzers finish (timeouts, throttling), so results differ.
+Key = tuple[str | None, tuple[str, ...], int, str | None, float, int, bool]
 # (account id, window start, window end, regions, service)
 Stamp = tuple[str, str, str, tuple[str, ...], str | None]
 
@@ -180,7 +181,8 @@ def run_scan(
         min_savings=request.min_savings, concurrency=request.concurrency,
     )
     key: Key = (
-        request.profile, regions, request.days, request.service, request.min_savings, use_llm,
+        request.profile, regions, request.days, request.service, request.min_savings,
+        request.concurrency, use_llm,
     )
     with state.lock:
         report(f"Profile: {request.profile or 'default credential chain'} · regions: "

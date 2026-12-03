@@ -99,27 +99,22 @@ def _get_legacy_api_gateway_price(pricing_type: str) -> float:
 
 def analyze_api_gateways() -> list[OptimizationRecommendation]:
     logger.info("Starting API Gateway analysis...")
-    try:
-        apis = _get_all_rest_apis()
-        logger.info("Found %d REST APIs to analyze", len(apis))
+    apis = _get_all_rest_apis()
+    logger.info("Found %d REST APIs to analyze", len(apis))
 
-        recommendations: list[OptimizationRecommendation] = []
-        for api in apis:
-            if not api.get("id"):
-                continue
-            try:
-                for stage in _get_api_stages(api["id"]):
-                    metrics = _get_api_gateway_metrics(api, stage)
-                    recommendations.extend(_analyze_api_gateway(api, stage, metrics))
-            except Exception:
-                logger.exception("Error analyzing API Gateway %s", api.get("name"))
+    recommendations: list[OptimizationRecommendation] = []
+    for api in apis:
+        if not api.get("id"):
+            continue
+        try:
+            for stage in _get_api_stages(api["id"]):
+                metrics = _get_api_gateway_metrics(api, stage)
+                recommendations.extend(_analyze_api_gateway(api, stage, metrics))
+        except Exception:
+            logger.exception("Error analyzing API Gateway %s", api.get("name"))
 
-        logger.info("Generated %d API Gateway optimization recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing and reports no findings.
-        logger.exception("API Gateway analysis failed")
-        return []
+    logger.info("Generated %d API Gateway optimization recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_rest_apis() -> list[dict[str, Any]]:
@@ -354,7 +349,9 @@ def _get_cache_optimization(
         caching_quote = _get_api_gateway_pricing("caching", region)
         request_quote = _get_api_gateway_pricing("restApiRequests", region)
         caching_cost = caching_quote.price * 24 * 30  # Monthly cost
-        potential_savings = metrics.request_count * 0.3 * request_quote.price * 2  # 30% hit rate
+        # request_count is a 7-day sum; extrapolate to a month like the cache cost.
+        monthly_requests = metrics.request_count * (30 / 7)
+        potential_savings = monthly_requests * 0.3 * request_quote.price * 2  # 30% hit rate
 
         if potential_savings > caching_cost:
             return {
@@ -421,8 +418,8 @@ def _check_http_api_migration(
         rest_quote = _get_api_gateway_pricing("restApiRequests", region)
         http_quote = _get_api_gateway_pricing("httpApiRequests", region)
 
-        # Monthly request estimate (extrapolate from 14 days)
-        monthly_requests = metrics.request_count * (30 / 14)
+        # Monthly request estimate (extrapolate from the 7-day metrics window)
+        monthly_requests = metrics.request_count * (30 / 7)
 
         current_monthly_cost = monthly_requests * rest_quote.price
         http_monthly_cost = monthly_requests * http_quote.price

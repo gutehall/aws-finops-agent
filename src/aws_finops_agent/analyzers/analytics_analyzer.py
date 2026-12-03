@@ -34,87 +34,74 @@ class KinesisMetrics:
 def _analyze_emr_clusters() -> list[OptimizationRecommendation]:
     """Analyze EMR clusters."""
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        clusters = _get_all_emr_clusters()
-        logger.info("Found %d EMR clusters", len(clusters))
-        for cluster in clusters:
-            if not cluster.get("Id"):
-                continue
-            try:
-                rec = _analyze_emr_cluster(cluster)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing EMR cluster %s", cluster.get("Id"))
-    except Exception:
-        logger.exception("EMR analysis failed")
+    clusters = _get_all_emr_clusters()
+    logger.info("Found %d EMR clusters", len(clusters))
+    for cluster in clusters:
+        if not cluster.get("Id"):
+            continue
+        try:
+            rec = _analyze_emr_cluster(cluster)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing EMR cluster %s", cluster.get("Id"))
     return recommendations
 
 
 def _analyze_glue_resources() -> list[OptimizationRecommendation]:
     """Analyze Glue databases and crawlers."""
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        databases = _get_all_glue_databases()
-        crawlers = _get_all_glue_crawlers()
-        logger.info(
-            "Found %d Glue databases and %d Glue crawlers", len(databases), len(crawlers)
-        )
-        for database in databases:
-            try:
-                rec = _analyze_glue_database(database)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Glue database %s", database.get("Name"))
-        for crawler in crawlers:
-            try:
-                rec = _analyze_glue_crawler(crawler)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Glue crawler %s", crawler.get("Name"))
-    except Exception:
-        logger.exception("Glue analysis failed")
+    databases = _get_all_glue_databases()
+    crawlers = _get_all_glue_crawlers()
+    logger.info(
+        "Found %d Glue databases and %d Glue crawlers", len(databases), len(crawlers)
+    )
+    for database in databases:
+        try:
+            rec = _analyze_glue_database(database)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing Glue database %s", database.get("Name"))
+    for crawler in crawlers:
+        try:
+            rec = _analyze_glue_crawler(crawler)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing Glue crawler %s", crawler.get("Name"))
     return recommendations
 
 
 def _analyze_kinesis_streams() -> list[OptimizationRecommendation]:
     """Analyze Kinesis streams."""
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        streams = _get_all_kinesis_streams()
-        logger.info("Found %d Kinesis streams", len(streams))
-        for stream in streams:
-            name = stream.get("StreamName")
-            if not name:
-                continue
-            try:
-                metrics = _get_kinesis_metrics(name)
-                rec = _analyze_kinesis_stream(stream, metrics)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Kinesis stream %s", name)
-    except Exception:
-        logger.exception("Kinesis analysis failed")
+    streams = _get_all_kinesis_streams()
+    logger.info("Found %d Kinesis streams", len(streams))
+    for stream in streams:
+        name = stream.get("StreamName")
+        if not name:
+            continue
+        try:
+            metrics = _get_kinesis_metrics(name)
+            rec = _analyze_kinesis_stream(stream, metrics)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing Kinesis stream %s", name)
     return recommendations
 
 
 def analyze_analytics_services() -> list[OptimizationRecommendation]:
     logger.info("Starting analytics services analysis (EMR, Glue, Kinesis)...")
-    try:
-        emr_recs = _analyze_emr_clusters()
-        glue_recs = _analyze_glue_resources()
-        kinesis_recs = _analyze_kinesis_streams()
-        all_recommendations = [*emr_recs, *glue_recs, *kinesis_recs]
-        logger.info(
-            "Generated %d analytics service recommendations", len(all_recommendations)
-        )
-        return all_recommendations
-    except Exception:
-        logger.exception("Analytics services analysis failed")
-        return []
+    emr_recs = _analyze_emr_clusters()
+    glue_recs = _analyze_glue_resources()
+    kinesis_recs = _analyze_kinesis_streams()
+    all_recommendations = [*emr_recs, *glue_recs, *kinesis_recs]
+    logger.info(
+        "Generated %d analytics service recommendations", len(all_recommendations)
+    )
+    return all_recommendations
 
 
 # EMR Helper Functions

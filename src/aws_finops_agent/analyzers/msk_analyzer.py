@@ -30,32 +30,28 @@ class MskMetrics:
 
 def analyze_msk_clusters() -> list[OptimizationRecommendation]:
     logger.info("Starting MSK analysis...")
-    try:
-        clusters = _get_all_msk_clusters()
-        logger.info("Found %d MSK clusters", len(clusters))
+    clusters = _get_all_msk_clusters()
+    logger.info("Found %d MSK clusters", len(clusters))
 
-        recommendations: list[OptimizationRecommendation] = []
-        for cluster in clusters:
-            arn = cluster.get("ClusterArn")
-            if not arn:
-                continue
-            try:
-                details = _get_cluster_details(arn)
-                cluster_name = (
-                    (details or {}).get("ClusterName")
-                    or cluster.get("ClusterName")
-                    or arn.split("/")[-1]
-                )
-                metrics = _get_msk_metrics(cluster_name)
-                recommendations.extend(_analyze_msk_cluster(details, metrics))
-            except Exception:
-                logger.exception("Error analyzing MSK cluster %s", arn)
+    recommendations: list[OptimizationRecommendation] = []
+    for cluster in clusters:
+        arn = cluster.get("ClusterArn")
+        if not arn:
+            continue
+        try:
+            details = _get_cluster_details(arn)
+            cluster_name = (
+                (details or {}).get("ClusterName")
+                or cluster.get("ClusterName")
+                or arn.split("/")[-1]
+            )
+            metrics = _get_msk_metrics(cluster_name)
+            recommendations.extend(_analyze_msk_cluster(details, metrics))
+        except Exception:
+            logger.exception("Error analyzing MSK cluster %s", arn)
 
-        logger.info("Generated %d MSK recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("MSK analysis failed")
-        return []
+    logger.info("Generated %d MSK recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_msk_clusters() -> list[dict[str, Any]]:

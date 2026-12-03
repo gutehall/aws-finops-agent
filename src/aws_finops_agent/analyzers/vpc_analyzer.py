@@ -25,14 +25,10 @@ INTER_AZ_COST_THRESHOLD_USD = 30
 
 def analyze_vpc() -> list[OptimizationRecommendation]:
     """VPC peering inefficiencies and cross-AZ data transfer."""
-    try:
-        return [
-            *_analyze_vpc_peering_inefficiencies(),
-            *_analyze_vpc_data_transfer_costs(),
-        ]
-    except Exception:
-        logger.exception("VPC analysis failed")
-        return []
+    return [
+        *_analyze_vpc_peering_inefficiencies(),
+        *_analyze_vpc_data_transfer_costs(),
+    ]
 
 
 def _analyze_vpc_peering_inefficiencies() -> list[OptimizationRecommendation]:
@@ -40,18 +36,47 @@ def _analyze_vpc_peering_inefficiencies() -> list[OptimizationRecommendation]:
     VPC peering connections.
     """
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        for conn in _get_vpc_peering_connections():
-            conn_id = conn.get("VpcPeeringConnectionId")
-            if not conn_id:
+    for conn in _get_vpc_peering_connections():
+        conn_id = conn.get("VpcPeeringConnectionId")
+        if not conn_id:
+            continue
+
+        status = (conn.get("Status") or {}).get("Code") or "unknown"
+        requester_vpc_id = (conn.get("RequesterVpcInfo") or {}).get("VpcId")
+        accepter_vpc_id = (conn.get("AccepterVpcInfo") or {}).get("VpcId")
+
+        # Stale: pending-acceptance indicates unaccepted request
+        if status == "pending-acceptance":
+            recommendations.append(
+                OptimizationRecommendation(
+                    resource_id=conn_id,
+                    resource_type="VPC_PEERING",
+                    current_configuration={
+                        "status": status,
+                        "requesterVpc": requester_vpc_id,
+                        "accepterVpc": accepter_vpc_id,
+                    },
+                    recommended_configuration={},
+                    estimated_monthly_savings=0,
+                    confidence="MEDIUM",
+                    action_type="TERMINATE",
+                    reasoning=(
+                        "VPC peering connection is pending acceptance. Consider accepting "
+                        "or rejecting the request to clean up."
+                    ),
+                    auto_executable=False,
+                    tags={},
+                )
+            )
+            continue
+
+        # Orphaned: active but no route tables reference it
+        if status == "active":
+            if not requester_vpc_id or not accepter_vpc_id:
                 continue
-
-            status = (conn.get("Status") or {}).get("Code") or "unknown"
-            requester_vpc_id = (conn.get("RequesterVpcInfo") or {}).get("VpcId")
-            accepter_vpc_id = (conn.get("AccepterVpcInfo") or {}).get("VpcId")
-
-            # Stale: pending-acceptance indicates unaccepted request
-            if status == "pending-acceptance":
+            requester_has_routes = _vpc_has_peering_routes(requester_vpc_id, conn_id)
+            accepter_has_routes = _vpc_has_peering_routes(accepter_vpc_id, conn_id)
+            if not requester_has_routes and not accepter_has_routes:
                 recommendations.append(
                     OptimizationRecommendation(
                         resource_id=conn_id,
@@ -63,68 +88,32 @@ def _analyze_vpc_peering_inefficiencies() -> list[OptimizationRecommendation]:
                         },
                         recommended_configuration={},
                         estimated_monthly_savings=0,
-                        confidence="MEDIUM",
+                        confidence="HIGH",
                         action_type="TERMINATE",
                         reasoning=(
-                            "VPC peering connection is pending acceptance. Consider accepting "
-                            "or rejecting the request to clean up."
+                            "VPC peering connection has no route table entries in either "
+                            "VPC. It appears orphaned and can likely be deleted."
                         ),
                         auto_executable=False,
                         tags={},
                     )
                 )
-                continue
-
-            # Orphaned: active but no route tables reference it
-            if status == "active":
-                if not requester_vpc_id or not accepter_vpc_id:
-                    continue
-                requester_has_routes = _vpc_has_peering_routes(requester_vpc_id, conn_id)
-                accepter_has_routes = _vpc_has_peering_routes(accepter_vpc_id, conn_id)
-                if not requester_has_routes and not accepter_has_routes:
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=conn_id,
-                            resource_type="VPC_PEERING",
-                            current_configuration={
-                                "status": status,
-                                "requesterVpc": requester_vpc_id,
-                                "accepterVpc": accepter_vpc_id,
-                            },
-                            recommended_configuration={},
-                            estimated_monthly_savings=0,
-                            confidence="HIGH",
-                            action_type="TERMINATE",
-                            reasoning=(
-                                "VPC peering connection has no route table entries in either "
-                                "VPC. It appears orphaned and can likely be deleted."
-                            ),
-                            auto_executable=False,
-                            tags={},
-                        )
-                    )
-    except Exception:
-        logger.exception("Error analyzing VPC peering inefficiencies")
     return recommendations
 
 
 def _get_vpc_peering_connections() -> list[dict[str, Any]]:
-    try:
-        connections: list[dict[str, Any]] = []
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {"MaxResults": 100}
-            if next_token:
-                params["NextToken"] = next_token
-            response = ec2_client.describe_vpc_peering_connections(**params)
-            connections.extend(response.get("VpcPeeringConnections") or [])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-        return connections
-    except Exception:
-        logger.exception("Error getting VPC peering connections")
-        return []
+    connections: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"MaxResults": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = ec2_client.describe_vpc_peering_connections(**params)
+        connections.extend(response.get("VpcPeeringConnections") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return connections
 
 
 def _vpc_has_peering_routes(vpc_id: str, peering_connection_id: str) -> bool:

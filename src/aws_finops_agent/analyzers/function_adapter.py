@@ -58,6 +58,10 @@ def _severity(confidence: str | None) -> Severity:
     return "low"
 
 
+# Action types that become right-sizing recommendations; TERMINATE becomes waste.
+RIGHT_SIZING_ACTIONS = ("RESIZE", "MODIFY", "SCALE", "OPTIMIZE_MEMORY")
+
+
 def _right_sizing(recs: list[OptimizationRecommendation]) -> list[RightSizingRecommendation]:
     return [
         RightSizingRecommendation(
@@ -71,7 +75,7 @@ def _right_sizing(recs: list[OptimizationRecommendation]) -> list[RightSizingRec
             price_source=rec.price_source,
         )
         for rec in recs
-        if rec.action_type in ("RESIZE", "MODIFY")
+        if rec.action_type in RIGHT_SIZING_ACTIONS
     ]
 
 
@@ -96,8 +100,8 @@ def _waste(recs: list[OptimizationRecommendation]) -> list[WasteDetectionResult]
 class FunctionBasedAnalyzerAdapter:
     """A ServiceAnalyzer around a function analyzer.
 
-    RESIZE and MODIFY actions become right-sizing recommendations, TERMINATE actions become
-    waste findings; other action types are dropped.
+    RESIZE, MODIFY, SCALE and OPTIMIZE_MEMORY actions become right-sizing recommendations,
+    TERMINATE actions become waste findings; other action types are dropped and not counted.
     """
 
     def __init__(
@@ -113,13 +117,15 @@ class FunctionBasedAnalyzerAdapter:
         start = time.monotonic()
         try:
             recommendations = self._analyzer_function()
+            right_sizing = _right_sizing(recommendations)
+            waste = _waste(recommendations)
             return ServiceAnalysisResult(
                 service_name=self.service_name,
                 analyzed=True,
-                resource_count=len(recommendations),
+                resource_count=len(right_sizing) + len(waste),
                 total_monthly_cost=0.0,
-                recommendations=_right_sizing(recommendations),
-                waste_detected=_waste(recommendations),
+                recommendations=right_sizing,
+                waste_detected=waste,
                 metrics=ServiceMetrics(),
                 analysis_time=(time.monotonic() - start) * 1000,
             )

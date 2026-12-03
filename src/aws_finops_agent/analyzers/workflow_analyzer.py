@@ -69,72 +69,56 @@ class EventBridgeMetrics:
 
 def analyze_workflow_services() -> list[OptimizationRecommendation]:
     logger.info("Starting Step Functions and EventBridge analysis...")
-    try:
-        recommendations = [
-            *_analyze_step_functions(),
-            *_analyze_event_bridge_rules(),
-            *_analyze_event_bridge_archives(),
-        ]
-        logger.info(
-            "Generated %d workflow service optimization recommendations", len(recommendations)
-        )
-        return recommendations
-    except Exception:
-        logger.exception("Workflow services analysis failed")
-        return []
+    recommendations = [
+        *_analyze_step_functions(),
+        *_analyze_event_bridge_rules(),
+        *_analyze_event_bridge_archives(),
+    ]
+    logger.info(
+        "Generated %d workflow service optimization recommendations", len(recommendations)
+    )
+    return recommendations
 
 
 def _analyze_step_functions() -> list[OptimizationRecommendation]:
     logger.info("Analyzing Step Functions state machines...")
-    try:
-        state_machines = _get_all_state_machines()
-        logger.info("Found %d state machines to analyze", len(state_machines))
-        recommendations: list[OptimizationRecommendation] = []
-        for state_machine in state_machines:
-            if not state_machine.get("stateMachineArn"):
-                continue
-            try:
-                recommendation = _analyze_step_function(_get_step_function_metrics(state_machine))
-                if recommendation:
-                    recommendations.append(recommendation)
-            except Exception:
-                logger.exception("Error analyzing Step Function %s", state_machine.get("name"))
-        return recommendations
-    except Exception:
-        logger.exception("Step Functions analysis failed")
-        return []
+    state_machines = _get_all_state_machines()
+    logger.info("Found %d state machines to analyze", len(state_machines))
+    recommendations: list[OptimizationRecommendation] = []
+    for state_machine in state_machines:
+        if not state_machine.get("stateMachineArn"):
+            continue
+        try:
+            recommendation = _analyze_step_function(_get_step_function_metrics(state_machine))
+            if recommendation:
+                recommendations.append(recommendation)
+        except Exception:
+            logger.exception("Error analyzing Step Function %s", state_machine.get("name"))
+    return recommendations
 
 
 def _analyze_event_bridge_rules() -> list[OptimizationRecommendation]:
     logger.info("Analyzing EventBridge rules...")
-    try:
-        rules = _get_all_event_bridge_rules()
-        logger.info("Found %d EventBridge rules to analyze", len(rules))
-        recommendations: list[OptimizationRecommendation] = []
-        for rule in rules:
-            if not rule.get("Name"):
-                continue
-            try:
-                recommendation = _analyze_event_bridge_rule(_get_event_bridge_metrics(rule))
-                if recommendation:
-                    recommendations.append(recommendation)
-            except Exception:
-                logger.exception("Error analyzing EventBridge rule %s", rule.get("Name"))
-        return recommendations
-    except Exception:
-        logger.exception("EventBridge analysis failed")
-        return []
+    rules = _get_all_event_bridge_rules()
+    logger.info("Found %d EventBridge rules to analyze", len(rules))
+    recommendations: list[OptimizationRecommendation] = []
+    for rule in rules:
+        if not rule.get("Name"):
+            continue
+        try:
+            recommendation = _analyze_event_bridge_rule(_get_event_bridge_metrics(rule))
+            if recommendation:
+                recommendations.append(recommendation)
+        except Exception:
+            logger.exception("Error analyzing EventBridge rule %s", rule.get("Name"))
+    return recommendations
 
 
 def _analyze_event_bridge_archives() -> list[OptimizationRecommendation]:
     logger.info("Analyzing EventBridge archives...")
-    try:
-        archives = _get_all_event_bridge_archives()
-        logger.info("Found %d EventBridge archives to analyze", len(archives))
-        return [rec for archive in archives if (rec := _analyze_event_bridge_archive(archive))]
-    except Exception:
-        logger.exception("EventBridge archive analysis failed")
-        return []
+    archives = _get_all_event_bridge_archives()
+    logger.info("Found %d EventBridge archives to analyze", len(archives))
+    return [rec for archive in archives if (rec := _analyze_event_bridge_archive(archive))]
 
 
 def _get_all_event_bridge_archives() -> list[dict[str, Any]]:

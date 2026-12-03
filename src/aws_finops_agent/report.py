@@ -136,9 +136,12 @@ def build_report(
     right_sizing = total(lambda f: f.kind == "right-size" and not f.commitment)
     commitment = total(lambda f: f.commitment)
 
+    # A result's service_name is its analyzer's name ("Lambda"), not the Cost Explorer name
+    # ("AWS Lambda"); billed_services lists the Cost Explorer names the run covered.
     by_service: dict[str, list[ServiceAnalysisResult]] = {}
     for r in results:
-        by_service.setdefault(r.service_name, []).append(r)
+        for name in dict.fromkeys([*r.billed_services, r.service_name]):
+            by_service.setdefault(name, []).append(r)
 
     services: list[ServiceRow] = []
     for s in inventory.services:

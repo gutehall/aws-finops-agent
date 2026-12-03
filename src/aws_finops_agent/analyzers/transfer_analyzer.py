@@ -57,68 +57,64 @@ def _get_user_count(server_id: str) -> int:
 
 def analyze_transfer() -> list[OptimizationRecommendation]:
     logger.info("Starting Transfer analysis")
-    try:
-        servers = _get_all_servers()
-        recommendations: list[OptimizationRecommendation] = []
+    servers = _get_all_servers()
+    recommendations: list[OptimizationRecommendation] = []
 
-        for server in servers:
-            server_id = server.get("ServerId")
-            if not server_id:
+    for server in servers:
+        server_id = server.get("ServerId")
+        if not server_id:
+            continue
+        try:
+            srv = client.describe_server(ServerId=server_id).get("Server")
+            if not srv or not srv.get("ServerId"):
                 continue
-            try:
-                srv = client.describe_server(ServerId=server_id).get("Server")
-                if not srv or not srv.get("ServerId"):
-                    continue
 
-                recs: list[OptimizationRecommendation] = []
-                state = srv.get("State")
-                resource_id = srv.get("Arn") or server_id
+            recs: list[OptimizationRecommendation] = []
+            state = srv.get("State")
+            resource_id = srv.get("Arn") or server_id
 
-                if state in ("OFFLINE", "STOP_FAILED"):
-                    recs.append(
-                        OptimizationRecommendation(
-                            resource_id=resource_id,
-                            resource_type="TRANSFER",
-                            action_type="TERMINATE",
-                            estimated_monthly_savings=25,
-                            confidence="MEDIUM",
-                            reasoning=(
-                                f"Transfer server {server_id} is {state}. Terminate if no longer "
-                                "needed."
-                            ),
-                            auto_executable=False,
-                            current_configuration={"state": state},
-                            recommended_configuration={"action": "Terminate if unused"},
-                            tags={},
-                        )
+            if state in ("OFFLINE", "STOP_FAILED"):
+                recs.append(
+                    OptimizationRecommendation(
+                        resource_id=resource_id,
+                        resource_type="TRANSFER",
+                        action_type="TERMINATE",
+                        estimated_monthly_savings=25,
+                        confidence="MEDIUM",
+                        reasoning=(
+                            f"Transfer server {server_id} is {state}. Terminate if no longer "
+                            "needed."
+                        ),
+                        auto_executable=False,
+                        current_configuration={"state": state},
+                        recommended_configuration={"action": "Terminate if unused"},
+                        tags={},
                     )
+                )
 
-                user_count = _get_user_count(server_id)
-                if user_count == 0 and state == "ONLINE":
-                    recs.append(
-                        OptimizationRecommendation(
-                            resource_id=resource_id,
-                            resource_type="TRANSFER",
-                            action_type="MODIFY",
-                            estimated_monthly_savings=25,
-                            confidence="MEDIUM",
-                            reasoning=(
-                                f"Transfer server {server_id} has no users. Consider stopping or "
-                                "terminating."
-                            ),
-                            auto_executable=False,
-                            current_configuration={"userCount": 0, "state": state},
-                            recommended_configuration={"action": "Stop or terminate"},
-                            tags={},
-                        )
+            user_count = _get_user_count(server_id)
+            if user_count == 0 and state == "ONLINE":
+                recs.append(
+                    OptimizationRecommendation(
+                        resource_id=resource_id,
+                        resource_type="TRANSFER",
+                        action_type="MODIFY",
+                        estimated_monthly_savings=25,
+                        confidence="MEDIUM",
+                        reasoning=(
+                            f"Transfer server {server_id} has no users. Consider stopping or "
+                            "terminating."
+                        ),
+                        auto_executable=False,
+                        current_configuration={"userCount": 0, "state": state},
+                        recommended_configuration={"action": "Stop or terminate"},
+                        tags={},
                     )
+                )
 
-                recommendations.extend(recs)
-            except Exception:
-                logger.warning("Transfer DescribeServer failed %s", {"serverId": server_id})
+            recommendations.extend(recs)
+        except Exception:
+            logger.warning("Transfer DescribeServer failed %s", {"serverId": server_id})
 
-        logger.info("Transfer analysis complete %s", {"recommendations": len(recommendations)})
-        return recommendations
-    except Exception:
-        logger.exception("Transfer analysis failed")
-        return []
+    logger.info("Transfer analysis complete %s", {"recommendations": len(recommendations)})
+    return recommendations
