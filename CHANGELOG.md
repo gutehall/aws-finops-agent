@@ -3,12 +3,13 @@
 ## v1.0.0
 
 ### Breaking Changes
-- Report schema (`--json` and HTML): findings can have `kind: "governance"`, and findings gain optional `missingTags` and `environment` fields. They appear only when a tag policy is configured. Without a policy, output is unchanged. (#7)
+- Report schema (`--json` and HTML): findings can have `kind: "governance"`, and findings gain optional `missingTags` and `environment` fields. They appear only when a tag policy is configured. Without a policy, the report keys are unchanged; amounts change as listed under Fixed. (#7)
+- `iam/read-only-policy.json` adds `backup:ListBackupPlans`, `backup:GetBackupPlan`, `events:ListArchives`, `ecs:ListContainerInstances` and `kms:GetKeyRotationStatus`. Update the policy attached to your scan role or user, or those checks fail with access denied.
 
 ### Added
 - Tag policy (optional): set it in `./finops-policy.json`, `FINOPS_POLICY_FILE`, or `FINOPS_*` env vars. Each resource missing required tag keys gets one $0 governance finding. These findings are kept regardless of `--min-savings` and never counted in totals. Findings tagged with a non-prod environment are sorted after prod findings. Invalid config is ignored with a warning. (#7)
 - MCP server: the optional extra `mcp` adds the `aws-finops-agent-mcp` stdio server. It offers `scan_account`, `get_finding`, `get_analyzer` and `list_analyzers`. See `docs/MCP.md`. (#8)
-- Retention checks: CloudWatch log groups with no retention are flagged at any size. Backup plans with no delete-after lifecycle and EventBridge archives with no retention are also flagged. The IAM policy adds `backup:ListBackupPlans`, `backup:GetBackupPlan` and `events:ListArchives`. (#5)
+- Retention checks: CloudWatch log groups with no retention are flagged at any size. Backup plans with no delete-after lifecycle and EventBridge archives with no retention are also flagged. (#5)
 - Persistent price cache: live price quotes are stored in a local SQLite file with a TTL. Settings: `FINOPS_AGENT_PRICE_CACHE`, `FINOPS_AGENT_PRICE_CACHE_PATH` and `FINOPS_AGENT_PRICE_CACHE_TTL_HOURS` (default 24). (#6)
 
 ### Changed
