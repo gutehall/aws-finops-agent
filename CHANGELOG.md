@@ -1,5 +1,20 @@
 # Changelog
 
+## v1.0.1
+
+### Fixed
+- Dropped findings: the function-analyzer adapter now maps `SCALE` and `OPTIMIZE_MEMORY` to right-sizing, so Redshift and EKS node downsizes and Lambda memory right-sizing reach the report and the totals. `resource_count` counts only the findings that are kept. (#10)
+- Lambda: an uninvoked function is reported as waste first. The zero-savings timeout suggestion is removed. (#10)
+- Spend view: analyzed services (e.g. `AWS Lambda`) and sibling services that share one analyzer (Step Functions, EventBridge) now show as run, not "not run". (#10)
+- Estimates: API Gateway cache savings and the HTTP API migration estimate scale 7-day requests to a month (`30/7`). The ELB LCU estimate uses average processed GB per hour × 730 h. (#10)
+- Failed analyzers: a function analyzer whose main listing call fails now shows a failed-analyzer warning, not "no savings". An analyzer that covers several sub-services fails as a whole when one sub-service listing is denied. (#10)
+- Savings Plans: only access denied is cached as "no plans". Other errors are retried on the next lookup. (#10)
+- MCP: the `scan_account` cache key includes `concurrency`. (#10)
+
+### Documentation
+- Added SECURITY.md, CODE_OF_CONDUCT.md, and issue and PR templates. The README now states scope, limitations and license. (#11)
+- The LICENSE copyright holder is now Mathias Gutehall, matching the package metadata.
+
 ## v1.0.0
 
 ### Breaking Changes
