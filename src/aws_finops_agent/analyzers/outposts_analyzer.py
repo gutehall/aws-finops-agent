@@ -39,47 +39,43 @@ def _get_all_outposts() -> list[dict[str, Any]]:
 
 def analyze_outposts() -> list[OptimizationRecommendation]:
     logger.info("Starting Outposts analysis")
-    try:
-        outposts = _get_all_outposts()
-        recommendations: list[OptimizationRecommendation] = []
+    outposts = _get_all_outposts()
+    recommendations: list[OptimizationRecommendation] = []
 
-        for outpost in outposts:
-            if not outpost.get("OutpostId") or not outpost.get("OutpostArn"):
+    for outpost in outposts:
+        if not outpost.get("OutpostId") or not outpost.get("OutpostArn"):
+            continue
+        try:
+            o = client.get_outpost(OutpostId=outpost["OutpostId"]).get("Outpost")
+            if not o:
                 continue
-            try:
-                o = client.get_outpost(OutpostId=outpost["OutpostId"]).get("Outpost")
-                if not o:
-                    continue
 
-                if o.get("LifeCycleStatus") == "Available" and len(outposts) > 1:
-                    name = o.get("Name") or o.get("OutpostId") or "unknown"
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=o.get("OutpostArn") or o.get("OutpostId") or "unknown",
-                            resource_type="OUTPOSTS",
-                            action_type="MODIFY",
-                            estimated_monthly_savings=0,
-                            confidence="LOW",
-                            reasoning=(
-                                f'Outposts rack "{name}" is available. With {len(outposts)} '
-                                "total Outposts, verify capacity planning."
-                            ),
-                            auto_executable=False,
-                            current_configuration={
-                                "lifeCycleStatus": o.get("LifeCycleStatus"),
-                                "totalOutposts": len(outposts),
-                            },
-                            recommended_configuration={"action": "Review capacity utilization"},
-                            tags={},
-                        )
+            if o.get("LifeCycleStatus") == "Available" and len(outposts) > 1:
+                name = o.get("Name") or o.get("OutpostId") or "unknown"
+                recommendations.append(
+                    OptimizationRecommendation(
+                        resource_id=o.get("OutpostArn") or o.get("OutpostId") or "unknown",
+                        resource_type="OUTPOSTS",
+                        action_type="MODIFY",
+                        estimated_monthly_savings=0,
+                        confidence="LOW",
+                        reasoning=(
+                            f'Outposts rack "{name}" is available. With {len(outposts)} '
+                            "total Outposts, verify capacity planning."
+                        ),
+                        auto_executable=False,
+                        current_configuration={
+                            "lifeCycleStatus": o.get("LifeCycleStatus"),
+                            "totalOutposts": len(outposts),
+                        },
+                        recommended_configuration={"action": "Review capacity utilization"},
+                        tags={},
                     )
-            except Exception:
-                logger.warning(
-                    "Outposts GetOutpost failed %s", {"outpostId": outpost.get("OutpostId")}
                 )
+        except Exception:
+            logger.warning(
+                "Outposts GetOutpost failed %s", {"outpostId": outpost.get("OutpostId")}
+            )
 
-        logger.info("Outposts analysis complete %s", {"recommendations": len(recommendations)})
-        return recommendations
-    except Exception:
-        logger.exception("Outposts analysis failed")
-        return []
+    logger.info("Outposts analysis complete %s", {"recommendations": len(recommendations)})
+    return recommendations

@@ -42,6 +42,21 @@ def test_warns_on_other_errors_and_assumes_no_coverage(caplog):
     assert [r.levelno for r in caplog.records] == [logging.WARNING]
 
 
+def test_a_transient_error_does_not_empty_the_cache_for_later_lookups():
+    ctx = ScanContext(region="eu-west-1")
+    with Stubber(ctx.savings_plans()) as stub, scan_scope(ctx):
+        stub.add_client_error("describe_savings_plans", "ThrottlingException")
+        stub.add_response("describe_savings_plans", {
+            "savingsPlans": [{"savingsPlanId": "sp-1", "savingsPlanType": "Compute"}],
+        })
+        service = SavingsPlansService()
+        first = service.get_coverage_for_instance("m5.large", "eu-west-1")
+        second = service.get_coverage_for_instance("m5.large", "eu-west-1")
+        stub.assert_no_pending_responses()
+    assert first.coverage_percent == 0
+    assert second == SavingsPlanCoverage(coverage_percent=100, covered_by="Compute SP (sp-1)")
+
+
 def test_reports_coverage_from_a_matching_compute_plan():
     ctx = ScanContext(region="eu-west-1")
     with Stubber(ctx.savings_plans()) as stub, scan_scope(ctx):

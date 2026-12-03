@@ -126,57 +126,48 @@ def _amount(group: dict[str, Any]) -> float:
     return parse_float("0" if amount is None else amount)
 
 
-def _get_support_cost_data() -> SupportCostData | None:
-    """Query Cost Explorer for actual support spend and total AWS bill last month.
-
-    Returns None if Cost Explorer is inaccessible.
-    """
+def _get_support_cost_data() -> SupportCostData:
+    """Query Cost Explorer for actual support spend and total AWS bill last month."""
     start, end, label = _last_month_range()
-    try:
-        # Query all support line items and total bill in one call using GROUP BY
-        response = ce_client.get_cost_and_usage(
-            TimePeriod={"Start": start, "End": end},
-            Granularity="MONTHLY",
-            Metrics=["UnblendedCost"],
-            GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}],
-        )
-        results_by_time = response.get("ResultsByTime") or []
-        results = (results_by_time[0].get("Groups") if results_by_time else None) or []
+    # Query all support line items and total bill in one call using GROUP BY
+    response = ce_client.get_cost_and_usage(
+        TimePeriod={"Start": start, "End": end},
+        Granularity="MONTHLY",
+        Metrics=["UnblendedCost"],
+        GroupBy=[{"Type": "DIMENSION", "Key": "SERVICE"}],
+    )
+    results_by_time = response.get("ResultsByTime") or []
+    results = (results_by_time[0].get("Groups") if results_by_time else None) or []
 
-        monthly_support_cost: float = 0
-        detected_plan: SupportPlan = "UNKNOWN"
+    monthly_support_cost: float = 0
+    detected_plan: SupportPlan = "UNKNOWN"
 
-        for group in results:
-            keys = group.get("Keys") or []
-            service_name = keys[0] if keys and keys[0] is not None else ""
-            cost = _amount(group)
-            plan = SUPPORT_PLAN_CE_NAMES.get(service_name)
-            if plan and cost > 0:
-                monthly_support_cost += cost
-                # Use highest plan found (Enterprise > Enterprise On-Ramp > Business > Developer)
-                if detected_plan == "UNKNOWN" or _PLAN_RANKS[plan] > _PLAN_RANKS[detected_plan]:
-                    detected_plan = plan
+    for group in results:
+        keys = group.get("Keys") or []
+        service_name = keys[0] if keys and keys[0] is not None else ""
+        cost = _amount(group)
+        plan = SUPPORT_PLAN_CE_NAMES.get(service_name)
+        if plan and cost > 0:
+            monthly_support_cost += cost
+            # Use highest plan found (Enterprise > Enterprise On-Ramp > Business > Developer)
+            if detected_plan == "UNKNOWN" or _PLAN_RANKS[plan] > _PLAN_RANKS[detected_plan]:
+                detected_plan = plan
 
-        # Sum all services for total bill
-        total_aws_bill: float = 0
-        for group in results:
-            total_aws_bill += _amount(group)
+    # Sum all services for total bill
+    total_aws_bill: float = 0
+    for group in results:
+        total_aws_bill += _amount(group)
 
-        logger.info(
-            "Support cost data retrieved %s",
-            {
-                "plan": detected_plan,
-                "monthlySupportCost": to_fixed(monthly_support_cost, 2),
-                "totalAWSBill": to_fixed(total_aws_bill, 2),
-                "period": label,
-            },
-        )
-        return SupportCostData(detected_plan, monthly_support_cost, total_aws_bill, label)
-    except Exception as error:
-        logger.warning(
-            "Could not retrieve support cost data from Cost Explorer %s", {"error": error}
-        )
-        return None
+    logger.info(
+        "Support cost data retrieved %s",
+        {
+            "plan": detected_plan,
+            "monthlySupportCost": to_fixed(monthly_support_cost, 2),
+            "totalAWSBill": to_fixed(total_aws_bill, 2),
+            "period": label,
+        },
+    )
+    return SupportCostData(detected_plan, monthly_support_cost, total_aws_bill, label)
 
 
 def _get_support_utilization() -> SupportUtilization | None:
@@ -253,48 +244,40 @@ def _is_plan_well_utilized(utilization: SupportUtilization, plan: SupportPlan) -
 
 def analyze_support() -> list[OptimizationRecommendation]:
     logger.info("Starting Support plan analysis")
-    try:
-        cost_data = _get_support_cost_data()
-        utilization = _get_support_utilization()
+    cost_data = _get_support_cost_data()
+    utilization = _get_support_utilization()
 
-        if not cost_data:
-            logger.warning("Support analysis skipped: Cost Explorer data unavailable")
-            return []
-
-        plan = cost_data.plan
-        if plan in ("UNKNOWN", "BASIC"):
-            logger.info("No paid Support plan detected — no recommendations to generate")
-            return []
-
-        if cost_data.monthly_support_cost < MIN_ACTIONABLE_COST:
-            logger.info(
-                "Support spend below actionable threshold %s",
-                {"monthlySupportCost": cost_data.monthly_support_cost},
-            )
-            return []
-
-        recommendations: list[OptimizationRecommendation] = []
-
-        if utilization and _is_plan_well_utilized(utilization, plan):
-            logger.info("Support plan appears well-utilized — no downgrade recommendation")
-            return []
-
-        # Generate downgrade recommendation based on current plan
-        downgrade_rec = _build_downgrade_recommendation(
-            plan,
-            cost_data.monthly_support_cost,
-            cost_data.total_aws_bill,
-            cost_data.period_label,
-            utilization,
-        )
-        if downgrade_rec:
-            recommendations.append(downgrade_rec)
-
-        logger.info("Support analysis complete %s", {"recommendations": len(recommendations)})
-        return recommendations
-    except Exception:
-        logger.exception("Support analysis failed")
+    plan = cost_data.plan
+    if plan in ("UNKNOWN", "BASIC"):
+        logger.info("No paid Support plan detected — no recommendations to generate")
         return []
+
+    if cost_data.monthly_support_cost < MIN_ACTIONABLE_COST:
+        logger.info(
+            "Support spend below actionable threshold %s",
+            {"monthlySupportCost": cost_data.monthly_support_cost},
+        )
+        return []
+
+    recommendations: list[OptimizationRecommendation] = []
+
+    if utilization and _is_plan_well_utilized(utilization, plan):
+        logger.info("Support plan appears well-utilized — no downgrade recommendation")
+        return []
+
+    # Generate downgrade recommendation based on current plan
+    downgrade_rec = _build_downgrade_recommendation(
+        plan,
+        cost_data.monthly_support_cost,
+        cost_data.total_aws_bill,
+        cost_data.period_label,
+        utilization,
+    )
+    if downgrade_rec:
+        recommendations.append(downgrade_rec)
+
+    logger.info("Support analysis complete %s", {"recommendations": len(recommendations)})
+    return recommendations
 
 
 def _build_downgrade_recommendation(

@@ -45,43 +45,35 @@ def analyze_database_services() -> list[OptimizationRecommendation]:
 
 def _analyze_aurora_clusters() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        clusters = _get_all_aurora_clusters()
-        logger.info("Found %d Aurora clusters", len(clusters))
-        for cluster in clusters:
-            cluster_id = cluster.get("DBClusterIdentifier")
-            if not cluster_id:
-                continue
-            try:
-                rec = _analyze_aurora_cluster(cluster, _get_aurora_metrics(cluster_id))
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Aurora cluster %s", cluster_id)
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing.
-        logger.exception("Aurora analysis failed")
+    clusters = _get_all_aurora_clusters()
+    logger.info("Found %d Aurora clusters", len(clusters))
+    for cluster in clusters:
+        cluster_id = cluster.get("DBClusterIdentifier")
+        if not cluster_id:
+            continue
+        try:
+            rec = _analyze_aurora_cluster(cluster, _get_aurora_metrics(cluster_id))
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing Aurora cluster %s", cluster_id)
     return recommendations
 
 
 def _analyze_neptune_clusters() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        clusters = _get_all_neptune_clusters()
-        logger.info("Found %d Neptune clusters", len(clusters))
-        for cluster in clusters:
-            cluster_id = cluster.get("DBClusterIdentifier")
-            if not cluster_id:
-                continue
-            try:
-                rec = _analyze_neptune_cluster(cluster, _get_neptune_metrics(cluster_id))
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing Neptune cluster %s", cluster_id)
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing.
-        logger.exception("Neptune analysis failed")
+    clusters = _get_all_neptune_clusters()
+    logger.info("Found %d Neptune clusters", len(clusters))
+    for cluster in clusters:
+        cluster_id = cluster.get("DBClusterIdentifier")
+        if not cluster_id:
+            continue
+        try:
+            rec = _analyze_neptune_cluster(cluster, _get_neptune_metrics(cluster_id))
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing Neptune cluster %s", cluster_id)
     return recommendations
 
 

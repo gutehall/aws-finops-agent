@@ -30,98 +30,88 @@ class LogGroupMetrics:
 def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
     """Analyze CloudWatch metrics and alarms."""
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        metrics = _get_all_cloudwatch_metrics()
-        alarms = _get_all_cloudwatch_alarms()
-        logger.info("Found %d CloudWatch metrics and %d alarms", len(metrics), len(alarms))
+    metrics = _get_all_cloudwatch_metrics()
+    alarms = _get_all_cloudwatch_alarms()
+    logger.info("Found %d CloudWatch metrics and %d alarms", len(metrics), len(alarms))
 
-        # Analyze custom metrics (AWS first 10,000 custom metrics are $0.30/metric/mo;
-        # Wait: AWS free tier is 10 custom metrics, standard tier 1 is up to 10,000 at $0.30,
-        # and flag accounts with high custom metric counts > 10,000 where tiering/sprawl matters).
-        custom_metrics = [
-            m for m in metrics if m.get("Namespace") and not m["Namespace"].startswith("AWS/")
-        ]
-        if len(custom_metrics) > 10000:
-            # Tiered pricing above 10,000 custom metrics ($0.10/metric for next 240,000)
-            excess = len(custom_metrics) - 10000
-            estimated_monthly_cost = excess * 0.10
-            recommendations.append(
-                OptimizationRecommendation(
-                    resource_id="CloudWatch Custom Metrics",
-                    resource_type="CLOUDWATCH",
-                    action_type="MODIFY",
-                    estimated_monthly_savings=estimated_monthly_cost,
-                    confidence="MEDIUM",
-                    reasoning=(
-                        f"High number of custom metrics ({len(custom_metrics)}). Consider "
-                        "consolidating or removing unused custom metrics above 10,000."
-                    ),
-                    auto_executable=False,
-                    current_configuration={"customMetricsCount": len(custom_metrics)},
-                    recommended_configuration={"consolidateMetrics": True, "targetCount": 10000},
-                    tags={},
-                )
+    # Analyze custom metrics (AWS first 10,000 custom metrics are $0.30/metric/mo;
+    # Wait: AWS free tier is 10 custom metrics, standard tier 1 is up to 10,000 at $0.30,
+    # and flag accounts with high custom metric counts > 10,000 where tiering/sprawl matters).
+    custom_metrics = [
+        m for m in metrics if m.get("Namespace") and not m["Namespace"].startswith("AWS/")
+    ]
+    if len(custom_metrics) > 10000:
+        # Tiered pricing above 10,000 custom metrics ($0.10/metric for next 240,000)
+        excess = len(custom_metrics) - 10000
+        estimated_monthly_cost = excess * 0.10
+        recommendations.append(
+            OptimizationRecommendation(
+                resource_id="CloudWatch Custom Metrics",
+                resource_type="CLOUDWATCH",
+                action_type="MODIFY",
+                estimated_monthly_savings=estimated_monthly_cost,
+                confidence="MEDIUM",
+                reasoning=(
+                    f"High number of custom metrics ({len(custom_metrics)}). Consider "
+                    "consolidating or removing unused custom metrics above 10,000."
+                ),
+                auto_executable=False,
+                current_configuration={"customMetricsCount": len(custom_metrics)},
+                recommended_configuration={"consolidateMetrics": True, "targetCount": 10000},
+                tags={},
             )
+        )
 
-        # Analyze alarms
-        inactive_alarms = [a for a in alarms if a.get("StateValue") in ("INSUFFICIENT_DATA", "OK")]
-        if len(inactive_alarms) > 50:
-            recommendations.append(
-                OptimizationRecommendation(
-                    resource_id="CloudWatch Alarms",
-                    resource_type="CLOUDWATCH",
-                    action_type="MODIFY",
-                    estimated_monthly_savings=0,  # Alarms are free, but cleanup is recommended
-                    confidence="LOW",
-                    reasoning=(
-                        f"Found {len(inactive_alarms)} inactive CloudWatch alarms. Consider "
-                        "cleaning up unused alarms to reduce clutter."
-                    ),
-                    auto_executable=False,
-                    current_configuration={"inactiveAlarmsCount": len(inactive_alarms)},
-                    recommended_configuration={"cleanupInactiveAlarms": True},
-                    tags={},
-                )
+    # Analyze alarms
+    inactive_alarms = [a for a in alarms if a.get("StateValue") in ("INSUFFICIENT_DATA", "OK")]
+    if len(inactive_alarms) > 50:
+        recommendations.append(
+            OptimizationRecommendation(
+                resource_id="CloudWatch Alarms",
+                resource_type="CLOUDWATCH",
+                action_type="MODIFY",
+                estimated_monthly_savings=0,  # Alarms are free, but cleanup is recommended
+                confidence="LOW",
+                reasoning=(
+                    f"Found {len(inactive_alarms)} inactive CloudWatch alarms. Consider "
+                    "cleaning up unused alarms to reduce clutter."
+                ),
+                auto_executable=False,
+                current_configuration={"inactiveAlarmsCount": len(inactive_alarms)},
+                recommended_configuration={"cleanupInactiveAlarms": True},
+                tags={},
             )
-    except Exception:
-        logger.exception("CloudWatch metrics analysis failed")
+        )
     return recommendations
 
 
 def _analyze_cloudwatch_logs() -> list[OptimizationRecommendation]:
     """Analyze CloudWatch Logs."""
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        log_groups = _get_all_log_groups()
-        logger.info("Found %d CloudWatch Log Groups", len(log_groups))
+    log_groups = _get_all_log_groups()
+    logger.info("Found %d CloudWatch Log Groups", len(log_groups))
 
-        for log_group in log_groups:
-            name = log_group.get("logGroupName")
-            if not name:
-                continue
-            try:
-                metrics = _get_log_group_metrics(name)
-                rec = _analyze_log_group(log_group, metrics)
-                if rec:
-                    recommendations.append(rec)
-            except Exception:
-                logger.exception("Error analyzing log group %s", name)
-    except Exception:
-        logger.exception("CloudWatch Logs analysis failed")
+    for log_group in log_groups:
+        name = log_group.get("logGroupName")
+        if not name:
+            continue
+        try:
+            metrics = _get_log_group_metrics(name)
+            rec = _analyze_log_group(log_group, metrics)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing log group %s", name)
     return recommendations
 
 
 def analyze_cloudwatch() -> list[OptimizationRecommendation]:
     logger.info("Starting CloudWatch analysis...")
-    try:
-        metrics_recs = _analyze_cloudwatch_metrics()
-        logs_recs = _analyze_cloudwatch_logs()
-        all_recommendations = [*metrics_recs, *logs_recs]
-        logger.info("Generated %d CloudWatch recommendations", len(all_recommendations))
-        return all_recommendations
-    except Exception:
-        logger.exception("CloudWatch analysis failed")
-        return []
+    metrics_recs = _analyze_cloudwatch_metrics()
+    logs_recs = _analyze_cloudwatch_logs()
+    all_recommendations = [*metrics_recs, *logs_recs]
+    logger.info("Generated %d CloudWatch recommendations", len(all_recommendations))
+    return all_recommendations
 
 
 # Helper Functions

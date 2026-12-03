@@ -99,13 +99,16 @@ class SavingsPlansService:
                     logger.info(
                         "[SavingsPlansService] No access to Savings Plans — assuming no coverage"
                     )
-                else:
-                    logger.warning(
-                        "[SavingsPlansService] Could not fetch Savings Plans — assuming no "
-                        "coverage: %r",
-                        error,
-                    )
-                self._cached_plans = []
+                    self._cached_plans = []
+                    return self._cached_plans
+                # Any other failure may be transient: assume no coverage for this call only,
+                # and leave the cache empty so the next call tries again.
+                logger.warning(
+                    "[SavingsPlansService] Could not fetch Savings Plans — assuming no "
+                    "coverage: %r",
+                    error,
+                )
+                return []
             return self._cached_plans
 
 

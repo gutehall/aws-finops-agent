@@ -64,450 +64,434 @@ _AWS_SERVICE_DOMAINS = (
 
 def analyze_route53() -> list[OptimizationRecommendation]:
     logger.info("Starting Route 53 analysis...")
-    try:
-        recommendations = [
-            *_analyze_hosted_zones(),
-            *_analyze_health_checks(),
-            *_analyze_query_costs(),
-            *_analyze_record_sets(),
-        ]
-        logger.info("Generated %d Route 53 optimization recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("Route 53 analysis failed")
-        return []
+    recommendations = [
+        *_analyze_hosted_zones(),
+        *_analyze_health_checks(),
+        *_analyze_query_costs(),
+        *_analyze_record_sets(),
+    ]
+    logger.info("Generated %d Route 53 optimization recommendations", len(recommendations))
+    return recommendations
 
 
 def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        zones = _get_all_hosted_zones()
-        logger.info("Found %d Route 53 hosted zones", len(zones))
+    zones = _get_all_hosted_zones()
+    logger.info("Found %d Route 53 hosted zones", len(zones))
 
-        # Track zone names to detect duplicates
-        zone_name_map: dict[str, list[dict[str, Any]]] = {}
+    # Track zone names to detect duplicates
+    zone_name_map: dict[str, list[dict[str, Any]]] = {}
 
-        for zone in zones:
-            zone_id = zone.get("Id")
-            name = zone.get("Name")
-            if not zone_id or not name:
-                continue
-            zone_name_map.setdefault(name.lower(), []).append(zone)
+    for zone in zones:
+        zone_id = zone.get("Id")
+        name = zone.get("Name")
+        if not zone_id or not name:
+            continue
+        zone_name_map.setdefault(name.lower(), []).append(zone)
 
-            try:
-                record_count = len(_get_record_sets_for_zone(zone_id))
-                zone_tags = {"zoneId": zone_id, "zoneName": name}
+        try:
+            record_count = len(_get_record_sets_for_zone(zone_id))
+            zone_tags = {"zoneId": zone_id, "zoneName": name}
 
-                # Check for empty or minimal zones
-                if record_count <= _MIN_RECORDS:
-                    # Check query metrics to confirm it's unused
-                    query_count = _get_zone_query_count(zone_id, _ZERO_DAYS)
-                    if query_count == 0:
-                        recommendations.append(
-                            OptimizationRecommendation(
-                                resource_id=zone_id,
-                                resource_type="ROUTE53",
-                                action_type="TERMINATE",
-                                estimated_monthly_savings=_HOSTED_ZONE,
-                                confidence="high",
-                                reasoning=(
-                                    f'Hosted zone "{name}" has only {record_count} records '
-                                    "(likely just NS and SOA) with zero queries in "
-                                    f"{_ZERO_DAYS} days. Consider deleting if no longer needed."
-                                ),
-                                auto_executable=False,
-                                current_configuration={
-                                    "zoneName": name,
-                                    "recordCount": record_count,
-                                    "queryCount": query_count,
-                                    "privateZone": (zone.get("Config") or {}).get("PrivateZone")
-                                    or False,
-                                },
-                                recommended_configuration={"action": "Delete hosted zone"},
-                                tags=zone_tags,
-                            )
+            # Check for empty or minimal zones
+            if record_count <= _MIN_RECORDS:
+                # Check query metrics to confirm it's unused
+                query_count = _get_zone_query_count(zone_id, _ZERO_DAYS)
+                if query_count == 0:
+                    recommendations.append(
+                        OptimizationRecommendation(
+                            resource_id=zone_id,
+                            resource_type="ROUTE53",
+                            action_type="TERMINATE",
+                            estimated_monthly_savings=_HOSTED_ZONE,
+                            confidence="high",
+                            reasoning=(
+                                f'Hosted zone "{name}" has only {record_count} records '
+                                "(likely just NS and SOA) with zero queries in "
+                                f"{_ZERO_DAYS} days. Consider deleting if no longer needed."
+                            ),
+                            auto_executable=False,
+                            current_configuration={
+                                "zoneName": name,
+                                "recordCount": record_count,
+                                "queryCount": query_count,
+                                "privateZone": (zone.get("Config") or {}).get("PrivateZone")
+                                or False,
+                            },
+                            recommended_configuration={"action": "Delete hosted zone"},
+                            tags=zone_tags,
                         )
-                    elif 0 <= query_count < 100:
-                        # Low usage zone
-                        recommendations.append(
-                            OptimizationRecommendation(
-                                resource_id=zone_id,
-                                resource_type="ROUTE53",
-                                action_type="MODIFY",
-                                estimated_monthly_savings=_HOSTED_ZONE,
-                                confidence="medium",
-                                reasoning=(
-                                    f'Hosted zone "{name}" has minimal records ({record_count}) '
-                                    f"and low query volume ({js_str(query_count)} queries in 30 "
-                                    "days). Review if zone is still needed."
-                                ),
-                                auto_executable=False,
-                                current_configuration={
-                                    "zoneName": name,
-                                    "recordCount": record_count,
-                                    "queryCount": query_count,
-                                },
-                                recommended_configuration={
-                                    "action": "Review and consider consolidation or deletion",
-                                },
-                                tags=zone_tags,
-                            )
-                        )
-
-                # Check for zones with no queries despite having records
-                if record_count > _MIN_RECORDS:
-                    query_count = _get_zone_query_count(zone_id, _ZERO_DAYS)
-                    if query_count == 0:
-                        recommendations.append(
-                            OptimizationRecommendation(
-                                resource_id=zone_id,
-                                resource_type="ROUTE53",
-                                action_type="MODIFY",
-                                estimated_monthly_savings=_HOSTED_ZONE,
-                                confidence="medium",
-                                reasoning=(
-                                    f'Hosted zone "{name}" has {record_count} DNS records but '
-                                    f"received zero queries in {_ZERO_DAYS} days. Verify if "
-                                    "zone is actively used."
-                                ),
-                                auto_executable=False,
-                                current_configuration={
-                                    "zoneName": name,
-                                    "recordCount": record_count,
-                                    "queryCount": 0,
-                                },
-                                recommended_configuration={
-                                    "action": "Investigate and potentially delete if unused",
-                                },
-                                tags=zone_tags,
-                            )
-                        )
-            except Exception:
-                logger.exception("Error analyzing hosted zone %s", zone_id)
-
-        # Check for duplicate zones
-        for zone_name, duplicate_zones in zone_name_map.items():
-            if len(duplicate_zones) <= 1:
-                continue
-            public_zones = [
-                z for z in duplicate_zones if not (z.get("Config") or {}).get("PrivateZone")
-            ]
-            # Flag if there are multiple public zones with the same name
-            if len(public_zones) > 1:
-                zone_ids = [z.get("Id") for z in public_zones]
-                recommendations.append(
-                    OptimizationRecommendation(
-                        resource_id=public_zones[0]["Id"],
-                        resource_type="ROUTE53",
-                        action_type="MODIFY",
-                        estimated_monthly_savings=_HOSTED_ZONE * (len(public_zones) - 1),
-                        confidence="low",
-                        reasoning=(
-                            f'Multiple public hosted zones found for domain "{zone_name}" '
-                            f"({len(public_zones)} zones). This may indicate duplicate zones "
-                            "that can be consolidated. Zone IDs: "
-                            f"{', '.join(str(i) for i in zone_ids)}"
-                        ),
-                        auto_executable=False,
-                        current_configuration={
-                            "zoneName": zone_name,
-                            "duplicateCount": len(public_zones),
-                            "zoneIds": zone_ids,
-                        },
-                        recommended_configuration={
-                            "action": "Review and consolidate duplicate zones",
-                        },
-                        tags={"zoneName": zone_name, "duplicateZones": "true"},
                     )
+                elif 0 <= query_count < 100:
+                    # Low usage zone
+                    recommendations.append(
+                        OptimizationRecommendation(
+                            resource_id=zone_id,
+                            resource_type="ROUTE53",
+                            action_type="MODIFY",
+                            estimated_monthly_savings=_HOSTED_ZONE,
+                            confidence="medium",
+                            reasoning=(
+                                f'Hosted zone "{name}" has minimal records ({record_count}) '
+                                f"and low query volume ({js_str(query_count)} queries in 30 "
+                                "days). Review if zone is still needed."
+                            ),
+                            auto_executable=False,
+                            current_configuration={
+                                "zoneName": name,
+                                "recordCount": record_count,
+                                "queryCount": query_count,
+                            },
+                            recommended_configuration={
+                                "action": "Review and consider consolidation or deletion",
+                            },
+                            tags=zone_tags,
+                        )
+                    )
+
+            # Check for zones with no queries despite having records
+            if record_count > _MIN_RECORDS:
+                query_count = _get_zone_query_count(zone_id, _ZERO_DAYS)
+                if query_count == 0:
+                    recommendations.append(
+                        OptimizationRecommendation(
+                            resource_id=zone_id,
+                            resource_type="ROUTE53",
+                            action_type="MODIFY",
+                            estimated_monthly_savings=_HOSTED_ZONE,
+                            confidence="medium",
+                            reasoning=(
+                                f'Hosted zone "{name}" has {record_count} DNS records but '
+                                f"received zero queries in {_ZERO_DAYS} days. Verify if "
+                                "zone is actively used."
+                            ),
+                            auto_executable=False,
+                            current_configuration={
+                                "zoneName": name,
+                                "recordCount": record_count,
+                                "queryCount": 0,
+                            },
+                            recommended_configuration={
+                                "action": "Investigate and potentially delete if unused",
+                            },
+                            tags=zone_tags,
+                        )
+                    )
+        except Exception:
+            logger.exception("Error analyzing hosted zone %s", zone_id)
+
+    # Check for duplicate zones
+    for zone_name, duplicate_zones in zone_name_map.items():
+        if len(duplicate_zones) <= 1:
+            continue
+        public_zones = [
+            z for z in duplicate_zones if not (z.get("Config") or {}).get("PrivateZone")
+        ]
+        # Flag if there are multiple public zones with the same name
+        if len(public_zones) > 1:
+            zone_ids = [z.get("Id") for z in public_zones]
+            recommendations.append(
+                OptimizationRecommendation(
+                    resource_id=public_zones[0]["Id"],
+                    resource_type="ROUTE53",
+                    action_type="MODIFY",
+                    estimated_monthly_savings=_HOSTED_ZONE * (len(public_zones) - 1),
+                    confidence="low",
+                    reasoning=(
+                        f'Multiple public hosted zones found for domain "{zone_name}" '
+                        f"({len(public_zones)} zones). This may indicate duplicate zones "
+                        "that can be consolidated. Zone IDs: "
+                        f"{', '.join(str(i) for i in zone_ids)}"
+                    ),
+                    auto_executable=False,
+                    current_configuration={
+                        "zoneName": zone_name,
+                        "duplicateCount": len(public_zones),
+                        "zoneIds": zone_ids,
+                    },
+                    recommended_configuration={
+                        "action": "Review and consolidate duplicate zones",
+                    },
+                    tags={"zoneName": zone_name, "duplicateZones": "true"},
                 )
-    except Exception:
-        logger.exception("Hosted zone analysis failed")
+            )
     return recommendations
 
 
 def _analyze_health_checks() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        health_checks = _get_all_health_checks()
-        logger.info("Found %d Route 53 health checks", len(health_checks))
-        if not health_checks:
-            return recommendations
+    health_checks = _get_all_health_checks()
+    logger.info("Found %d Route 53 health checks", len(health_checks))
+    if not health_checks:
+        return recommendations
 
-        # Get all record sets across all zones to find health check associations
-        health_check_usage: dict[str, dict[str, list[str]]] = {}
-        for zone in _get_all_hosted_zones():
-            if not zone.get("Id"):
-                continue
-            try:
-                for record in _get_record_sets_for_zone(zone["Id"]):
-                    hc_id = record.get("HealthCheckId")
-                    if hc_id:
-                        usage = health_check_usage.setdefault(hc_id, {"zones": [], "records": []})
-                        zone_name = zone.get("Name") or ""
-                        if zone_name not in usage["zones"]:
-                            usage["zones"].append(zone_name)
-                        usage["records"].append(record.get("Name") or "")
-            except Exception:
-                logger.warning("Could not get record sets for zone %s", zone.get("Id"))
+    # Get all record sets across all zones to find health check associations
+    health_check_usage: dict[str, dict[str, list[str]]] = {}
+    for zone in _get_all_hosted_zones():
+        if not zone.get("Id"):
+            continue
+        try:
+            for record in _get_record_sets_for_zone(zone["Id"]):
+                hc_id = record.get("HealthCheckId")
+                if hc_id:
+                    usage = health_check_usage.setdefault(hc_id, {"zones": [], "records": []})
+                    zone_name = zone.get("Name") or ""
+                    if zone_name not in usage["zones"]:
+                        usage["zones"].append(zone_name)
+                    usage["records"].append(record.get("Name") or "")
+        except Exception:
+            logger.warning("Could not get record sets for zone %s", zone.get("Id"))
 
-        # Analyze each health check
-        for health_check in health_checks:
-            hc_id = health_check.get("Id")
-            if not hc_id:
-                continue
-            try:
-                hc_usage = health_check_usage.get(hc_id)
-                if not hc_usage or not hc_usage["records"]:
-                    config = health_check.get("HealthCheckConfig") or {}
-                    hc_type = config.get("Type")
-                    # Calculate cost based on health check type
-                    monthly_cost = ROUTE53_PRICING["HEALTH_CHECK_BASIC_MONTHLY"]
-                    if hc_type == "CALCULATED":
-                        monthly_cost = ROUTE53_PRICING["HEALTH_CHECK_CALCULATED_MONTHLY"]
-                    elif hc_type in ("HTTPS", "HTTPS_STR_MATCH"):
-                        monthly_cost = ROUTE53_PRICING["HEALTH_CHECK_HTTPS_MONTHLY"]
+    # Analyze each health check
+    for health_check in health_checks:
+        hc_id = health_check.get("Id")
+        if not hc_id:
+            continue
+        try:
+            hc_usage = health_check_usage.get(hc_id)
+            if not hc_usage or not hc_usage["records"]:
+                config = health_check.get("HealthCheckConfig") or {}
+                hc_type = config.get("Type")
+                # Calculate cost based on health check type
+                monthly_cost = ROUTE53_PRICING["HEALTH_CHECK_BASIC_MONTHLY"]
+                if hc_type == "CALCULATED":
+                    monthly_cost = ROUTE53_PRICING["HEALTH_CHECK_CALCULATED_MONTHLY"]
+                elif hc_type in ("HTTPS", "HTTPS_STR_MATCH"):
+                    monthly_cost = ROUTE53_PRICING["HEALTH_CHECK_HTTPS_MONTHLY"]
 
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=hc_id,
-                            resource_type="ROUTE53",
-                            action_type="TERMINATE",
-                            estimated_monthly_savings=monthly_cost,
-                            confidence="high",
-                            reasoning=(
-                                "Health check is not associated with any DNS records. It may be "
-                                "orphaned and can be deleted to save costs."
-                            ),
-                            auto_executable=False,
-                            current_configuration={
-                                "healthCheckId": hc_id,
-                                "type": hc_type or "unknown",
-                                "resourcePath": config.get("ResourcePath"),
-                                "fullyQualifiedDomainName": config.get("FullyQualifiedDomainName"),
-                            },
-                            recommended_configuration={"action": "Delete orphaned health check"},
-                            tags={"healthCheckId": hc_id, "orphaned": "true"},
-                        )
+                recommendations.append(
+                    OptimizationRecommendation(
+                        resource_id=hc_id,
+                        resource_type="ROUTE53",
+                        action_type="TERMINATE",
+                        estimated_monthly_savings=monthly_cost,
+                        confidence="high",
+                        reasoning=(
+                            "Health check is not associated with any DNS records. It may be "
+                            "orphaned and can be deleted to save costs."
+                        ),
+                        auto_executable=False,
+                        current_configuration={
+                            "healthCheckId": hc_id,
+                            "type": hc_type or "unknown",
+                            "resourcePath": config.get("ResourcePath"),
+                            "fullyQualifiedDomainName": config.get("FullyQualifiedDomainName"),
+                        },
+                        recommended_configuration={"action": "Delete orphaned health check"},
+                        tags={"healthCheckId": hc_id, "orphaned": "true"},
                     )
-            except Exception:
-                logger.exception("Error analyzing health check %s", hc_id)
-
-        # Flag if there are too many health checks
-        if len(health_checks) > OPTIMIZATION_THRESHOLDS["HIGH_HEALTH_CHECK_COUNT"]:
-            total_cost = len(health_checks) * ROUTE53_PRICING["HEALTH_CHECK_BASIC_MONTHLY"]
-            recommendations.append(
-                OptimizationRecommendation(
-                    resource_id="route53-health-checks",
-                    resource_type="ROUTE53",
-                    action_type="MODIFY",
-                    estimated_monthly_savings=total_cost * 0.2,  # Assume 20% can be consolidated
-                    confidence="low",
-                    reasoning=(
-                        f"Account has {len(health_checks)} health checks, which may indicate "
-                        "opportunities for consolidation. Review for redundant or unnecessary "
-                        "health checks."
-                    ),
-                    auto_executable=False,
-                    current_configuration={
-                        "totalHealthChecks": len(health_checks),
-                        "estimatedMonthlyCost": total_cost,
-                    },
-                    recommended_configuration={
-                        "action": "Review and consolidate health checks where possible",
-                    },
-                    tags={"healthCheckCount": str(len(health_checks))},
                 )
+        except Exception:
+            logger.exception("Error analyzing health check %s", hc_id)
+
+    # Flag if there are too many health checks
+    if len(health_checks) > OPTIMIZATION_THRESHOLDS["HIGH_HEALTH_CHECK_COUNT"]:
+        total_cost = len(health_checks) * ROUTE53_PRICING["HEALTH_CHECK_BASIC_MONTHLY"]
+        recommendations.append(
+            OptimizationRecommendation(
+                resource_id="route53-health-checks",
+                resource_type="ROUTE53",
+                action_type="MODIFY",
+                estimated_monthly_savings=total_cost * 0.2,  # Assume 20% can be consolidated
+                confidence="low",
+                reasoning=(
+                    f"Account has {len(health_checks)} health checks, which may indicate "
+                    "opportunities for consolidation. Review for redundant or unnecessary "
+                    "health checks."
+                ),
+                auto_executable=False,
+                current_configuration={
+                    "totalHealthChecks": len(health_checks),
+                    "estimatedMonthlyCost": total_cost,
+                },
+                recommended_configuration={
+                    "action": "Review and consolidate health checks where possible",
+                },
+                tags={"healthCheckCount": str(len(health_checks))},
             )
-    except Exception:
-        logger.exception("Health check analysis failed")
+        )
     return recommendations
 
 
 def _analyze_query_costs() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        for zone in _get_all_hosted_zones():
-            zone_id = zone.get("Id")
-            name = zone.get("Name")
-            if not zone_id or not name:
+    for zone in _get_all_hosted_zones():
+        zone_id = zone.get("Id")
+        name = zone.get("Name")
+        if not zone_id or not name:
+            continue
+        try:
+            # Get query count for the last 30 days
+            query_count = _get_zone_query_count(zone_id, 30)
+            if query_count <= 0:
                 continue
-            try:
-                # Get query count for the last 30 days
-                query_count = _get_zone_query_count(zone_id, 30)
-                if query_count <= 0:
-                    continue
-                millions = query_count / 1_000_000
-                per_million = ROUTE53_PRICING["QUERIES_PER_MILLION"]
+            millions = query_count / 1_000_000
+            per_million = ROUTE53_PRICING["QUERIES_PER_MILLION"]
 
-                # Calculate query costs
-                if millions <= 1000:  # First 1 billion
-                    query_cost = millions * per_million["FIRST_BILLION"]
-                else:  # Over 1 billion
-                    query_cost = (1000 * per_million["FIRST_BILLION"]) + (
-                        (millions - 1000) * per_million["OVER_BILLION"]
-                    )
+            # Calculate query costs
+            if millions <= 1000:  # First 1 billion
+                query_cost = millions * per_million["FIRST_BILLION"]
+            else:  # Over 1 billion
+                query_cost = (1000 * per_million["FIRST_BILLION"]) + (
+                    (millions - 1000) * per_million["OVER_BILLION"]
+                )
 
-                # Recommend CloudFront for high-traffic domains
-                if millions > _HIGH_QUERY:
-                    potential_savings = query_cost * 0.4  # Assume 40% query reduction
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=zone_id,
-                            resource_type="ROUTE53",
-                            action_type="MODIFY",
-                            estimated_monthly_savings=potential_savings,
-                            confidence="medium",
-                            reasoning=(
-                                f'Domain "{name}" receives high query volume '
-                                f"({to_fixed(millions, 1)}M queries/month, costing "
-                                f"~${to_fixed(query_cost, 2)}/month). Consider using CloudFront "
-                                "distribution to cache content and reduce Route 53 query costs."
-                            ),
-                            auto_executable=False,
-                            current_configuration={
-                                "zoneName": name,
-                                "monthlyQueries": query_count,
-                                "queryCountMillions": float(to_fixed(millions, 2)),
-                                "estimatedMonthlyCost": float(to_fixed(query_cost, 2)),
-                            },
-                            recommended_configuration={
-                                "action": "Implement CloudFront distribution",
-                                "expectedQueryReduction": "40%",
-                                "expectedSavings": potential_savings,
-                            },
-                            tags={"zoneId": zone_id, "zoneName": name, "highTraffic": "true"},
-                        )
+            # Recommend CloudFront for high-traffic domains
+            if millions > _HIGH_QUERY:
+                potential_savings = query_cost * 0.4  # Assume 40% query reduction
+                recommendations.append(
+                    OptimizationRecommendation(
+                        resource_id=zone_id,
+                        resource_type="ROUTE53",
+                        action_type="MODIFY",
+                        estimated_monthly_savings=potential_savings,
+                        confidence="medium",
+                        reasoning=(
+                            f'Domain "{name}" receives high query volume '
+                            f"({to_fixed(millions, 1)}M queries/month, costing "
+                            f"~${to_fixed(query_cost, 2)}/month). Consider using CloudFront "
+                            "distribution to cache content and reduce Route 53 query costs."
+                        ),
+                        auto_executable=False,
+                        current_configuration={
+                            "zoneName": name,
+                            "monthlyQueries": query_count,
+                            "queryCountMillions": float(to_fixed(millions, 2)),
+                            "estimatedMonthlyCost": float(to_fixed(query_cost, 2)),
+                        },
+                        recommended_configuration={
+                            "action": "Implement CloudFront distribution",
+                            "expectedQueryReduction": "40%",
+                            "expectedSavings": potential_savings,
+                        },
+                        tags={"zoneId": zone_id, "zoneName": name, "highTraffic": "true"},
                     )
+                )
 
-                # Recommend query logging for cost analysis if queries are moderate-high
-                if 10 < millions <= _HIGH_QUERY:
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=zone_id,
-                            resource_type="ROUTE53",
-                            action_type="MODIFY",
-                            # Potential 10% savings from optimization
-                            estimated_monthly_savings=query_cost * 0.1,
-                            confidence="low",
-                            reasoning=(
-                                f'Domain "{name}" has moderate query volume '
-                                f"({to_fixed(millions, 1)}M queries/month). Enable Route 53 "
-                                "query logging to CloudWatch to analyze query patterns and "
-                                "optimize DNS configuration."
-                            ),
-                            auto_executable=False,
-                            current_configuration={
-                                "zoneName": name,
-                                "monthlyQueries": query_count,
-                                "queryCountMillions": float(to_fixed(millions, 2)),
-                            },
-                            recommended_configuration={
-                                "action": "Enable query logging for analysis",
-                            },
-                            tags={"zoneId": zone_id, "zoneName": name},
-                        )
+            # Recommend query logging for cost analysis if queries are moderate-high
+            if 10 < millions <= _HIGH_QUERY:
+                recommendations.append(
+                    OptimizationRecommendation(
+                        resource_id=zone_id,
+                        resource_type="ROUTE53",
+                        action_type="MODIFY",
+                        # Potential 10% savings from optimization
+                        estimated_monthly_savings=query_cost * 0.1,
+                        confidence="low",
+                        reasoning=(
+                            f'Domain "{name}" has moderate query volume '
+                            f"({to_fixed(millions, 1)}M queries/month). Enable Route 53 "
+                            "query logging to CloudWatch to analyze query patterns and "
+                            "optimize DNS configuration."
+                        ),
+                        auto_executable=False,
+                        current_configuration={
+                            "zoneName": name,
+                            "monthlyQueries": query_count,
+                            "queryCountMillions": float(to_fixed(millions, 2)),
+                        },
+                        recommended_configuration={
+                            "action": "Enable query logging for analysis",
+                        },
+                        tags={"zoneId": zone_id, "zoneName": name},
                     )
-            except Exception:
-                logger.exception("Error analyzing query costs for zone %s", zone_id)
-    except Exception:
-        logger.exception("Query cost analysis failed")
+                )
+        except Exception:
+            logger.exception("Error analyzing query costs for zone %s", zone_id)
     return recommendations
 
 
 def _analyze_record_sets() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        for zone in _get_all_hosted_zones():
-            zone_id = zone.get("Id")
-            name = zone.get("Name")
-            if not zone_id or not name:
-                continue
-            try:
-                record_sets = _get_record_sets_for_zone(zone_id)
+    for zone in _get_all_hosted_zones():
+        zone_id = zone.get("Id")
+        name = zone.get("Name")
+        if not zone_id or not name:
+            continue
+        try:
+            record_sets = _get_record_sets_for_zone(zone_id)
 
-                # Track CNAME records that could potentially be Alias records
-                for cname in (r for r in record_sets if r.get("Type") == "CNAME"):
-                    records = cname.get("ResourceRecords")
-                    if not cname.get("Name") or not records:
-                        continue
-                    target = records[0].get("Value")
-                    # Check if CNAME points to AWS resources that support Alias records
-                    if target is None or not any(
-                        domain in target.lower() for domain in _AWS_SERVICE_DOMAINS
-                    ):
-                        continue
-                    # Alias records are free for AWS resources, CNAME records incur query
-                    # charges. Conservative estimate based on typical query volume.
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=f"{zone_id}/{cname['Name']}",
-                            resource_type="ROUTE53",
-                            action_type="MODIFY",
-                            estimated_monthly_savings=0.10,
-                            confidence="high",
-                            reasoning=(
-                                f'CNAME record "{cname["Name"]}" points to AWS service '
-                                f'"{target}". Convert to Alias record to eliminate query '
-                                "charges for this record."
-                            ),
-                            auto_executable=False,
-                            current_configuration={
-                                "zoneName": name,
-                                "recordName": cname["Name"],
-                                "recordType": "CNAME",
-                                "target": target,
-                            },
-                            recommended_configuration={
-                                "recordType": "A (Alias)",
-                                "action": "Convert CNAME to Alias record",
-                                "benefit": "No query charges for Alias records to AWS services",
-                            },
-                            tags={"zoneId": zone_id, "zoneName": name, "recordName": cname["Name"]},
-                        )
+            # Track CNAME records that could potentially be Alias records
+            for cname in (r for r in record_sets if r.get("Type") == "CNAME"):
+                records = cname.get("ResourceRecords")
+                if not cname.get("Name") or not records:
+                    continue
+                target = records[0].get("Value")
+                # Check if CNAME points to AWS resources that support Alias records
+                if target is None or not any(
+                    domain in target.lower() for domain in _AWS_SERVICE_DOMAINS
+                ):
+                    continue
+                # Alias records are free for AWS resources, CNAME records incur query
+                # charges. Conservative estimate based on typical query volume.
+                recommendations.append(
+                    OptimizationRecommendation(
+                        resource_id=f"{zone_id}/{cname['Name']}",
+                        resource_type="ROUTE53",
+                        action_type="MODIFY",
+                        estimated_monthly_savings=0.10,
+                        confidence="high",
+                        reasoning=(
+                            f'CNAME record "{cname["Name"]}" points to AWS service '
+                            f'"{target}". Convert to Alias record to eliminate query '
+                            "charges for this record."
+                        ),
+                        auto_executable=False,
+                        current_configuration={
+                            "zoneName": name,
+                            "recordName": cname["Name"],
+                            "recordType": "CNAME",
+                            "target": target,
+                        },
+                        recommended_configuration={
+                            "recordType": "A (Alias)",
+                            "action": "Convert CNAME to Alias record",
+                            "benefit": "No query charges for Alias records to AWS services",
+                        },
+                        tags={"zoneId": zone_id, "zoneName": name, "recordName": cname["Name"]},
                     )
+                )
 
-                # Check for excessively long TTLs (> 24 hours for non-NS/SOA records)
-                for record in record_sets:
-                    ttl = record.get("TTL")
-                    record_type = record.get("Type")
-                    if not ttl or ttl <= 86400 or record_type in ("NS", "SOA"):
-                        continue
-                    recommendations.append(
-                        OptimizationRecommendation(
-                            resource_id=f"{zone_id}/{js_str(record.get('Name', 'undefined'))}",
-                            resource_type="ROUTE53",
-                            action_type="MODIFY",
-                            # No direct cost savings, but operational improvement
-                            estimated_monthly_savings=0,
-                            confidence="low",
-                            reasoning=(
-                                f'Record "{record.get("Name", "undefined")}" '
-                                f"({record_type}) has a very long TTL ({js_str(ttl)} seconds / "
-                                f"{to_fixed(ttl / 3600, 1)} hours). This may delay DNS changes. "
-                                "Consider reducing to 3600-14400 seconds for better flexibility."
-                            ),
-                            auto_executable=False,
-                            current_configuration={
-                                "zoneName": name,
-                                "recordName": record.get("Name") or "",
-                                "recordType": record_type,
-                                "ttl": ttl,
-                            },
-                            recommended_configuration={
-                                "ttl": 3600,
-                                "action": "Reduce TTL for operational flexibility",
-                            },
-                            tags={
-                                "zoneId": zone_id,
-                                "zoneName": name,
-                                "recordName": record.get("Name") or "",
-                            },
-                        )
+            # Check for excessively long TTLs (> 24 hours for non-NS/SOA records)
+            for record in record_sets:
+                ttl = record.get("TTL")
+                record_type = record.get("Type")
+                if not ttl or ttl <= 86400 or record_type in ("NS", "SOA"):
+                    continue
+                recommendations.append(
+                    OptimizationRecommendation(
+                        resource_id=f"{zone_id}/{js_str(record.get('Name', 'undefined'))}",
+                        resource_type="ROUTE53",
+                        action_type="MODIFY",
+                        # No direct cost savings, but operational improvement
+                        estimated_monthly_savings=0,
+                        confidence="low",
+                        reasoning=(
+                            f'Record "{record.get("Name", "undefined")}" '
+                            f"({record_type}) has a very long TTL ({js_str(ttl)} seconds / "
+                            f"{to_fixed(ttl / 3600, 1)} hours). This may delay DNS changes. "
+                            "Consider reducing to 3600-14400 seconds for better flexibility."
+                        ),
+                        auto_executable=False,
+                        current_configuration={
+                            "zoneName": name,
+                            "recordName": record.get("Name") or "",
+                            "recordType": record_type,
+                            "ttl": ttl,
+                        },
+                        recommended_configuration={
+                            "ttl": 3600,
+                            "action": "Reduce TTL for operational flexibility",
+                        },
+                        tags={
+                            "zoneId": zone_id,
+                            "zoneName": name,
+                            "recordName": record.get("Name") or "",
+                        },
                     )
-            except Exception:
-                logger.exception("Error analyzing record sets for zone %s", zone_id)
-    except Exception:
-        logger.exception("Record set analysis failed")
+                )
+        except Exception:
+            logger.exception("Error analyzing record sets for zone %s", zone_id)
     return recommendations
 
 
@@ -536,20 +520,15 @@ def _get_all_hosted_zones() -> list[dict[str, Any]]:
 def _get_all_health_checks() -> list[dict[str, Any]]:
     health_checks: list[dict[str, Any]] = []
     marker: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"MaxItems": "100"}
-            if marker:
-                params["Marker"] = marker
-            response = route53_client.list_health_checks(**params)
-            health_checks.extend(response.get("HealthChecks") or [])
-            marker = response.get("NextMarker")
-            if not marker:
-                break
-    except Exception:
-        logger.exception("Error listing health checks")
-        # Return empty array if health checks can't be listed (permissions, etc.)
-        return []
+    while True:
+        params: dict[str, Any] = {"MaxItems": "100"}
+        if marker:
+            params["Marker"] = marker
+        response = route53_client.list_health_checks(**params)
+        health_checks.extend(response.get("HealthChecks") or [])
+        marker = response.get("NextMarker")
+        if not marker:
+            break
     return health_checks
 
 

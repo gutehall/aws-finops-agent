@@ -126,35 +126,26 @@ def _fetch_sqs_pricing(queue_type: Literal["standard", "fifo"], region: str) -> 
 def analyze_messaging_services() -> list[OptimizationRecommendation]:
     # SNS topic analysis is left out: the scan does not call SNS.
     logger.info("Starting SQS analysis...")
-    try:
-        recommendations = _analyze_sqs_queues()
-        logger.info(
-            "Generated %d messaging service optimization recommendations", len(recommendations)
-        )
-        return recommendations
-    except Exception:
-        logger.exception("Messaging services analysis failed")
-        return []
+    recommendations = _analyze_sqs_queues()
+    logger.info(
+        "Generated %d messaging service optimization recommendations", len(recommendations)
+    )
+    return recommendations
 
 
 def _analyze_sqs_queues() -> list[OptimizationRecommendation]:
     logger.info("Analyzing SQS queues...")
-    try:
-        queue_urls = _get_all_sqs_queues()
-        logger.info("Found %d SQS queues to analyze", len(queue_urls))
-        recommendations: list[OptimizationRecommendation] = []
-        for queue_url in queue_urls:
-            try:
-                recommendation = _analyze_sqs_queue(_get_sqs_queue_metrics(queue_url))
-                if recommendation:
-                    recommendations.append(recommendation)
-            except Exception:
-                logger.exception("Error analyzing SQS queue %s", queue_url)
-        return recommendations
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing and reports no findings.
-        logger.exception("SQS analysis failed")
-        return []
+    queue_urls = _get_all_sqs_queues()
+    logger.info("Found %d SQS queues to analyze", len(queue_urls))
+    recommendations: list[OptimizationRecommendation] = []
+    for queue_url in queue_urls:
+        try:
+            recommendation = _analyze_sqs_queue(_get_sqs_queue_metrics(queue_url))
+            if recommendation:
+                recommendations.append(recommendation)
+        except Exception:
+            logger.exception("Error analyzing SQS queue %s", queue_url)
+    return recommendations
 
 
 def _get_all_sqs_queues() -> list[str]:

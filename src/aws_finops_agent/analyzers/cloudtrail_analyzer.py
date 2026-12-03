@@ -19,53 +19,46 @@ cloudtrail_client = regional_client("cloudtrail")
 
 def analyze_cloudtrail() -> list[OptimizationRecommendation]:
     logger.info("Starting CloudTrail analysis...")
-    try:
-        trails = _get_all_cloudtrail_trails()
-        logger.info("Found %d CloudTrail trails", len(trails))
+    trails = _get_all_cloudtrail_trails()
+    logger.info("Found %d CloudTrail trails", len(trails))
 
-        details_list: list[dict[str, Any]] = []
-        for trail in trails:
-            trail_arn = trail.get("TrailARN")
-            if not trail_arn:
-                continue
-            try:
-                details = _get_trail_details(trail_arn)
-                if details:
-                    details_list.append(details)
-            except Exception:
-                logger.exception("Error analyzing CloudTrail trail %s", trail_arn)
+    details_list: list[dict[str, Any]] = []
+    for trail in trails:
+        trail_arn = trail.get("TrailARN")
+        if not trail_arn:
+            continue
+        try:
+            details = _get_trail_details(trail_arn)
+            if details:
+                details_list.append(details)
+        except Exception:
+            logger.exception("Error analyzing CloudTrail trail %s", trail_arn)
 
-        recommendations: list[OptimizationRecommendation] = []
-        multi_region_trails = [t for t in details_list if t.get("IsMultiRegionTrail")]
-        has_duplicate_trails = len(details_list) > 1 and len(multi_region_trails) >= 1
+    recommendations: list[OptimizationRecommendation] = []
+    multi_region_trails = [t for t in details_list if t.get("IsMultiRegionTrail")]
+    has_duplicate_trails = len(details_list) > 1 and len(multi_region_trails) >= 1
 
-        for details in details_list:
-            recommendations.extend(
-                _analyze_cloudtrail_trail(details, has_duplicate_trails=has_duplicate_trails)
-            )
+    for details in details_list:
+        recommendations.extend(
+            _analyze_cloudtrail_trail(details, has_duplicate_trails=has_duplicate_trails)
+        )
 
-        logger.info("Generated %d CloudTrail recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("CloudTrail analysis failed")
-        return []
+    logger.info("Generated %d CloudTrail recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_cloudtrail_trails() -> list[dict[str, Any]]:
     trails: list[dict[str, Any]] = []
     next_token: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {}
-            if next_token:
-                params["NextToken"] = next_token
-            response = cloudtrail_client.list_trails(**params)
-            trails.extend(response.get("Trails") or [])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-    except Exception:
-        logger.exception("Error listing CloudTrail trails")
+    while True:
+        params: dict[str, Any] = {}
+        if next_token:
+            params["NextToken"] = next_token
+        response = cloudtrail_client.list_trails(**params)
+        trails.extend(response.get("Trails") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
     return trails
 
 

@@ -62,28 +62,23 @@ def _get_lambda_pricing() -> dict[str, float]:
 
 def analyze_lambda_functions() -> list[OptimizationRecommendation]:
     logger.info("Starting Lambda functions analysis...")
-    try:
-        functions = _get_all_lambda_functions()
-        logger.info("Found %d Lambda functions to analyze", len(functions))
+    functions = _get_all_lambda_functions()
+    logger.info("Found %d Lambda functions to analyze", len(functions))
 
-        recommendations: list[OptimizationRecommendation] = []
-        for func in functions:
-            if not func.get("FunctionName"):
-                continue
-            try:
-                metrics = _get_lambda_metrics(func)
-                recommendation = _analyze_lambda_function(metrics)
-                if recommendation:
-                    recommendations.append(recommendation)
-            except Exception:
-                logger.exception("Error analyzing Lambda function %s", func.get("FunctionName"))
+    recommendations: list[OptimizationRecommendation] = []
+    for func in functions:
+        if not func.get("FunctionName"):
+            continue
+        try:
+            metrics = _get_lambda_metrics(func)
+            recommendation = _analyze_lambda_function(metrics)
+            if recommendation:
+                recommendations.append(recommendation)
+        except Exception:
+            logger.exception("Error analyzing Lambda function %s", func.get("FunctionName"))
 
-        logger.info("Generated %d Lambda optimization recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        # The TypeScript analyzer swallows a failed listing and reports no findings.
-        logger.exception("Lambda analysis failed")
-        return []
+    logger.info("Generated %d Lambda optimization recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_lambda_functions() -> list[dict[str, Any]]:
@@ -186,11 +181,31 @@ def _get_lambda_metric(
 
 
 def _analyze_lambda_function(metrics: LambdaFunctionMetrics) -> OptimizationRecommendation | None:
-    recommendations: list[OptimizationRecommendation] = []
-
     # Skip functions with exclusion tags
     if is_excluded(metrics.tags):
         return None
+
+    # Dead function detection first: removing it saves more than any resize.
+    if _is_dead_function(metrics):
+        return OptimizationRecommendation(
+            resource_id=metrics.function_name,
+            resource_type="LAMBDA",
+            current_configuration={
+                "memorySize": metrics.memory_size,
+                "timeout": metrics.timeout,
+                "monthlyCost": metrics.monthly_cost,
+            },
+            recommended_configuration={},
+            estimated_monthly_savings=metrics.monthly_cost,
+            confidence="HIGH",
+            action_type="TERMINATE",
+            reasoning=(
+                f"Function has had {js_str(metrics.invocation_count)} invocations in the "
+                "last 7 days. Consider removing if no longer needed."
+            ),
+            auto_executable=False,
+            tags=metrics.tags,
+        )
 
     # Memory optimization - if function consistently uses less memory
     if _should_optimize_memory(metrics):
@@ -200,90 +215,32 @@ def _analyze_lambda_function(metrics: LambdaFunctionMetrics) -> OptimizationReco
         savings = current_cost - new_cost
 
         if savings > 0.1:  # Only recommend if savings > $0.10/month
-            recommendations.append(
-                OptimizationRecommendation(
-                    resource_id=metrics.function_name,
-                    resource_type="LAMBDA",
-                    current_configuration={
-                        "memorySize": metrics.memory_size,
-                        "timeout": metrics.timeout,
-                        "monthlyCost": current_cost,
-                    },
-                    recommended_configuration={
-                        "memorySize": recommended_memory,
-                        "timeout": metrics.timeout,
-                    },
-                    estimated_monthly_savings=savings,
-                    confidence="HIGH" if metrics.average_duration > 0 else "LOW",
-                    action_type="OPTIMIZE_MEMORY",
-                    reasoning=(
-                        f"Function averages {to_fixed(metrics.average_duration, 0)}ms execution "
-                        f"time with {js_str(metrics.memory_size)}MB memory. Reducing to "
-                        f"{js_str(recommended_memory)}MB could maintain performance while "
-                        "reducing costs."
-                    ),
-                    auto_executable=False,
-                    tags=metrics.tags,
-                )
-            )
-
-    # Timeout optimization - if function never approaches timeout
-    if _should_optimize_timeout(metrics):
-        recommended_timeout = _get_recommended_timeout(metrics)
-        recommendations.append(
-            OptimizationRecommendation(
+            return OptimizationRecommendation(
                 resource_id=metrics.function_name,
                 resource_type="LAMBDA",
                 current_configuration={
                     "memorySize": metrics.memory_size,
                     "timeout": metrics.timeout,
-                    "monthlyCost": metrics.monthly_cost,
+                    "monthlyCost": current_cost,
                 },
                 recommended_configuration={
-                    "memorySize": metrics.memory_size,
-                    "timeout": recommended_timeout,
-                },
-                # Timeout doesn't directly affect cost but reduces blast radius
-                estimated_monthly_savings=0,
-                confidence="MEDIUM",
-                action_type="REDUCE_TIMEOUT",
-                reasoning=(
-                    f"Function averages {to_fixed(metrics.average_duration, 0)}ms but has "
-                    f"{js_str(metrics.timeout)}s timeout. Reducing timeout to "
-                    f"{js_str(recommended_timeout)}s improves reliability without affecting "
-                    "performance."
-                ),
-                auto_executable=False,
-                tags=metrics.tags,
-            )
-        )
-
-    # Dead function detection - hasn't been invoked recently
-    if _is_dead_function(metrics):
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=metrics.function_name,
-                resource_type="LAMBDA",
-                current_configuration={
-                    "memorySize": metrics.memory_size,
+                    "memorySize": recommended_memory,
                     "timeout": metrics.timeout,
-                    "monthlyCost": metrics.monthly_cost,
                 },
-                recommended_configuration={},
-                estimated_monthly_savings=metrics.monthly_cost,
-                confidence="HIGH",
-                action_type="TERMINATE",
+                estimated_monthly_savings=savings,
+                confidence="HIGH" if metrics.average_duration > 0 else "LOW",
+                action_type="OPTIMIZE_MEMORY",
                 reasoning=(
-                    f"Function has had {js_str(metrics.invocation_count)} invocations in the "
-                    "last 7 days. Consider removing if no longer needed."
+                    f"Function averages {to_fixed(metrics.average_duration, 0)}ms execution "
+                    f"time with {js_str(metrics.memory_size)}MB memory. Reducing to "
+                    f"{js_str(recommended_memory)}MB could maintain performance while "
+                    "reducing costs."
                 ),
                 auto_executable=False,
                 tags=metrics.tags,
             )
-        )
 
-    # Only the first finding is reported, as in the TypeScript analyzer.
-    return recommendations[0] if recommendations else None
+    return None
 
 
 def _should_optimize_memory(metrics: LambdaFunctionMetrics) -> bool:
@@ -320,19 +277,6 @@ def _calculate_cost_with_new_memory(metrics: LambdaFunctionMetrics, new_memory: 
     duration_rate = pricing["DURATION_COST_ARM"] if metrics.is_arm else pricing["DURATION_COST_X86"]
     duration_cost = gb_seconds * duration_rate
     return (request_cost + duration_cost) * (30 / 7)  # Extrapolate 7-day window to monthly
-
-
-def _should_optimize_timeout(metrics: LambdaFunctionMetrics) -> bool:
-    avg_duration_seconds = metrics.average_duration / 1000
-    timeout_buffer = metrics.timeout - avg_duration_seconds
-    # Recommend timeout optimization if timeout is more than 5x average duration
-    return timeout_buffer > avg_duration_seconds * 4 and metrics.timeout > 30
-
-
-def _get_recommended_timeout(metrics: LambdaFunctionMetrics) -> int:
-    avg_duration_seconds = metrics.average_duration / 1000
-    # Set timeout to 3x average duration, minimum 3 seconds, maximum 900 seconds
-    return max(3, min(900, math.ceil(avg_duration_seconds * 3)))
 
 
 def _is_dead_function(metrics: LambdaFunctionMetrics) -> bool:

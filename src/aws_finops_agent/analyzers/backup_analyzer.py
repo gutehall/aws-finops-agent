@@ -30,37 +30,33 @@ class BackupMetrics:
 
 def analyze_backup_services() -> list[OptimizationRecommendation]:
     logger.info("Starting AWS Backup analysis...")
-    try:
-        vaults = _get_all_backup_vaults()
-        logger.info("Found %d backup vaults", len(vaults))
+    vaults = _get_all_backup_vaults()
+    logger.info("Found %d backup vaults", len(vaults))
 
-        recommendations: list[OptimizationRecommendation] = []
-        points_by_vault: dict[str, list[dict[str, Any]]] = {}
-        for vault in vaults:
-            name = vault.get("BackupVaultName")
-            if not name:
-                continue
-            try:
-                recovery_points = _get_recovery_points(name)
-                points_by_vault[name] = recovery_points
-                metrics = _get_backup_metrics(name)
-                recommendations.extend(_analyze_backup_vault(vault, recovery_points, metrics))
-            except Exception:
-                logger.exception("Error analyzing backup vault %s", name)
-
+    recommendations: list[OptimizationRecommendation] = []
+    points_by_vault: dict[str, list[dict[str, Any]]] = {}
+    for vault in vaults:
+        name = vault.get("BackupVaultName")
+        if not name:
+            continue
         try:
-            for plan in _get_backup_plans():
-                rec = _analyze_backup_plan(plan, points_by_vault)
-                if rec:
-                    recommendations.append(rec)
+            recovery_points = _get_recovery_points(name)
+            points_by_vault[name] = recovery_points
+            metrics = _get_backup_metrics(name)
+            recommendations.extend(_analyze_backup_vault(vault, recovery_points, metrics))
         except Exception:
-            logger.exception("Error analyzing backup plans")
+            logger.exception("Error analyzing backup vault %s", name)
 
-        logger.info("Generated %d AWS Backup recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("AWS Backup analysis failed")
-        return []
+    for plan in _get_backup_plans():
+        try:
+            rec = _analyze_backup_plan(plan, points_by_vault)
+            if rec:
+                recommendations.append(rec)
+        except Exception:
+            logger.exception("Error analyzing backup plan %s", plan.get("BackupPlanId"))
+
+    logger.info("Generated %d AWS Backup recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_backup_vaults() -> list[dict[str, Any]]:

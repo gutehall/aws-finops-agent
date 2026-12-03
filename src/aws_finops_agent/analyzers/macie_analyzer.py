@@ -86,7 +86,7 @@ def analyze_macie() -> list[OptimizationRecommendation]:
             logger.info("Macie is not enabled or accessible in this account/region")
             return []
         logger.exception("Macie analysis failed")
-        return []
+        raise
 
 
 def _get_macie_session_status() -> MacieSessionStatus:
@@ -116,18 +116,15 @@ def _get_usage_totals() -> list[dict[str, Any]]:
 def _get_classification_jobs() -> list[dict[str, Any]]:
     jobs: list[dict[str, Any]] = []
     next_token: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"maxResults": 50}
-            if next_token:
-                params["nextToken"] = next_token
-            response = macie_client.list_classification_jobs(**params)
-            jobs.extend(response.get("items") or [])
-            next_token = response.get("nextToken")
-            if not next_token:
-                break
-    except Exception:
-        logger.exception("Error listing Macie classification jobs")
+    while True:
+        params: dict[str, Any] = {"maxResults": 50}
+        if next_token:
+            params["nextToken"] = next_token
+        response = macie_client.list_classification_jobs(**params)
+        jobs.extend(response.get("items") or [])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
     return jobs
 
 

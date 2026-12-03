@@ -301,9 +301,10 @@ def test_same_arguments_account_and_window_reuse_the_scan(aws):
     {"regions": ["eu-north-1"]},
     {"service": EC2},
     {"min_savings": 50},
+    {"concurrency": 1},
     "account",
 ])
-def test_a_changed_region_service_floor_or_account_misses_the_cache(aws, change):
+def test_a_changed_region_service_floor_concurrency_or_account_misses_the_cache(aws, change):
     state = tools.ScanState()
     _scan(state)
     if change == "account":

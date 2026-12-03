@@ -433,8 +433,12 @@ class AnalyzerRegistry:
         limit = max(1, concurrency if concurrency is not None else DEFAULT_CONCURRENCY)
         queue: list[ActiveService] = []
         seen: set[str] = set()
+        # Analyzer id -> the billed services it covers, highest spend first.
+        covered: dict[str, list[str]] = {}
         for service in sorted(self._filter_services(services), key=lambda s: -s.monthly_cost):
             analyzer_id = self._analyzer_id_for(service.service_name)
+            if analyzer_id is not None:
+                covered.setdefault(analyzer_id, []).append(service.service_name)
             if analyzer_id is None or analyzer_id in seen:
                 continue
             registered = self._loaded.get(analyzer_id)
@@ -450,7 +454,10 @@ class AnalyzerRegistry:
         def task(service: ActiveService) -> ServiceAnalysisResult:
             done = on_analyzer(service.service_name) if on_analyzer else None
             try:
-                return self.analyze_service(ctx, service)
+                result = self.analyze_service(ctx, service)
+                analyzer_id = self._analyzer_id_for(service.service_name)
+                names = covered.get(analyzer_id, []) if analyzer_id else []
+                return result.model_copy(update={"billed_services": names or [service.service_name]})
             finally:
                 if done is not None:
                     done()

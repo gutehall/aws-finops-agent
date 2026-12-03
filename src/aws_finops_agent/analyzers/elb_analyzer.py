@@ -104,10 +104,10 @@ def _analyze_load_balancer(lb: dict[str, Any]) -> list[OptimizationRecommendatio
     )
     monthly_base_cost = hourly_cost * 730
 
-    # Estimate LCU costs (simplified, rough estimate)
-    estimated_lcu_cost = (
-        (total_processed_bytes / (1024 * 1024 * 1024)) * ELB_PRICING["LCU_HOUR"] * 730 * 0.1
-    )
+    # Estimate LCU costs from processed bytes alone (one LCU covers about 1 GB per hour):
+    # the average GB per hour over the 7-day window, billed for a 730-hour month.
+    avg_gb_per_hour = (total_processed_bytes / (1024 * 1024 * 1024)) / (7 * 24)
+    estimated_lcu_cost = avg_gb_per_hour * ELB_PRICING["LCU_HOUR"] * 730
     estimated_monthly_cost = monthly_base_cost + estimated_lcu_cost
 
     # Check for load balancer with no healthy targets

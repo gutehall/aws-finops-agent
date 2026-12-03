@@ -1,8 +1,12 @@
 import logging
 
 from botocore.exceptions import ClientError
+from botocore.stub import Stubber
 
 from aws_finops_agent.analyzers.function_adapter import FunctionBasedAnalyzerAdapter, error_message
+from aws_finops_agent.analyzers.lambda_analyzer import analyze_lambda_functions
+from aws_finops_agent.aws.context import ScanContext
+from aws_finops_agent.aws.scan_scope import scan_scope
 from aws_finops_agent.models import OptimizationRecommendation
 
 
@@ -21,9 +25,11 @@ def test_splits_actions_into_right_sizing_and_waste():
         opt("modify", "MODIFY", confidence="LOW", reasoning=""),
         opt("gone", "TERMINATE", savings=3, confidence="MEDIUM", reasoning=""),
         opt("sched", "SCHEDULE", savings=float("nan")),
+        opt("timeout", "REDUCE_TIMEOUT", savings=0),
     ]
     out = FunctionBasedAnalyzerAdapter("RDS", lambda: recs).analyze()
-    assert (out.service_name, out.analyzed, out.resource_count) == ("RDS", True, 4)
+    # Dropped action types (SCHEDULE, REDUCE_TIMEOUT) are not counted as resources.
+    assert (out.service_name, out.analyzed, out.resource_count) == ("RDS", True, 3)
     assert out.total_monthly_cost == 0.0  # Function analyzers report savings, not total service spend
     assert [(r.resource_id, r.confidence, r.price_source) for r in out.recommendations] == [
         ("resize", "high", "price-list"), ("modify", "low", None),
@@ -39,6 +45,15 @@ def test_splits_actions_into_right_sizing_and_waste():
     assert waste.recommendation == "Consider terminating this resource"
 
 
+def test_scale_and_memory_actions_become_right_sizing():
+    recs = [opt("nodes", "SCALE", savings=1500), opt("fn", "OPTIMIZE_MEMORY", savings=2)]
+    out = FunctionBasedAnalyzerAdapter("Redshift", lambda: recs).analyze()
+    assert [(r.resource_id, r.estimated_monthly_savings) for r in out.recommendations] == [
+        ("nodes", 1500), ("fn", 2),
+    ]
+    assert out.resource_count == 2
+
+
 def test_a_failing_function_gives_a_failed_result_with_the_aws_message(caplog):
     def denied():
         raise ClientError(
@@ -52,6 +67,16 @@ def test_a_failing_function_gives_a_failed_result_with_the_aws_message(caplog):
     assert "Error analyzing RDS" in caplog.text
     assert adapter.detect_waste() == []
     assert adapter.get_right_sizing_recommendations() == []
+
+
+def test_a_function_analyzer_whose_listing_fails_is_not_reported_as_analyzed(aws_env):
+    ctx = ScanContext(region="eu-west-1")
+    with Stubber(ctx.regional_client("lambda")) as stub, scan_scope(ctx):
+        stub.add_client_error("list_functions", "AccessDenied", "User is not authorized")
+        out = FunctionBasedAnalyzerAdapter("Lambda", analyze_lambda_functions).analyze(ctx)
+        stub.assert_no_pending_responses()
+    assert (out.analyzed, out.error) == (False, "User is not authorized")
+    assert (out.recommendations, out.waste_detected) == ([], [])
 
 
 def test_error_message_falls_back_to_str():

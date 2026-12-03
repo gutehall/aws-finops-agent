@@ -39,42 +39,35 @@ class UsageStatistics:
 
 def analyze_guardduty() -> list[OptimizationRecommendation]:
     logger.info("Starting GuardDuty analysis...")
-    try:
-        recommendations: list[OptimizationRecommendation] = []
-        detector_ids = _get_all_detectors()
-        logger.info("Found %d GuardDuty detectors", len(detector_ids))
+    recommendations: list[OptimizationRecommendation] = []
+    detector_ids = _get_all_detectors()
+    logger.info("Found %d GuardDuty detectors", len(detector_ids))
 
-        for detector_id in detector_ids:
-            try:
-                details = _get_detector_details(detector_id)
-                usage = _get_usage_statistics(detector_id)
-                member_count = _get_member_count(detector_id)
-                recommendations.extend(_analyze_detector(detector_id, details, usage, member_count))
-            except Exception:
-                logger.exception("Error analyzing GuardDuty detector %s", detector_id)
+    for detector_id in detector_ids:
+        try:
+            details = _get_detector_details(detector_id)
+            usage = _get_usage_statistics(detector_id)
+            member_count = _get_member_count(detector_id)
+            recommendations.extend(_analyze_detector(detector_id, details, usage, member_count))
+        except Exception:
+            logger.exception("Error analyzing GuardDuty detector %s", detector_id)
 
-        logger.info("Generated %d GuardDuty recommendations", len(recommendations))
-        return recommendations
-    except Exception:
-        logger.exception("GuardDuty analysis failed")
-        return []
+    logger.info("Generated %d GuardDuty recommendations", len(recommendations))
+    return recommendations
 
 
 def _get_all_detectors() -> list[str]:
     detector_ids: list[str] = []
     next_token: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"MaxResults": 50}
-            if next_token:
-                params["NextToken"] = next_token
-            response = guardduty_client.list_detectors(**params)
-            detector_ids.extend(response.get("DetectorIds") or [])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-    except Exception:
-        logger.exception("Error listing GuardDuty detectors")
+    while True:
+        params: dict[str, Any] = {"MaxResults": 50}
+        if next_token:
+            params["NextToken"] = next_token
+        response = guardduty_client.list_detectors(**params)
+        detector_ids.extend(response.get("DetectorIds") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
     return detector_ids
 
 

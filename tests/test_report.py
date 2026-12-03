@@ -127,6 +127,27 @@ class TestBuildReport:
         rows = [(s.service_name, s.analyzer) for s in build_report(**make_input()).services]
         assert rows == [(EC2, "ran"), ("Amazon Kendra", "no analyzer")]
 
+    def test_matches_rows_on_billed_services_not_the_analyzer_name(self):
+        def billed(name):
+            return service(name, 10, True)
+
+        def ran(name, *covered):
+            return ServiceAnalysisResult(
+                service_name=name, analyzed=True, resource_count=0, total_monthly_cost=0,
+                recommendations=[], waste_detected=[], metrics=ServiceMetrics(), analysis_time=1,
+                billed_services=list(covered),
+            )
+
+        inventory = INVENTORY.model_copy(update={"services": [
+            billed("AWS Lambda"), billed("AWS Step Functions"), billed("Amazon EventBridge"),
+        ]})
+        results = [
+            ran("Lambda", "AWS Lambda"),
+            ran("Workflow", "AWS Step Functions", "Amazon EventBridge"),
+        ]
+        data = build_report(**make_input(inventory=inventory, results=results))
+        assert [s.analyzer for s in data.services] == ["ran", "ran", "ran"]
+
     def test_ranks_priority_by_monthly_savings(self):
         assert [priority_of(150), priority_of(20), priority_of(19.99)] == ["high", "medium", "low"]
 

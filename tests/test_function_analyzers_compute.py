@@ -128,10 +128,26 @@ def test_lambda_reports_an_oversized_fast_function_for_memory_reduction(ctx, stu
     )
 
 
-def test_lambda_swallows_a_failed_listing_like_the_typescript_analyzer(ctx, stubs):
-    stubs.error(ctx.regional_client("lambda"), "list_functions")
+def test_lambda_reports_an_uninvoked_function_with_a_long_timeout_as_terminate(ctx, stubs):
+    lam, cw = ctx.regional_client("lambda"), ctx.regional_client("cloudwatch")
+    stubs.ok(lam, "list_functions", {"Functions": [
+        {"FunctionName": "dead", "FunctionArn": "arn:dead", "MemorySize": 1024, "Timeout": 300},
+    ]})
+    for _ in range(6):  # no invocations, no duration, no errors, ...
+        datapoints(stubs, cw)
+    stubs.ok(lam, "get_function", {})
+
     with scan_scope(ctx):
-        assert analyze_lambda_functions() == []
+        [rec] = analyze_lambda_functions()
+
+    stubs.assert_done()
+    assert (rec.resource_id, rec.action_type, rec.confidence) == ("dead", "TERMINATE", "HIGH")
+
+
+def test_lambda_raises_when_functions_cannot_be_listed(ctx, stubs):
+    stubs.error(ctx.regional_client("lambda"), "list_functions")
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_lambda_functions()
 
 
 # ---------------------------------------------------------------- Fargate
@@ -312,11 +328,10 @@ def test_database_reports_low_cpu_aurora_and_idle_neptune(ctx, stubs):
     assert nep.price_source is None  # the registry marks embedded pricing
 
 
-def test_database_swallows_a_failed_listing_like_the_typescript_analyzer(ctx, stubs):
+def test_database_raises_when_clusters_cannot_be_listed(ctx, stubs):
     stubs.error(ctx.regional_client("rds"), "describe_db_clusters")
-    stubs.error(ctx.regional_client("neptune"), "describe_db_clusters")
-    with scan_scope(ctx):
-        assert analyze_database_services() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_database_services()
 
 
 # ---------------------------------------------------------------- Redshift

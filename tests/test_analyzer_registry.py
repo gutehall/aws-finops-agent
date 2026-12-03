@@ -290,8 +290,10 @@ class TestAnalyzeAllServices:
         services = [service(S3, 10), service(EFS, 5), service(EC2, 300), service(SQS, 40),
                     service(FSX, 50)]
         registry.register_analyzers_for_services([s.service_name for s in services])
-        registry.analyze_all_services(ctx, services, concurrency=1)
+        results = registry.analyze_all_services(ctx, services, concurrency=1)
         assert started == ["ec2", "storage", "messaging", "s3"]
+        # Each result names the billed services it covers; a shared analyzer covers both.
+        assert [r.billed_services for r in results] == [[EC2], [FSX, EFS], [SQS], [S3]]
 
     def test_never_has_more_than_concurrency_analyzers_in_flight(self, ctx):
         lock = threading.Lock()
