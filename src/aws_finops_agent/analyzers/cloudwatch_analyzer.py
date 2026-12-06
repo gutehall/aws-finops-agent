@@ -217,6 +217,7 @@ def _analyze_log_group(
             resource_type="CLOUDWATCH",
             action_type="MODIFY",
             estimated_monthly_savings=potential_savings,
+            evidence="share",
             confidence="MEDIUM",
             reasoning=(
                 f"CloudWatch Log Group has long retention ({js_str(retention)} days) and "
@@ -263,6 +264,7 @@ def _no_retention(
         resource_type="CLOUDWATCH",
         action_type="MODIFY",
         estimated_monthly_savings=estimated_monthly_cost * 0.5,  # Assume 50% with retention
+        evidence="share",
         confidence=confidence,
         reasoning=(
             f"CloudWatch Log Group has no retention policy and {to_fixed(stored_gb, 2)} GB "

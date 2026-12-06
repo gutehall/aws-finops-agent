@@ -317,6 +317,7 @@ class S3Analyzer:
                 waste_type="unused",
                 severity="medium",
                 estimated_monthly_cost=estimated_cost * 0.3,  # Estimate 30% is old versions
+                evidence="share",
                 price_source=standard_quote.source,
                 description="Versioning enabled without lifecycle policy to clean up old versions",
                 recommendation="Add lifecycle policy to expire old versions after 30-90 days",
@@ -340,6 +341,7 @@ class S3Analyzer:
                 current_configuration="S3 Standard",
                 recommended_configuration="S3 Intelligent-Tiering",
                 estimated_monthly_savings=potential_savings,
+                evidence="share",
                 price_source=combined_source(standard_quote, tier_quote),
                 confidence="medium",
                 reasoning=(
@@ -671,6 +673,7 @@ class S3Analyzer:
                         recommended_configuration="Review replication necessity",
                         # Assume 50% could be optimized
                         estimated_monthly_savings=estimated_replication_cost * 0.5,
+                        evidence="share",
                         price_source="legacy-table",
                         confidence="medium",
                         reasoning=(
@@ -703,6 +706,7 @@ class S3Analyzer:
                     ),
                     recommended_configuration="Optimize caching and access patterns",
                     estimated_monthly_savings=egress_cost * 0.2,  # Assume 20% reduction possible
+                    evidence="share",
                     price_source="legacy-table",
                     confidence="low",
                     reasoning=(

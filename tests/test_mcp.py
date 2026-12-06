@@ -89,7 +89,7 @@ def _results(region: str) -> list[ServiceAnalysisResult]:
             resource_id="i-1", resource_type="EC2 Instance", current_configuration="m5.xlarge",
             recommended_configuration="m5.large", estimated_monthly_savings=70,
             confidence="high", reasoning="CPU under 5% for 30 days", region=region,
-            tags={"team": "a"},
+            tags={"team": "a"}, price_source="price-list", evidence="priced",
         )],
         waste_detected=[WasteDetectionResult(
             resource_id="vol-1", resource_type="EBS Volume", waste_type="orphaned",
@@ -148,12 +148,16 @@ def test_scan_returns_a_short_finding_and_the_totals(aws):
     assert row["monthly_savings"] == 70
     assert row["service_name"] == EC2 and row["region"] == "eu-west-1"
     assert row["kind"] == "right-size" and row["confidence"] == "high"
+    assert row["evidence"] == "priced"
     waste = next(r for r in result["findings"] if r["resource_id"] == "vol-1")
     assert waste["waste_type"] == "orphaned" and waste["severity"] == "medium"
+    assert waste["evidence"] is None
     summary = result["summary"]
     assert summary["account_id"] == "123456789012"
     assert summary["savings"]["total"] == 82.5
     assert summary["savings"]["right_sizing"] == 70 and summary["savings"]["waste"] == 12.5
+    assert summary["savings"]["actionable"] == 70
+    assert summary["savings"]["by_evidence"]["ungraded"] == 12.5
     assert summary["window"] == {"start": "2026-11-03", "end": "2026-12-03", "days": 30}
     notes = result["notes"]
     assert notes["regions"] == ["eu-west-1"]

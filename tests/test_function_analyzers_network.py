@@ -9,6 +9,7 @@ from botocore.stub import ANY, Stubber
 from aws_finops_agent.analyzers import vpc_analyzer
 from aws_finops_agent.analyzers.apigateway_analyzer import analyze_api_gateways
 from aws_finops_agent.analyzers.backup_analyzer import analyze_backup_services
+from aws_finops_agent.analyzers.function_adapter import FunctionBasedAnalyzerAdapter
 from aws_finops_agent.analyzers.directconnect_analyzer import analyze_direct_connect
 from aws_finops_agent.analyzers.ecr_analyzer import analyze_ecr_repositories
 from aws_finops_agent.analyzers.elb_analyzer import analyze_load_balancers
@@ -26,6 +27,7 @@ from aws_finops_agent.analyzers.storage_analyzer import analyze_storage_services
 from aws_finops_agent.analyzers.workflow_analyzer import analyze_workflow_services
 from aws_finops_agent.aws.context import ScanContext
 from aws_finops_agent.aws.scan_scope import scan_scope
+from aws_finops_agent.services.analyzer_registry import BUILT_IN_ANALYZERS, assemble_findings
 from aws_finops_agent.services.aws_pricing_service import clear_price_cache
 
 pytestmark = pytest.mark.usefixtures("aws_env")
@@ -558,9 +560,15 @@ def test_ecr_reports_a_stale_repository(ctx, stubs):
         [rec] = analyze_ecr_repositories()
 
     stubs.assert_done()
+    # 2 GB at $0.10/GB, not a $1 floor.
     assert (rec.resource_id, rec.action_type, rec.estimated_monthly_savings) == (
-        "arn:aws:ecr:eu-west-1:1:repository/app", "TERMINATE", 1,
+        "arn:aws:ecr:eu-west-1:1:repository/app", "TERMINATE", pytest.approx(0.2),
     )
+    assert rec.evidence is None
+    # ECR prices from an embedded rate, so assembly grades the finding "rate".
+    adapted = FunctionBasedAnalyzerAdapter("ECR", lambda: [rec]).analyze()
+    [waste] = assemble_findings(adapted, BUILT_IN_ANALYZERS.analyzers["ecr"].pricing).waste_detected
+    assert (waste.price_source, waste.evidence) == ("legacy-table", "rate")
     assert rec.current_configuration == {
         "repositoryName": "app", "imageCount": 2, "lastImagePushedDaysAgo": 100,
         "oldestImagePushedDaysAgo": 200, "sizeGB": 2,
@@ -613,7 +621,9 @@ def test_backup_reports_old_recovery_points_and_no_recent_backup(ctx, stubs):
 
     stubs.assert_done()
     assert (old.resource_id, old.action_type) == ("vault", "MODIFY")
-    assert old.estimated_monthly_savings == pytest.approx(11 * 0.10 * 0.3)
+    # No size: $0.10 per old point, all of them.
+    assert old.estimated_monthly_savings == pytest.approx(11 * 0.10)
+    assert old.evidence == "rate"
     assert old.current_configuration == {"recoveryPointsCount": 11, "oldRecoveryPointsCount": 11}
     assert stale.current_configuration == {"lastBackupDays": 100}
     assert stale.confidence == "LOW"
@@ -656,7 +666,8 @@ def test_backup_flags_plan_rules_that_never_delete_recovery_points(ctx, stubs):
     stubs.assert_done()
     assert (rec.resource_id, rec.resource_type, rec.action_type) == ("forever", "BACKUP", "MODIFY")
     assert rec.confidence == "MEDIUM"
-    assert rec.estimated_monthly_savings == pytest.approx((30 * 0.05 + 0.10) * 0.3)
+    assert rec.estimated_monthly_savings == pytest.approx(30 * 0.05 + 0.10)
+    assert rec.evidence == "rate"
     assert rec.current_configuration == {
         "backupPlanName": "keep-all",
         "rulesWithoutDeleteAfter": ["daily", "weekly"],

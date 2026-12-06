@@ -442,6 +442,7 @@ class NatGatewayAnalyzer:
                                         }
                                     ),
                                     estimated_monthly_savings=monthly_savings,
+                                    evidence="share",
                                     confidence="medium",
                                     reasoning=(
                                         f"VPC Endpoints could save ~${to_fixed(monthly_savings, 2)}"

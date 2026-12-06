@@ -73,6 +73,7 @@ def _right_sizing(recs: list[OptimizationRecommendation]) -> list[RightSizingRec
             confidence=cast(Confidence, rec.confidence.lower() or "medium"),
             reasoning=rec.reasoning or "",
             price_source=rec.price_source,
+            evidence=rec.evidence,
         )
         for rec in recs
         if rec.action_type in RIGHT_SIZING_ACTIONS
@@ -91,6 +92,7 @@ def _waste(recs: list[OptimizationRecommendation]) -> list[WasteDetectionResult]
             recommendation=rec.reasoning or "Consider terminating this resource",
             auto_remediable=rec.auto_executable or False,
             price_source=rec.price_source,
+            evidence=rec.evidence,
         )
         for rec in recs
         if rec.action_type == "TERMINATE"

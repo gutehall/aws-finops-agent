@@ -107,7 +107,7 @@ VS Code uses the key `servers`, not `mcpServers`, and needs `type`:
 
 The other arguments match the CLI flags: `profile`, `days` (Cost Explorer window, default 30), `service` (one Cost Explorer service name), `min_savings` (leave out findings below this monthly amount), and `concurrency` (analyzers in flight, at most 32). `limit` caps the short list (default 40, at most 200). A tag policy in `finops-policy.json` in the server's working directory, or in the `FINOPS_*` environment variables, applies as in the CLI.
 
-Each short finding has `id`, `kind` (`waste`, `right-size` or `governance`), `priority`, `service_name`, `resource_id`, `resource_type`, `region`, `monthly_savings` and `commitment`, plus `waste_type` and `severity` for waste, `confidence` for right-size, and `missing_tags` for governance.
+Each short finding has `id`, `kind` (`waste`, `right-size` or `governance`), `priority`, `service_name`, `resource_id`, `resource_type`, `region`, `monthly_savings`, `evidence` (`priced`, `rate`, `share`, or `null` when ungraded) and `commitment`, plus `waste_type` and `severity` for waste, `confidence` for right-size, and `missing_tags` for governance.
 
 The scan is cached for the session. The same arguments, the same account (checked with `sts:GetCallerIdentity`) and the same Cost Explorer window return the cached scan, with `cached: true`. A different region, service, floor, concurrency, profile or account scans again. Progress goes to the editor as MCP progress notifications. A cancelled call stops at the next step, returns nothing, and is not cached.
 

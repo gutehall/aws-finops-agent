@@ -7,7 +7,7 @@ A local command-line tool that scans one AWS account and writes a self-contained
 - **Open source:** MIT licensed.
 
 ```bash
-pip install "aws-finops-agent==1.0.1"
+pip install "aws-finops-agent==2.0.0"
 aws-finops-agent --profile prod --out report.html --open
 ```
 
@@ -17,8 +17,8 @@ Needs Python 3.11 or newer. Releases are on [GitHub](https://github.com/gutehall
 
 ```bash
 pipx install aws-finops-agent                                          # isolated command
-pip install "aws-finops-agent==1.0.1"                                  # in a venv
-pip install "git+https://github.com/gutehall/aws-finops-agent@v1.0.1"  # from the tag, without PyPI
+pip install "aws-finops-agent==2.0.0"                                  # in a venv
+pip install "git+https://github.com/gutehall/aws-finops-agent@v2.0.0"  # from the tag, without PyPI
 ```
 
 ## Usage
@@ -43,6 +43,8 @@ aws-finops-agent --profile prod --service "Amazon Simple Storage Service" --no-l
 | `--version`, `--help` | | Print the version or the usage, then exit. |
 
 The report is a single HTML file with inline CSS and script, no external loads, and the Content Security Policy `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`. Every section shows with JavaScript off. It has a **Summary**, a filterable **Findings** view, and a **Spend** view listing every billed service and whether an analyzer ran.
+
+Each finding carries an evidence grade: **priced** (a measured quantity times a live Price List quote), **rate card** (a measured quantity times an embedded unit price), **assumed share** (an assumed fraction of a service or feature cost), or **ungraded**. The Summary headline is actionable savings, priced plus rate card. The line under it splits the full estimate into the four grades. In `--json`, `savings.total` is every waste and right-size finding, `savings.actionable` is the headline, and `savings.byEvidence` holds the four grades; each finding has `evidence`.
 
 ## Limitations
 

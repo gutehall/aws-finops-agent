@@ -288,6 +288,7 @@ def _analyze_sqs_queue(metrics: SqsQueueMetrics) -> OptimizationRecommendation |
             },
             # Estimated 30% savings from better polling
             estimated_monthly_savings=metrics.monthly_cost * 0.3,
+            evidence="share",
             price_source=metrics.price_source,
             confidence="MEDIUM",
             action_type="MODIFY",

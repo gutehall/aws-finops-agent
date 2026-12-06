@@ -215,6 +215,7 @@ def _analyze_documentdb_cluster(
                     action_type="MODIFY",
                     # Assume 30% savings from reducing retention
                     estimated_monthly_savings=backup_cost * 0.3,
+                    evidence="share",
                     confidence="MEDIUM",
                     reasoning=(
                         "DocumentDB cluster has long backup retention "

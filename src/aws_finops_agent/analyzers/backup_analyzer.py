@@ -173,8 +173,9 @@ def _analyze_backup_vault(
                 resource_id=name,
                 resource_type="BACKUP",
                 action_type="MODIFY",
-                # Assume 30% savings from cleanup
-                estimated_monthly_savings=estimated_monthly_cost * 0.3,
+                # The old points are the measured waste: bill them at the full storage rate.
+                estimated_monthly_savings=estimated_monthly_cost,
+                evidence="rate",
                 confidence="MEDIUM",
                 reasoning=(
                     f"Backup vault has {len(old_points)} recovery points older than 90 days. "
@@ -265,8 +266,9 @@ def _analyze_backup_plan(
         resource_id=plan_id,
         resource_type="BACKUP",
         action_type="MODIFY",
-        # Assume 30% savings once old recovery points expire, as for the vault check
-        estimated_monthly_savings=estimated_monthly_cost * 0.3,
+        # The stored points are the measured waste: bill them at the full storage rate.
+        estimated_monthly_savings=estimated_monthly_cost,
+        evidence="rate",
         confidence="MEDIUM",
         reasoning=(
             f"Backup plan {plan['BackupPlanName']} has rules that never delete recovery points "

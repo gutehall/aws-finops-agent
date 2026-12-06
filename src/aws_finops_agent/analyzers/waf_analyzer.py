@@ -206,6 +206,7 @@ def _analyze_web_acl(
                 resource_type="WAF",
                 action_type="MODIFY",
                 estimated_monthly_savings=potential_savings,
+                evidence="share",
                 confidence="LOW",
                 reasoning=(
                     f'WebACL "{name}" has {rule_count} rules (${js_str(rule_cost)}/month for '

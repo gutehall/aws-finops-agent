@@ -148,6 +148,7 @@ def _analyze_event_bridge_archive(archive: dict[str, Any]) -> OptimizationRecomm
         resource_type="EVENTBRIDGE",
         action_type="MODIFY",
         estimated_monthly_savings=monthly_cost * 0.5,  # Assume 50% with retention
+        evidence="share",
         confidence="MEDIUM",
         reasoning=(
             f"EventBridge archive has no retention and keeps events forever "

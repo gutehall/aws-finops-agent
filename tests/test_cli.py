@@ -139,7 +139,9 @@ def _data(**overrides):
         title="aws-finops-agent", account_id="123456789012", regions=["eu-west-1"],
         generated="2026-11-25T00:00:00.000Z", currency="USD", spend=1500,
         window={"start": "2026-10-26", "end": "2026-11-25", "days": 30},
-        savings={"total": 158, "waste": 8, "right_sizing": 150, "commitment": 60, "floor": 5},
+        savings={"total": 158, "waste": 8, "right_sizing": 150, "commitment": 60, "floor": 5,
+                 "actionable": 158,
+                 "by_evidence": {"priced": 158, "rate": 0, "share": 0, "ungraded": 0}},
         llm={"status": "skipped", "reason": "--no-llm", "line": "LLM: skipped (--no-llm)"},
         warnings=["x"], services=[], by_region=[], notes=[],
         findings=[_finding(1, name="web-1"), _finding(2, commitment=True), _finding(3),
@@ -167,7 +169,9 @@ class TestFormatSummary:
     def test_exact_lines(self):
         data = _data(
             currency="EUR", warnings=[],
-            savings={"total": 3, "waste": 3, "right_sizing": 0, "commitment": 0, "floor": 0},
+            savings={"total": 3, "waste": 3, "right_sizing": 0, "commitment": 0, "floor": 0,
+                     "actionable": 3,
+                     "by_evidence": {"priced": 0, "rate": 3, "share": 0, "ungraded": 0}},
             findings=[_finding(97, kind="waste", waste_type="orphaned", region=None,
                                current_configuration=None, recommended_configuration=None)],
         )

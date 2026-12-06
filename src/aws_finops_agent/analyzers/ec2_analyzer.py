@@ -692,6 +692,7 @@ class EC2Analyzer:
                 waste_type="oversized",
                 severity="medium",
                 estimated_monthly_cost=instance_cost * 0.5,
+                evidence="share",
                 price_source=instance_quote.source,
                 description=(
                     f"Instance is underutilized (avg CPU: {to_fixed(metrics.avg_cpu, 1)}%)"

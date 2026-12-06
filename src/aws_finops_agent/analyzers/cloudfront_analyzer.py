@@ -182,6 +182,7 @@ class CloudFrontAnalyzer:
                         estimated_monthly_savings=(
                             estimated_monthly_cost * ((50 - avg_cache_hit) / 100) * 0.5
                         ),
+                        evidence="share",
                         confidence="medium",
                         reasoning=(
                             f"Low cache hit rate ({to_fixed(avg_cache_hit, 1)}%). Each cache miss "
@@ -202,6 +203,7 @@ class CloudFrontAnalyzer:
                             "PriceClass_100 (US/Europe only) or PriceClass_200"
                         ),
                         estimated_monthly_savings=estimated_monthly_cost * 0.20,
+                        evidence="share",
                         confidence="low",
                         reasoning=(
                             "Distribution uses all edge locations but has modest volume "
@@ -239,6 +241,7 @@ class CloudFrontAnalyzer:
                         current_configuration="Compression disabled",
                         recommended_configuration="Enable automatic compression (Compress: true)",
                         estimated_monthly_savings=estimated_monthly_cost * 0.30,
+                        evidence="share",
                         confidence="low",
                         reasoning=(
                             "Compression is disabled. Enabling it typically reduces transferred "

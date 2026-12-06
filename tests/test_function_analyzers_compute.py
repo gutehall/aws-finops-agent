@@ -234,6 +234,7 @@ def test_eks_reports_an_idle_static_cluster(ctx, stubs):
     [idle] = by_action["TERMINATE"]
     assert idle.estimated_monthly_savings == pytest.approx(73 + 2 * node)
     assert idle.price_source == "legacy-table"
+    assert idle.evidence is None  # full measured price, not an assumed share
     assert idle.reasoning == (
         "EKS cluster has 2 nodes with very low utilization (CPU: 0.00%, Memory: 0.00%). "
         "Consider terminating if no longer needed."

@@ -36,11 +36,10 @@ def test_matching_tag_prints_its_changelog_section():
     assert f"\n## {tag}\n\n{result.stdout}" in changelog
 
 
-def test_current_version_is_1_0_1_with_its_section():
-    result = run("v1.0.1")
+def test_current_version_is_2_0_0_with_its_section():
+    result = run("v2.0.0")
     assert result.returncode == 0, result.stderr
-    assert result.stdout.startswith("### Fixed")
-    assert "### Breaking Changes" not in result.stdout
+    assert result.stdout.startswith("### Breaking Changes")
 
 
 def test_tag_not_vxyz_exits_non_zero():

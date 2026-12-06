@@ -293,6 +293,7 @@ def _analyze_health_checks() -> list[OptimizationRecommendation]:
                 resource_type="ROUTE53",
                 action_type="MODIFY",
                 estimated_monthly_savings=total_cost * 0.2,  # Assume 20% can be consolidated
+                evidence="share",
                 confidence="low",
                 reasoning=(
                     f"Account has {len(health_checks)} health checks, which may indicate "
@@ -345,6 +346,7 @@ def _analyze_query_costs() -> list[OptimizationRecommendation]:
                         resource_type="ROUTE53",
                         action_type="MODIFY",
                         estimated_monthly_savings=potential_savings,
+                        evidence="share",
                         confidence="medium",
                         reasoning=(
                             f'Domain "{name}" receives high query volume '
@@ -377,6 +379,7 @@ def _analyze_query_costs() -> list[OptimizationRecommendation]:
                         action_type="MODIFY",
                         # Potential 10% savings from optimization
                         estimated_monthly_savings=query_cost * 0.1,
+                        evidence="share",
                         confidence="low",
                         reasoning=(
                             f'Domain "{name}" has moderate query volume '

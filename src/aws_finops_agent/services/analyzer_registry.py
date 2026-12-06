@@ -487,13 +487,20 @@ def assemble_findings(
 
     A recommendation that saves nothing is omitted, and an embedded-pricing analyzer's priced
     findings are marked "legacy-table". Waste findings are kept as reported.
+
+    A finding without an evidence grade gets one from its price source: "price-list" is
+    "priced", "legacy-table" is "rate". An explicit grade (e.g. "share") is kept, and a
+    $0 finding gains none.
     """
     def source(finding: F, amount: float) -> F:
         # An unresolved price stays 0 and has no source.
         if amount <= 0:
             return finding.model_copy(update={"price_source": None})
         if pricing == "embedded" and finding.price_source is None:
-            return finding.model_copy(update={"price_source": "legacy-table"})
+            finding = finding.model_copy(update={"price_source": "legacy-table"})
+        if finding.evidence is None and finding.price_source is not None:
+            grade = "priced" if finding.price_source == "price-list" else "rate"
+            finding = finding.model_copy(update={"evidence": grade})
         return finding
 
     return result.model_copy(

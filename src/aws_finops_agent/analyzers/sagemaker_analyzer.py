@@ -241,6 +241,7 @@ class SageMakerAnalyzer:
                     waste_type="idle",
                     severity="high",
                     estimated_monthly_cost=cost * 0.15,  # EBS cost only when stopped
+                    evidence="share",
                     price_source=cost_quote.source,
                     description=(
                         f"Stopped notebook instance {instance_type} — EBS volume still "
@@ -295,6 +296,7 @@ class SageMakerAnalyzer:
                             f"{to_fixed(avg_mem, 1)}% avg)"
                         ),
                         estimated_monthly_savings=cost * 0.4,
+                        evidence="share",
                         price_source=cost_quote.source,
                         confidence="medium",
                         reasoning=(
@@ -389,6 +391,7 @@ class SageMakerAnalyzer:
                         f"Smaller instance type (CPU avg {to_fixed(avg_cpu, 1)}%)"
                     ),
                     estimated_monthly_savings=cost * 0.4,
+                    evidence="share",
                     price_source=cost_quote.source,
                     confidence="medium",
                     reasoning=(
@@ -409,6 +412,7 @@ class SageMakerAnalyzer:
                         "Enable Application Auto Scaling with min/max instance bounds"
                     ),
                     estimated_monthly_savings=cost * 0.25,
+                    evidence="share",
                     price_source=cost_quote.source,
                     confidence="medium",
                     reasoning=(

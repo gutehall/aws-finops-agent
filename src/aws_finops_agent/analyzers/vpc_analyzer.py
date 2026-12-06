@@ -168,6 +168,7 @@ def _analyze_vpc_data_transfer_costs() -> list[OptimizationRecommendation]:
                         ),
                     },
                     estimated_monthly_savings=inter_az_cost * 0.2,
+                    evidence="share",
                     confidence="MEDIUM",
                     action_type="MODIFY",
                     reasoning=(

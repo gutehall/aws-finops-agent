@@ -26,6 +26,7 @@ from aws_finops_agent.models import (
     ReportSavings,
     ReportWindow,
     RightSizingRecommendation,
+    SavingsByEvidence,
     ServiceAnalysisResult,
     ServiceRow,
 )
@@ -107,6 +108,7 @@ def build_report(
             "tags": f.tags,
             "region": f.region,
             "price_source": f.price_source,
+            "evidence": f.evidence,
             "monthly_savings": savings,
             "verdict": review.verdicts.get(fid),
         }
@@ -135,6 +137,12 @@ def build_report(
     waste = total(lambda f: f.kind == "waste")
     right_sizing = total(lambda f: f.kind == "right-size" and not f.commitment)
     commitment = total(lambda f: f.commitment)
+    # Graded like `waste + right_sizing`: every non-commitment, non-governance finding.
+    savings_findings = (f for f in findings if f.kind != "governance" and not f.commitment)
+    graded: dict[str, float] = {"priced": 0.0, "rate": 0.0, "share": 0.0, "ungraded": 0.0}
+    for finding in savings_findings:
+        graded[finding.evidence or "ungraded"] += finding.monthly_savings
+    by_evidence = SavingsByEvidence(**graded)
 
     # A result's service_name is its analyzer's name ("Lambda"), not the Cost Explorer name
     # ("AWS Lambda"); billed_services lists the Cost Explorer names the run covered.
@@ -184,6 +192,7 @@ def build_report(
         savings=ReportSavings(
             total=waste + right_sizing, waste=waste, right_sizing=right_sizing,
             commitment=commitment, floor=floor,
+            actionable=by_evidence.priced + by_evidence.rate, by_evidence=by_evidence,
         ),
         llm=ReportLLM(
             status=llm.status, provider=llm.provider, model=llm.model, reason=llm.reason,
@@ -253,17 +262,17 @@ def _iso(when: datetime) -> str:
 _FINDING_KEYS = {
     "right-size": [
         "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
-        "priceSource", "monthlySavings", "verdict", "environment", "kind", "commitment",
+        "priceSource", "evidence", "monthlySavings", "verdict", "environment", "kind", "commitment",
         "currentConfiguration", "recommendedConfiguration", "confidence", "reasoning",
     ],
     "waste": [
         "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
-        "priceSource", "monthlySavings", "verdict", "environment", "kind", "commitment",
+        "priceSource", "evidence", "monthlySavings", "verdict", "environment", "kind", "commitment",
         "wasteType", "severity", "reasoning",
     ],
     "governance": [
         "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags", "region",
-        "priceSource", "monthlySavings", "verdict", "environment", "kind", "commitment",
+        "priceSource", "evidence", "monthlySavings", "verdict", "environment", "kind", "commitment",
         "missingTags", "reasoning",
     ],
 }
@@ -337,6 +346,8 @@ _PRICE_SOURCE = {
     "legacy-table": "Published list figure (embedded table)",
 }
 
+_EVIDENCE = {"priced": "priced", "rate": "rate card", "share": "assumed share"}
+
 _VERDICT_LABEL = {"confirm": "confirm", "false_positive": "false positive", "unsure": "unsure"}
 
 
@@ -374,6 +385,9 @@ def _card(f: ReportFinding, currency: str) -> str:
         facts.append(f"<span>Confidence: <b>{esc(f.confidence)}</b></span>")
     if f.severity:
         facts.append(f"<span>Severity: <b>{esc(f.severity)}</b></span>")
+    if f.kind != "governance":
+        evidence = _EVIDENCE[f.evidence] if f.evidence else "ungraded"
+        facts.append(f"<span>Evidence: <b>{esc(evidence)}</b></span>")
     if f.price_source:
         source = _PRICE_SOURCE.get(f.price_source, f.price_source)
         facts.append(f"<span>Price source: <b>{esc(source)}</b></span>")
@@ -604,6 +618,14 @@ def render_html(data: ReportData) -> str:
         else ""
     )
     floor_line = f'<p class="muted small">{esc(floor.strip())}</p>' if floor else ""
+    graded = data.savings.by_evidence
+    evidence_line = (
+        '<p class="muted small evidence-split">'
+        f"Priced {esc(money(graded.priced, c))} · Rate card {esc(money(graded.rate, c))} · "
+        f"Assumed share {esc(money(graded.share, c))} · Ungraded {esc(money(graded.ungraded, c))}"
+        f" — {esc(money(data.savings.total, c))}/mo across all findings. The headline is priced"
+        " plus rate card.</p>"
+    )
     by_priority = {
         p: sum(1 for f in data.findings if f.priority == p) for p in ("high", "medium", "low")
     }
@@ -673,10 +695,11 @@ def render_html(data: ReportData) -> str:
     <h2 class="sr-only">Summary</h2>
     <section class="counts" aria-label="Totals">
       <div class="count"><div class="n">{esc(money(data.spend, c))}</div><div class="label">Spend in the last {days} days</div></div>
-      <div class="count savings"><div class="n">{esc(money(data.savings.total, c))}/mo</div><div class="label">Estimated monthly savings{commitment}</div></div>
+      <div class="count savings"><div class="n">{esc(money(data.savings.actionable, c))}/mo</div><div class="label">Actionable monthly savings{commitment}</div></div>
       <div class="count"><div class="n">{n_findings}</div><div class="label">Findings</div></div>
       <div class="count warnings"><div class="n">{len(data.warnings)}</div><div class="label">Warnings</div></div>
     </section>
+    {evidence_line}
     {floor_line}
     <div class="charts">
       <figure class="chart"><h3>Spend by service</h3>{_bars(service_rows, c)}</figure>

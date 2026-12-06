@@ -14,6 +14,10 @@ from pydantic import BaseModel, ConfigDict
 from pydantic.alias_generators import to_camel
 
 PriceSource = Literal["price-list", "legacy-table"]
+# How the savings dollar was derived: a measured quantity times a Price List quote
+# ("priced"), a measured quantity times an embedded unit price ("rate"), or an
+# assumed fraction of unidentified usage ("share"). None means ungraded.
+Evidence = Literal["priced", "rate", "share"]
 WasteType = Literal["orphaned", "idle", "oversized", "unused", "duplicate"]
 Severity = Literal["low", "medium", "high", "critical"]
 Confidence = Literal["low", "medium", "high"]
@@ -69,6 +73,8 @@ class OptimizationRecommendation(Model):
     tags: dict[str, str]
     # Where the price behind estimated_monthly_savings came from.
     price_source: PriceSource | None = None
+    # How the savings dollar was derived; see Evidence.
+    evidence: Evidence | None = None
 
 
 class ActiveService(Model):
@@ -105,6 +111,8 @@ class WasteDetectionResult(Model):
     region: str | None = None
     # Where the price behind the estimate came from.
     price_source: PriceSource | None = None
+    # How the savings dollar was derived; see Evidence.
+    evidence: Evidence | None = None
 
 
 class RightSizingRecommendation(Model):
@@ -123,6 +131,8 @@ class RightSizingRecommendation(Model):
     region: str | None = None
     # Where the price behind the estimate came from.
     price_source: PriceSource | None = None
+    # How the savings dollar was derived; see Evidence.
+    evidence: Evidence | None = None
     # A reservation or Savings Plan purchase; totalled apart from waste and right-sizing.
     commitment: bool | None = None
 
@@ -284,6 +294,8 @@ class ReportFinding(Model):
     tags: dict[str, str] | None = None
     region: str | None = None
     price_source: PriceSource | None = None
+    # How the savings dollar was derived; see Evidence.
+    evidence: Evidence | None = None
     monthly_savings: float
     current_configuration: str | None = None
     recommended_configuration: str | None = None
@@ -312,12 +324,25 @@ class ReportWindow(Model):
     days: int
 
 
+class SavingsByEvidence(Model):
+    """Waste plus right-size savings by evidence grade; the four sum to ReportSavings.total."""
+
+    priced: float
+    rate: float
+    share: float
+    ungraded: float
+
+
 class ReportSavings(Model):
+    # Every waste and right-size finding; commitments are totalled apart.
     total: float
     waste: float
     right_sizing: float
     commitment: float
     floor: float
+    # The headline: priced + rate. Assumed shares and ungraded findings stay out.
+    actionable: float
+    by_evidence: SavingsByEvidence
 
 
 class ReportLLM(Model):
