@@ -266,6 +266,7 @@ def _analyze_overall_config_costs(
                 resource_type="CONFIG",
                 action_type="MODIFY",
                 estimated_monthly_savings=potential_savings,
+                evidence="share",
                 confidence="LOW",
                 reasoning=(
                     f"You have {len(rules)} Config rules ({managed_rules} managed, "

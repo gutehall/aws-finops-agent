@@ -260,6 +260,7 @@ class ElastiCacheAnalyzer:
                             current_configuration=f"On-demand {node_type}",
                             recommended_configuration=f"1-year Reserved Node {node_type}",
                             estimated_monthly_savings=cost * 0.30,
+                            evidence="share",
                             price_source=cost_quote.source,
                             commitment=True,
                             confidence="medium",

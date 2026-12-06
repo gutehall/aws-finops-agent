@@ -182,6 +182,7 @@ def _analyze_usage(usage_totals: list[dict[str, Any]]) -> list[OptimizationRecom
                 resource_type="MACIE",
                 action_type="MODIFY",
                 estimated_monthly_savings=total_cost * 0.2,  # Assume 20% optimization potential
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
                     f"Macie estimated cost is ${to_fixed(total_cost, 2)}/month. Review scanning "
@@ -205,6 +206,7 @@ def _analyze_usage(usage_totals: list[dict[str, Any]]) -> list[OptimizationRecom
                 resource_type="MACIE",
                 action_type="MODIFY",
                 estimated_monthly_savings=sensitive_data_discovery_cost * 0.3,
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
                     "Macie Sensitive Data Discovery is costing "

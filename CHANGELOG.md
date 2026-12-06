@@ -1,5 +1,19 @@
 # Changelog
 
+## v2.0.0
+
+### Breaking Changes
+- Report schema (`--json` and HTML): `savings` gains `actionable` and `byEvidence` (`priced`, `rate`, `share`, `ungraded`), and each finding gains `evidence`. The HTML headline is now `savings.actionable` (priced + rate card) per month, not every finding. `savings.total` is unchanged: still every positive waste and right-size finding, and the four `byEvidence` buckets sum to it. Commitments stay in `savings.commitment`, outside `total` and `byEvidence`. Governance rows stay $0 and outside every bucket.
+
+### Added
+- Evidence grade on each finding: `priced` (measured quantity × live Price List quote), `rate` (measured quantity × embedded unit price), `share` (assumed fraction of unidentified usage), or none (ungraded). Findings without an explicit grade take one from their price source. Findings that assume a percent of a service or feature cost are marked `share` (CloudWatch, S3, EFS IA, NAT gateway, API Gateway cache, SageMaker, OpenSearch, ECS, ElastiCache reservations, EC2 underutilized, EKS bin-packing, Step Functions retention, WAF, VPC, Route 53, GuardDuty, Macie, Config, CloudFront, DocumentDB, messaging).
+- The Summary shows priced, rate card, assumed share and ungraded amounts under the headline. Each finding card shows its evidence. The MCP short finding row includes `evidence`.
+
+### Changed
+- Backup: old recovery points are billed at the full storage rate ($0.05/GB, or $0.10 per point without a size), graded `rate`. The extra × 0.3 is removed from the vault check and the plan lifecycle check.
+- ECR: savings are `size_gb × $0.10` on the stale-repository and old-image findings, with no $1 floor. The old-image (lifecycle policy) finding moves from $0.05/GB to $0.10/GB. Both are graded `rate`. When the repository size metric is missing, the stale-repository finding shows $0 and the old-image recommendation is left out, like any recommendation that saves nothing.
+- Model verdicts still label findings only; they never change dollars or totals. CloudWatch, Backup, ECR and EFS were not added to the Price List client; their unit rates stay embedded.
+
 ## v1.0.1
 
 ### Fixed

@@ -19,6 +19,7 @@ from aws_finops_agent.analyzers.cloudwatch_analyzer import analyze_cloudwatch
 from aws_finops_agent.analyzers.directconnect_analyzer import _get_smaller_port_size
 from aws_finops_agent.analyzers.ebs_analyzer import _volume_cost
 from aws_finops_agent.analyzers.ec2_analyzer import EC2Analyzer
+from aws_finops_agent.analyzers.function_adapter import FunctionBasedAnalyzerAdapter
 from aws_finops_agent.analyzers.elb_analyzer import analyze_load_balancers
 from aws_finops_agent.analyzers.fargate_analyzer import analyze_fargate_tasks
 from aws_finops_agent.analyzers.lambda_analyzer import analyze_lambda_functions
@@ -48,6 +49,7 @@ from aws_finops_agent.models import (
 from aws_finops_agent.report import build_report
 from aws_finops_agent.review import collect_findings
 from aws_finops_agent.service_mappings import SERVICE_MAPPINGS
+from aws_finops_agent.services.analyzer_registry import assemble_findings
 from aws_finops_agent.services.aws_pricing_service import AWSPricingService, clear_price_cache
 from aws_finops_agent.services.data_transfer_optimization_service import (
     DataTransferOptimizationService,
@@ -611,6 +613,13 @@ def test_cloudwatch_logs_storage_uses_storage_rate_not_ingestion_rate(env):
     # 100 GB * $0.03/GB-mo * 0.5 = $1.50 (previously inflated to $25.00 using $0.50 ingestion rate).
     assert rec.estimated_monthly_savings == pytest.approx(1.50)
     assert rec.confidence == "HIGH"
+    # Stored bytes are not the bytes a retention change deletes: the dollar is an assumed share.
+    assert rec.evidence == "share"
+    # The explicit grade survives assembly; an embedded-priced finding would otherwise be "rate".
+    [assembled] = assemble_findings(
+        FunctionBasedAnalyzerAdapter("CloudWatch", lambda: [rec]).analyze(), "embedded"
+    ).recommendations
+    assert (assembled.price_source, assembled.evidence) == ("legacy-table", "share")
 
 
 def test_ebs_gp3_accounts_for_baseline_and_excess_iops_throughput():

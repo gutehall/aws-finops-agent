@@ -212,6 +212,7 @@ class OpenSearchAnalyzer:
                         current_configuration=f"{instance_count}x {instance_type}",
                         recommended_configuration=f"{reduced_count}x {instance_type}",
                         estimated_monthly_savings=max(0, savings),
+                        evidence="share",
                         price_source=combined_source(cost_quote, reduced_quote),
                         confidence="medium",
                         reasoning=(
@@ -230,6 +231,7 @@ class OpenSearchAnalyzer:
                         current_configuration=instance_type,
                         recommended_configuration="Smaller instance in same family",
                         estimated_monthly_savings=cost * 0.4,
+                        evidence="share",
                         price_source=cost_quote.source,
                         confidence="medium",
                         reasoning=(
@@ -282,6 +284,7 @@ class OpenSearchAnalyzer:
                             f"1-year Reserved {instance_count}x {instance_type}"
                         ),
                         estimated_monthly_savings=cost * RESERVED_SAVINGS_PCT,
+                        evidence="share",
                         price_source=cost_quote.source,
                         commitment=True,
                         confidence="medium",

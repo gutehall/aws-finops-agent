@@ -208,6 +208,7 @@ def test_guardduty_reports_s3_protection_cost_and_fast_publishing(ctx, stubs):
 
     stubs.assert_done()
     assert s3.estimated_monthly_savings == pytest.approx(200.5 * 0.3)
+    assert s3.evidence == "share"
     assert s3.reasoning.startswith("GuardDuty S3 protection is costing $200.50/month.")
     assert s3.current_configuration == {"s3ProtectionEnabled": True, "s3LogsCost": 200.5}
     assert (frequency.estimated_monthly_savings, frequency.recommended_configuration) == (

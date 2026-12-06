@@ -1168,6 +1168,7 @@ def _generate_cluster_consolidation_recommendations(
                         ],
                     },
                     estimated_monthly_savings=total_savings,
+                    evidence="share",
                     price_source="legacy-table",  # includes the embedded EKS_CLUSTER_MONTHLY fee
                     confidence="MEDIUM",
                     action_type="MODIFY",

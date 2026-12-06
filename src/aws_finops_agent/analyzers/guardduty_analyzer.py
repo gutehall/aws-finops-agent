@@ -194,6 +194,7 @@ def _analyze_detector(
                 resource_type="GUARDDUTY",
                 action_type="MODIFY",
                 estimated_monthly_savings=usage.s3_logs_cost * 0.3,  # Assume 30% optimizable
+                evidence="share",
                 confidence="LOW",
                 reasoning=(
                     f"GuardDuty S3 protection is costing ${to_fixed(usage.s3_logs_cost, 2)}/month. "
@@ -218,6 +219,7 @@ def _analyze_detector(
                 resource_type="GUARDDUTY",
                 action_type="MODIFY",
                 estimated_monthly_savings=usage.kubernetes_cost * 0.2,
+                evidence="share",
                 confidence="LOW",
                 reasoning=(
                     "GuardDuty Kubernetes protection is costing "
@@ -242,6 +244,7 @@ def _analyze_detector(
                 resource_type="GUARDDUTY",
                 action_type="MODIFY",
                 estimated_monthly_savings=usage.malware_protection_cost * 0.2,
+                evidence="share",
                 confidence="LOW",
                 reasoning=(
                     "GuardDuty Malware Protection is costing "
@@ -266,6 +269,7 @@ def _analyze_detector(
                 resource_type="GUARDDUTY",
                 action_type="MODIFY",
                 estimated_monthly_savings=usage.total_cost * 0.1,  # Conservative 10%
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
                     f"GuardDuty total cost is ${to_fixed(usage.total_cost, 2)}/month. Review "

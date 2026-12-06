@@ -233,6 +233,7 @@ def _short(f: ReportFinding) -> dict[str, Any]:
         "resource_type": f.resource_type,
         "region": f.region,
         "monthly_savings": f.monthly_savings,
+        "evidence": f.evidence,
         "commitment": f.commitment,
     }
     if f.kind == "waste":

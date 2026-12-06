@@ -148,7 +148,7 @@ def _analyze_repository(
                     "action": "Delete repository or prune all images",
                     "targetRetentionDays": stale_days,
                 },
-                estimated_monthly_savings=max(size_gb * 0.10, 1),  # ~$0.10/GB-month ballpark
+                estimated_monthly_savings=size_gb * 0.10,  # ~$0.10/GB-month ballpark
                 confidence="MEDIUM",
                 action_type="TERMINATE",
                 reasoning=(
@@ -179,7 +179,7 @@ def _analyze_repository(
                         f"Expire images older than {stale_days} days or keep last N images per tag"
                     ),
                 },
-                estimated_monthly_savings=max(size_gb * 0.05, 1),
+                estimated_monthly_savings=size_gb * 0.10,  # ~$0.10/GB-month ballpark
                 confidence="MEDIUM",
                 action_type="MODIFY",
                 reasoning=(

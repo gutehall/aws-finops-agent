@@ -90,3 +90,16 @@ def test_stringify_prints_whole_floats_like_js():
     assert _stringify({"memory": 14.0, "ratio": 0.5, "note": None}) == (
         '{"memory":14,"ratio":0.5,"note":null}'
     )
+
+
+def test_keeps_the_evidence_grade_on_waste_and_right_sizing():
+    recs = [
+        opt("resize", "RESIZE", evidence="share"),
+        opt("gone", "TERMINATE", evidence="rate"),
+        opt("ungraded", "MODIFY"),
+    ]
+    out = FunctionBasedAnalyzerAdapter("RDS", lambda: recs).analyze()
+    assert [(r.resource_id, r.evidence) for r in out.recommendations] == [
+        ("resize", "share"), ("ungraded", None),
+    ]
+    assert [(w.resource_id, w.evidence) for w in out.waste_detected] == [("gone", "rate")]

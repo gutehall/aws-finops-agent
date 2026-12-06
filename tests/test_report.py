@@ -55,11 +55,12 @@ RESIZE = RightSizingRecommendation(
     resource_id="i-0abc", resource_type="EC2 Instance", current_configuration="m5.2xlarge",
     recommended_configuration="m5.large", estimated_monthly_savings=150, confidence="high",
     reasoning="CPU under 5% for 30 days", name="web-1", tags={"team": "payments", "Name": "web-1"},
-    region="eu-west-1", price_source="price-list",
+    region="eu-west-1", price_source="price-list", evidence="priced",
 )
 RESERVE = RESIZE.model_copy(update={
     "recommended_configuration": "m5.2xlarge RI (1yr, No Upfront)",
     "estimated_monthly_savings": 60, "commitment": True, "price_source": "legacy-table",
+    "evidence": "rate",
 })
 ORPHAN = WasteDetectionResult(
     resource_id="vol-1", resource_type="EBS Volume", waste_type="orphaned", severity="medium",
@@ -111,10 +112,34 @@ class TestBuildReport:
         plain = build_report(**make_input())
         assert labelled.savings.model_dump() == {
             "total": 158, "waste": 8, "right_sizing": 150, "commitment": 60, "floor": 0,
+            "actionable": 150,
+            # The commitment's "rate" grade is not in any bucket; the orphan is ungraded.
+            "by_evidence": {"priced": 150, "rate": 0, "share": 0, "ungraded": 8},
         }
         assert labelled.savings == plain.savings
         assert [f.id for f in labelled.findings] == [f.id for f in plain.findings]
         assert next(f for f in labelled.findings if f.id == fid).verdict == verdict
+
+    def test_splits_the_headline_by_evidence_grade(self):
+        graded = [
+            RESIZE.model_copy(update={"resource_id": "i-p", "estimated_monthly_savings": 40}),
+            RESIZE.model_copy(update={
+                "resource_id": "i-r", "estimated_monthly_savings": 30, "evidence": "rate",
+            }),
+            RESIZE.model_copy(update={
+                "resource_id": "i-s", "estimated_monthly_savings": 20, "evidence": "share",
+            }),
+            RESERVE,
+        ]
+        result = RESULTS[0].model_copy(update={"recommendations": graded})
+        savings = build_report(**make_input(results=[result])).savings
+        assert savings.actionable == 40 + 30
+        assert savings.by_evidence.model_dump() == {
+            "priced": 40, "rate": 30, "share": 20, "ungraded": 8,
+        }
+        buckets = savings.by_evidence
+        assert buckets.priced + buckets.rate + buckets.share + buckets.ungraded == savings.total
+        assert savings.commitment == 60
 
     def test_applies_the_savings_floor_to_the_findings_and_the_totals(self):
         data = build_report(**make_input(min_savings=10))
@@ -180,6 +205,15 @@ class TestRenderHtml:
         ) in page
         assert "<title>aws-finops-agent</title>" in page
         assert not re.search(r"<(link|img|iframe)\b|\bsrc=|url\(|@import|https?://", page)
+
+    def test_headline_is_actionable_savings_with_the_evidence_split_beneath(self, page):
+        assert re.search(
+            r'<div class="n">\$150\.00/mo</div><div class="label">Actionable monthly savings', page
+        )
+        for label in ("Priced $150.00", "Rate card $0.00", "Assumed share $0.00", "Ungraded $8.00"):
+            assert label in page
+        assert "Evidence: <b>priced</b>" in page
+        assert "Evidence: <b>ungraded</b>" in page
 
     def test_keeps_every_view_in_the_markup_unhidden_for_script_off_readers(self, page):
         for view in ("view-summary", "view-findings", "view-spend"):
@@ -276,10 +310,13 @@ class TestRenderJson:
             "title", "accountId", "profile", "regions", "generated", "window", "currency",
             "spend", "savings", "llm", "warnings", "services", "byRegion", "findings", "notes",
         ]
-        assert list(parsed["savings"]) == ["total", "waste", "rightSizing", "commitment", "floor"]
+        assert list(parsed["savings"]) == [
+            "total", "waste", "rightSizing", "commitment", "floor", "actionable", "byEvidence",
+        ]
+        assert list(parsed["savings"]["byEvidence"]) == ["priced", "rate", "share", "ungraded"]
         assert list(parsed["findings"][0]) == [
             "id", "priority", "serviceName", "resourceId", "resourceType", "name", "tags",
-            "region", "priceSource", "monthlySavings", "kind", "commitment",
+            "region", "priceSource", "evidence", "monthlySavings", "kind", "commitment",
             "currentConfiguration", "recommendedConfiguration", "confidence", "reasoning",
         ]
         waste = next(f for f in parsed["findings"] if f["kind"] == "waste")

@@ -405,18 +405,19 @@ class TestRunPool:
         assert run_pool([], 3, lambda n: n) == []
 
 
-def rec(resource_id, savings, price_source=None):
+def rec(resource_id, savings, price_source=None, evidence=None):
     return RightSizingRecommendation(
         resource_id=resource_id, resource_type="x", current_configuration="",
         recommended_configuration="", estimated_monthly_savings=savings, confidence="medium",
-        reasoning="", price_source=price_source,
+        reasoning="", price_source=price_source, evidence=evidence,
     )
 
 
-def waste(resource_id, cost):
+def waste(resource_id, cost, evidence=None):
     return WasteDetectionResult(
         resource_id=resource_id, resource_type="x", waste_type="idle", severity="low",
         estimated_monthly_cost=cost, description="", recommendation="", auto_remediable=False,
+        evidence=evidence,
     )
 
 
@@ -443,6 +444,39 @@ class TestAssembleFindings:
         )
         assert out.recommendations[0].price_source == "legacy-table"
         assert out.waste_detected[0].price_source == "legacy-table"
+
+    def test_grades_embedded_findings_as_rate(self):
+        out = assemble_findings(
+            result("svc", recommendations=[rec("r", 5)], waste_detected=[waste("w", 2)]),
+            "embedded",
+        )
+        assert out.recommendations[0].evidence == "rate"
+        assert out.waste_detected[0].evidence == "rate"
+
+    def test_grades_price_list_findings_as_priced(self):
+        out = assemble_findings(result("svc", recommendations=[rec("r", 5, "price-list")]))
+        assert out.recommendations[0].evidence == "priced"
+
+    def test_keeps_an_explicit_share_grade(self):
+        out = assemble_findings(
+            result(
+                "svc",
+                recommendations=[rec("r", 5, "price-list", evidence="share")],
+                waste_detected=[waste("w", 2, evidence="share")],
+            ),
+            "embedded",
+        )
+        assert out.recommendations[0].evidence == "share"
+        assert out.waste_detected[0].evidence == "share"
+
+    def test_a_zero_amount_gains_no_grade_and_no_source_leaves_it_ungraded(self):
+        out = assemble_findings(
+            result("svc", recommendations=[rec("r", 5)], waste_detected=[waste("w", 0)]),
+            "embedded",
+        )
+        assert out.waste_detected[0].evidence is None
+        out = assemble_findings(result("svc", recommendations=[rec("r", 5)]))
+        assert out.recommendations[0].evidence is None
 
     def test_is_applied_to_every_analyzer_result(self, ctx):
         catalog, _ = fake_catalog(

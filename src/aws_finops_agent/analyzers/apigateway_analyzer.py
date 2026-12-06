@@ -260,6 +260,7 @@ def _analyze_api_gateway(
                 recommended_configuration=cache,
                 estimated_monthly_savings=cache["estimatedSavings"],
                 price_source=cache.get("priceSource"),
+                evidence=cache.get("evidence"),
                 confidence="HIGH",
                 action_type=cache["action"],
                 reasoning=cache["reasoning"],
@@ -363,6 +364,7 @@ def _get_cache_optimization(
                 ),
                 "estimatedSavings": potential_savings - caching_cost,
                 "priceSource": combined_source(caching_quote, request_quote),
+                "evidence": "share",
                 "cacheEnabled": True,
                 "cacheSize": "0.5",
             }

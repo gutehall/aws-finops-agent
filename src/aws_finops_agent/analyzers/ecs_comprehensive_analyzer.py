@@ -852,6 +852,7 @@ class ECSComprehensiveAnalyzer:
                         f"maxCapacity: {running}, targetCPU: 70%"
                     ),
                     estimated_monthly_savings=service.monthly_cost * 0.3,
+                    evidence="share",
                     price_source=service.price_source,
                     confidence="medium",
                     reasoning=(
