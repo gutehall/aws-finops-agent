@@ -41,8 +41,8 @@ PricingType = Literal["restApiRequests", "httpApiRequests", "caching", "dataTran
 # Price List usage types for the dynamically priced types.
 _DYNAMIC_USAGE_TYPES: dict[str, str] = {
     "restApiRequests": "ApiGatewayRequest",
-    "httpApiRequests": "HttpApiRequest",
-    "caching": "ApiGatewayCacheUsage-0.5GB",
+    "httpApiRequests": "ApiGatewayHttpApi",
+    "caching": "ApiGatewayCacheUsage:0.5GB",
 }
 
 
@@ -78,6 +78,9 @@ def _get_api_gateway_pricing(pricing_type: PricingType, region: str) -> PriceQuo
             quote = get_pricing_service().quote_on_demand_price(
                 "AmazonApiGateway", _DYNAMIC_USAGE_TYPES[pricing_type], region
             )
+            if pricing_type == "caching":
+                # The service quotes hourly rates per month (730 h); callers want per hour.
+                quote = PriceQuote(quote.price / 730, quote.source)
             logger.info(
                 "Dynamic API Gateway pricing: %s in %s = $%s", pricing_type, region, quote.price
             )

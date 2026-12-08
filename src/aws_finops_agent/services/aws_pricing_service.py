@@ -305,6 +305,7 @@ _SERVICE_CODES: dict[str, str] = {
     "AmazonEC2": "AmazonEC2",
     "AmazonRDS": "AmazonRDS",
     "AmazonS3": "AmazonS3",
+    "AmazonSQS": "AWSQueueService",
     "AWSLambda": "AWSLambda",
 }
 
@@ -497,24 +498,35 @@ class AWSPricingService:
         """Raw $/hr from the Price List API (NOT multiplied by 730)."""
         region_name = self._get_region_name(region)
         is_arm = architecture == "arm64"
-        group_map = {
-            "vcpu": "ECS-Fargate-ARM-vCPU-Hours" if is_arm else "ECS-Fargate-vCPU-Hours",
-            "memory": "ECS-Fargate-ARM-Memory-Hours" if is_arm else "ECS-Fargate-Memory-Hours",
-        }
+        # Fargate rates carry no attribute naming them, only a usage type with a region
+        # prefix (`EU-Fargate-vCPU-Hours:perCPU`, `USE1-Fargate-ARM-GB-Hours`). Fetch the
+        # per-vCPU or per-GB products of the region (ECS on EC2, Windows, ARM, x86) and
+        # pick the one whose usage type ends in the wanted suffix.
+        if pricing_type == "vcpu":
+            attribute = _term_match("cputype", "perCPU")
+            suffix = "-Fargate-ARM-vCPU-Hours:perCPU" if is_arm else "-Fargate-vCPU-Hours:perCPU"
+        else:
+            attribute = _term_match("memorytype", "perGB")
+            suffix = "-Fargate-ARM-GB-Hours" if is_arm else "-Fargate-GB-Hours"
         response = self._pricing.get_products(
             ServiceCode="AmazonECS",
-            Filters=[
-                _term_match("group", group_map[pricing_type]),
-                _term_match("location", region_name),
-            ],
-            MaxResults=5,
+            Filters=[attribute, _term_match("location", region_name)],
+            MaxResults=20,
         )
-        price_list = response.get("PriceList") or []
-        if not price_list:
+        product = next(
+            (
+                item
+                for item in map(json.loads, response.get("PriceList") or [])
+                if ((item.get("product") or {}).get("attributes") or {})
+                .get("usagetype", "")
+                .endswith(suffix)
+            ),
+            None,
+        )
+        if product is None:
             raise PricingError(
                 f"No Fargate pricing found for {pricing_type} {architecture} in {region}"
             )
-        product = json.loads(price_list[0])
         terms = (product.get("terms") or {}).get("OnDemand")
         if not terms:
             raise PricingError("No OnDemand terms in Fargate pricing response")
@@ -551,6 +563,16 @@ class AWSPricingService:
             ServiceCode=aws_service_code, Filters=filters, MaxResults=10
         )
         price_list = response.get("PriceList") or []
+        if aws_service_code == "AmazonS3":
+            # Keep the stored-bytes rate: a class can also list a staging rate
+            # (`EU-TimedStorage-GDA-Staging`, priced like Standard) under the same volumeType.
+            price_list = [
+                item
+                for item in price_list
+                if ((json.loads(item).get("product") or {}).get("attributes") or {})
+                .get("usagetype", "")
+                .endswith("ByteHrs")
+            ]
         if not price_list:
             raise PricingError(f"No pricing data found for {instance_type} in {region}")
         price = self._parse_pricing_data(price_list[0], service_code)
@@ -606,9 +628,11 @@ class AWSPricingService:
                 _term_match("location", region_name),
             ]
         if service_code == "AmazonS3":
+            # S3's `storageClass` is a family ("General Purpose", "Archive"); `volumeType`
+            # names the class ("Standard", "Amazon Glacier").
             return [
                 _term_match("location", region_name),
-                _term_match("storageClass", instance_type),
+                _term_match("volumeType", instance_type),
                 _term_match("productFamily", "Storage"),
             ]
         if service_code == "AmazonEFS":
@@ -617,15 +641,24 @@ class AWSPricingService:
                 _term_match("storageClass", instance_type),
                 _term_match("productFamily", "Storage"),
             ]
-        if service_code == "AmazonSQS":
+        if service_code == "AWSQueueService":
             return [
                 _term_match("location", region_name),
                 _term_match("queueType", instance_type),
             ]
         if service_code == "AmazonApiGateway":
+            # Usage types carry a region prefix (`EU-ApiGatewayRequest`), so match on the
+            # operation, or on the cache size for `ApiGatewayCacheUsage:<size>GB`.
+            cache_prefix = "ApiGatewayCacheUsage:"
+            if instance_type.startswith(cache_prefix):
+                size = instance_type[len(cache_prefix):].removesuffix("GB")
+                return [
+                    _term_match("location", region_name),
+                    _term_match("cacheMemorySizeGb", size),
+                ]
             return [
                 _term_match("location", region_name),
-                _term_match("usagetype", instance_type),
+                _term_match("operation", instance_type),
             ]
         if service_code == "AWSLambda":
             return [
@@ -636,7 +669,9 @@ class AWSPricingService:
 
     @staticmethod
     def _parse_pricing_data(price_item: str, service_code: str) -> float:
-        """On-demand price of the first term and dimension; hourly rates scaled by 730 h."""
+        """On-demand price of the first term and its lowest tier (the dimension with the
+        smallest `beginRange`, e.g. S3's first 50 TB); hourly rates scaled by 730 h.
+        """
         try:
             product = json.loads(price_item)
             terms = (product.get("terms") or {}).get("OnDemand")
@@ -644,7 +679,10 @@ class AWSPricingService:
                 raise PricingError("No OnDemand terms found")
             term = terms[_first_key(terms)]
             price_dimensions = term["priceDimensions"]
-            dimension = price_dimensions[_first_key(price_dimensions)]
+            dimension = min(
+                price_dimensions.values(),
+                key=lambda dim: parse_float(dim.get("beginRange") or "0"),
+            )
             price_per_unit = parse_float(dimension["pricePerUnit"]["USD"])
             unit = (dimension.get("unit") or "").lower()
             if unit and (
