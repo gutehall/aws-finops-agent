@@ -7,7 +7,7 @@ A local command-line tool that scans one AWS account and writes a self-contained
 - **Open source:** MIT licensed.
 
 ```bash
-pip install "aws-finops-agent==2.0.1"
+pip install "aws-finops-agent==2.0.2"
 aws-finops-agent --profile prod --out report.html --open
 ```
 
@@ -17,8 +17,8 @@ Needs Python 3.11 or newer. Releases are on [GitHub](https://github.com/gutehall
 
 ```bash
 pipx install aws-finops-agent                                          # isolated command
-pip install "aws-finops-agent==2.0.1"                                  # in a venv
-pip install "git+https://github.com/gutehall/aws-finops-agent@v2.0.1"  # from the tag, without PyPI
+pip install "aws-finops-agent==2.0.2"                                  # in a venv
+pip install "git+https://github.com/gutehall/aws-finops-agent@v2.0.2"  # from the tag, without PyPI
 ```
 
 ## Usage

@@ -1,5 +1,18 @@
 # Changelog
 
+## v2.0.2
+
+### Added
+- Security Hub analyzer (regional). It flags an older version of a standard that is on next to a newer one (CIS 1.2.0 next to CIS 1.4.0). The savings count the active control findings that no other enabled standard shares, at $0.001 per check and one check per finding per day, graded `share`. It lists `Removed`, `Resigned`, `Deleted` or `AccountSuspended` member accounts at $0. Regions without Security Hub are skipped. The read-only policy gains `securityhub:DescribeHub`, `GetEnabledStandards`, `GetFindings` and `ListMembers`. (#17)
+- Bedrock: Cost Explorer names ending in `(Amazon Bedrock Edition)` (for example `Claude Sonnet 4.5 (Amazon Bedrock Edition)`) map to the Bedrock analyzer. Claude Sonnet 4.5 and Haiku 4.5 are priced, Sonnet 4.5 suggests Haiku 4.5, and inference-profile ids (`eu.anthropic.*`) are priced as their base model. (#16)
+
+### Fixed
+- `EC2 - Other` spend also runs the EBS analyzer, not only the NAT gateway analyzer. Each analyzer gives its own result, and EBS runs once when `Amazon Elastic Block Store` is also billed. (#16)
+- S3: CloudFront distributions are listed once per scan, not once per bucket. (#16)
+- S3: `AllRequests` is read with `FilterId=EntireBucket`. A bucket without request metrics no longer counts as idle, and gets no Standard-IA recommendation. (#16)
+- `REDUCE_TIMEOUT` findings that save money reach the report as right-sizing. (#17)
+- SQS: falling back to the embedded rate no longer logs a warning. (#17)
+
 ## v2.0.1
 
 ### Fixed
