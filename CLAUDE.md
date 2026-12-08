@@ -40,7 +40,7 @@ Run the CLI: `.venv/bin/aws-finops-agent --profile <p> --regions eu-west-1 --no-
 ## Analyzers
 
 - One module per analyzer in `src/aws_finops_agent/analyzers/`. The contract is in the docstring of `analyzers/__init__.py`: read it before adding or changing one.
-- Two kinds: **class** analyzers (implement the `ServiceAnalyzer` protocol; no-arg constructor that must not call AWS) and **function** analyzers (return `list[OptimizationRecommendation]`, wrapped by `FunctionBasedAnalyzerAdapter`: RESIZE/MODIFY/SCALE/OPTIMIZE_MEMORY become right-sizing, TERMINATE becomes waste, other actions are dropped). ECS is a special case wrapped by `EcsAnalyzer`.
+- Two kinds: **class** analyzers (implement the `ServiceAnalyzer` protocol; no-arg constructor that must not call AWS) and **function** analyzers (return `list[OptimizationRecommendation]`, wrapped by `FunctionBasedAnalyzerAdapter`: RESIZE/MODIFY/SCALE/OPTIMIZE_MEMORY/REDUCE_TIMEOUT become right-sizing, TERMINATE becomes waste, other actions are dropped). ECS is a special case wrapped by `EcsAnalyzer`.
 - Register a new analyzer in `BUILT_IN_ANALYZERS` in `services/analyzer_registry.py` (scope `regional` or `global`), and set `has_analyzer=True` on its `SERVICE_MAPPINGS` entry.
 - A billed service can run more than one analyzer through `AnalyzerCatalog.also` (`EC2 - Other` runs the NAT gateway and EBS analyzers); each analyzer gives its own result.
 - Analyzers raise on AWS errors. The registry turns the exception into a failed result that the CLI shows as a warning; the other analyzers continue.

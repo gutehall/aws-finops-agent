@@ -118,6 +118,7 @@ EXPECTED = {
     "cloudtrail": ("regional", True), "documentdb": ("regional", True),
     "bedrock": ("regional", True), "waf": ("regional", True), "config": ("regional", True),
     "guardduty": ("regional", True), "macie": ("regional", True),
+    "securityhub": ("regional", True),
     "codebuild": ("regional", True), "connect": ("regional", True),
     "workspaces": ("regional", True), "kms": ("regional", True), "inspector": ("regional", True),
     "timestream": ("regional", True), "xray": ("regional", True), "transfer": ("regional", True),
@@ -140,6 +141,7 @@ PORTED_FUNCTION_ANALYZERS = {
     "workflow", "msk", "mq", "ecr", "storage", "backup", "analytics", "cloudwatch",
     "cloudtrail", "guardduty", "macie", "config", "inspector", "kms", "waf", "xray", "bedrock",
     "codebuild", "connect", "workspaces", "transfer", "outposts", "amazonq", "support",
+    "securityhub",
 }
 
 

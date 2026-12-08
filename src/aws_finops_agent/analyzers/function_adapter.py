@@ -59,7 +59,14 @@ def _severity(confidence: str | None) -> Severity:
 
 
 # Action types that become right-sizing recommendations; TERMINATE becomes waste.
-RIGHT_SIZING_ACTIONS = ("RESIZE", "MODIFY", "SCALE", "OPTIMIZE_MEMORY")
+# REDUCE_TIMEOUT counts only when it saves something (a timeout alone costs nothing).
+RIGHT_SIZING_ACTIONS = ("RESIZE", "MODIFY", "SCALE", "OPTIMIZE_MEMORY", "REDUCE_TIMEOUT")
+
+
+def _is_right_sizing(rec: OptimizationRecommendation) -> bool:
+    if rec.action_type == "REDUCE_TIMEOUT":
+        return _amount(rec.estimated_monthly_savings) > 0
+    return rec.action_type in RIGHT_SIZING_ACTIONS
 
 
 def _right_sizing(recs: list[OptimizationRecommendation]) -> list[RightSizingRecommendation]:
@@ -76,7 +83,7 @@ def _right_sizing(recs: list[OptimizationRecommendation]) -> list[RightSizingRec
             evidence=rec.evidence,
         )
         for rec in recs
-        if rec.action_type in RIGHT_SIZING_ACTIONS
+        if _is_right_sizing(rec)
     ]
 
 
@@ -102,7 +109,8 @@ def _waste(recs: list[OptimizationRecommendation]) -> list[WasteDetectionResult]
 class FunctionBasedAnalyzerAdapter:
     """A ServiceAnalyzer around a function analyzer.
 
-    RESIZE, MODIFY, SCALE and OPTIMIZE_MEMORY actions become right-sizing recommendations,
+    RESIZE, MODIFY, SCALE, OPTIMIZE_MEMORY and REDUCE_TIMEOUT actions become right-sizing
+    recommendations (REDUCE_TIMEOUT only when it saves something),
     TERMINATE actions become waste findings; other action types are dropped and not counted.
     """
 

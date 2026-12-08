@@ -119,7 +119,8 @@ def _fetch_sqs_pricing(queue_type: Literal["standard", "fifo"], region: str) -> 
             )
             return quote
         except Exception as error:
-            logger.warning("Failed to fetch dynamic SQS pricing, using legacy: %s", error)
+            # The embedded SQS rate is the published list price: use it without a warning.
+            logger.info("No live SQS price, using the embedded rate: %s", error)
             return legacy_price(_legacy_sqs_price(queue_type))
     return legacy_price(_legacy_sqs_price(queue_type))
 

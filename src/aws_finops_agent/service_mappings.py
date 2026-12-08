@@ -74,6 +74,7 @@ SERVICE_MAPPINGS: tuple[ServiceMapping, ...] = (
     _m("AWS WAF", "WAF", "waf", "other", True),
     _m("AWS Config", "Config", "config", "other", True),
     _m("Amazon GuardDuty", "GuardDuty", "guardduty", "other", True),
+    _m("AWS Security Hub", "Security Hub", "securityhub", "other", True),
     _m("Amazon Macie", "Macie", "macie", "other", True),
     _m("AWS CodeBuild", "CodeBuild", "codebuild", "other", True),
     _m("Amazon Connect", "Connect", "connect", "other", True),

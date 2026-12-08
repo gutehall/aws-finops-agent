@@ -56,6 +56,7 @@ Environment variables override the file, field by field, when they are set and n
 
 - **`EC2 - Other`:** Cost Explorer bills EBS volumes and snapshots, NAT gateways, Elastic IPs and data transfer on this line. The NAT gateway and EBS analyzers both run for it, and the Spend row shows `ran` only when both did.
 - **Bedrock Marketplace models:** Cost Explorer names such as `Claude Sonnet 4.5 (Amazon Bedrock Edition)` are covered by the Bedrock analyzer. Inference profile ids (`eu.anthropic.claude-...`) are priced as their base model.
+- **Security Hub:** an older version of a standard enabled next to a newer one (CIS 1.2.0 next to CIS 3.0.0) is flagged for disabling. Its savings count the active control findings no other enabled standard shares, at one $0.001 security check per finding per day, so they are graded as an estimate. Member accounts that are `Removed`, `Resigned`, `Deleted` or `AccountSuspended` are listed for cleanup at $0. A region where Security Hub is not enabled is skipped.
 - **S3 Standard-IA:** this recommendation needs the bucket's request rate, from the CloudWatch `AllRequests` metric of a request-metrics configuration with the id `EntireBucket` (the id the S3 console gives a whole-bucket filter). Without it the rate is unknown and no Standard-IA recommendation is made.
 
 ## Local model review
