@@ -392,7 +392,7 @@ def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | No
             try:
                 pricing = get_pricing_service()
                 glacier_quote = pricing.quote_on_demand_price(
-                    "AmazonS3", "Glacier Flexible Retrieval", region
+                    "AmazonS3", "Amazon Glacier", region  # Glacier Flexible Retrieval
                 )
                 deep_quote = pricing.quote_on_demand_price(
                     "AmazonS3", "Glacier Deep Archive", region

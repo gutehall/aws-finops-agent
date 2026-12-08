@@ -217,10 +217,31 @@ class TestReserved:
 
 
 class TestFargate:
-    def test_live_rate_is_hourly(self):
+    def test_live_rate_is_hourly_and_picks_the_product_by_usage_type(self):
+        def fargate(usagetype: str, usd: str) -> str:
+            item = json.loads(product(usd))
+            item["product"] = {"attributes": {"usagetype": usagetype}}
+            return json.dumps(item)
+
         ctx = ScanContext(region="us-east-1")
         with Stubber(ctx.pricing()) as stub, scan_scope(ctx):
-            stub.add_response("get_products", {"PriceList": [product("0.04048")]})
+            stub.add_response(
+                "get_products",
+                {"PriceList": [
+                    fargate("USE1-ECS-EC2-vCPU-Hours", "0.01"),
+                    fargate("USE1-Fargate-Windows-vCPU-Hours:perCPU", "0.09"),
+                    fargate("USE1-Fargate-ARM-vCPU-Hours:perCPU", "0.03238"),
+                    fargate("USE1-Fargate-vCPU-Hours:perCPU", "0.04048"),
+                ]},
+                {
+                    "ServiceCode": "AmazonECS",
+                    "Filters": [
+                        {"Type": "TERM_MATCH", "Field": "cputype", "Value": "perCPU"},
+                        {"Type": "TERM_MATCH", "Field": "location", "Value": "US East (N. Virginia)"},
+                    ],
+                    "MaxResults": 20,
+                },
+            )
             assert AWSPricingService().quote_fargate_price("vcpu", "us-east-1") == PriceQuote(
                 0.04048, "price-list"
             )
@@ -244,3 +265,68 @@ def test_combined_source_is_legacy_when_any_input_is():
 
 def test_get_pricing_service_is_a_singleton():
     assert aws_pricing_service.get_pricing_service() is aws_pricing_service.get_pricing_service()
+
+
+def _filters(**fields: str) -> list[dict[str, str]]:
+    return [{"Type": "TERM_MATCH", "Field": f, "Value": v} for f, v in fields.items()]
+
+
+@pytest.mark.parametrize(
+    ("service_code", "instance_type", "expected"),
+    [
+        # Field names and values as the Price List API has them (checked against the
+        # eu-west-1 offer files).
+        ("AmazonS3", "Standard",
+         _filters(location="EU (Ireland)", volumeType="Standard", productFamily="Storage")),
+        ("AWSQueueService", "Standard",
+         _filters(location="EU (Ireland)", queueType="Standard")),
+        ("AmazonApiGateway", "ApiGatewayRequest",
+         _filters(location="EU (Ireland)", operation="ApiGatewayRequest")),
+        ("AmazonApiGateway", "ApiGatewayCacheUsage:0.5GB",
+         _filters(location="EU (Ireland)", cacheMemorySizeGb="0.5")),
+    ],
+)
+def test_pricing_filters_match_price_list_attributes(service_code, instance_type, expected):
+    ctx = ScanContext(region="eu-west-1")
+    with scan_scope(ctx):
+        service = AWSPricingService()
+    assert service._build_pricing_filters(service_code, instance_type, "eu-west-1") == expected
+
+
+def test_sqs_is_queried_under_its_price_list_service_code():
+    ctx = ScanContext(region="eu-west-1")
+    with Stubber(ctx.pricing()) as stub, scan_scope(ctx):
+        stub.add_response(
+            "get_products",
+            {"PriceList": [product("0.0000004")]},
+            {"ServiceCode": "AWSQueueService", "Filters": ANY, "MaxResults": 10},
+        )
+        AWSPricingService().quote_on_demand_price("AmazonSQS", "Standard", "eu-west-1")
+        stub.assert_no_pending_responses()
+
+
+def test_tiered_price_uses_the_first_tier():
+    tiers = {
+        "top": {"unit": "GB-Mo", "beginRange": "512000", "pricePerUnit": {"USD": "0.021"}},
+        "first": {"unit": "GB-Mo", "beginRange": "0", "pricePerUnit": {"USD": "0.023"}},
+        "mid": {"unit": "GB-Mo", "beginRange": "51200", "pricePerUnit": {"USD": "0.022"}},
+    }
+    item = json.dumps({"terms": {"OnDemand": {"t1": {"priceDimensions": tiers}}}})
+    assert AWSPricingService._parse_pricing_data(item, "AmazonS3") == 0.023
+
+
+def test_s3_ignores_a_staging_rate_listed_under_the_same_class():
+    def s3(usagetype: str, usd: str) -> str:
+        item = json.loads(product(usd))
+        item["product"] = {"attributes": {"usagetype": usagetype}}
+        return json.dumps(item)
+
+    ctx = ScanContext(region="eu-west-1")
+    with Stubber(ctx.pricing()) as stub, scan_scope(ctx):
+        stub.add_response("get_products", {"PriceList": [s3("EU-TimedStorage-GDA-Staging", "0.021")]})
+        stub.add_response("get_products", {"PriceList": [s3("EU-TimedStorage-GlacierByteHrs", "0.0036")]})
+        service = AWSPricingService()
+        with pytest.raises(PricingError):
+            service.quote_on_demand_price("AmazonS3", "Glacier Deep Archive", "eu-west-1")
+        glacier = service.quote_on_demand_price("AmazonS3", "Amazon Glacier", "eu-west-1")
+    assert glacier == PriceQuote(0.0036 * 730, "price-list")

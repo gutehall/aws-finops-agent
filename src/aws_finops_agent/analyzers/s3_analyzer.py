@@ -134,7 +134,7 @@ class S3Analyzer:
                     "standard": "Standard",
                     "standardIA": "Standard - Infrequent Access",
                     "glacierInstantRetrieval": "Glacier Instant Retrieval",
-                    "glacier": "Glacier Flexible Retrieval",
+                    "glacier": "Amazon Glacier",  # Glacier Flexible Retrieval
                     "glacierDeepArchive": "Glacier Deep Archive",
                 }
                 storage_type = storage_type_map.get(storage_class) or "Standard"

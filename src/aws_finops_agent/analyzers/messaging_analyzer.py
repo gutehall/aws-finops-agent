@@ -110,7 +110,8 @@ def _fetch_sqs_pricing(queue_type: Literal["standard", "fifo"], region: str) -> 
     dynamic_enabled = get_config("ENABLE_DYNAMIC_PRICING")
     if dynamic_enabled is not None and dynamic_enabled.lower() == "true":
         try:
-            instance_type = "SQS-FIFO-Request" if queue_type == "fifo" else "SQS-Standard-Request"
+            # The Price List `queueType` values.
+            instance_type = "FIFO (first-in, first-out)" if queue_type == "fifo" else "Standard"
             quote = get_pricing_service().quote_on_demand_price("AmazonSQS", instance_type, region)
             logger.info(
                 "Dynamic SQS pricing: %s in %s = $%s/request",
