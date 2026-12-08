@@ -1,5 +1,13 @@
 # Changelog
 
+## v2.0.1
+
+### Fixed
+- Live pricing: S3, SQS, API Gateway and Fargate lookups now get prices from the Price List API instead of falling back to embedded prices and logging a warning per resource. The filters now use the attributes the API has: S3 `volumeType` (Glacier Flexible Retrieval is `Amazon Glacier`), SQS service code `AWSQueueService` with its `queueType` values, API Gateway `operation` and `cacheMemorySizeGb`, and Fargate products picked by usage type. (#14)
+- Tiered prices use the lowest tier, not whichever tier is listed first (S3 Standard: $0.023/GB-month). (#14)
+- API Gateway cache: a live price is converted back to hourly before callers scale it to a month. (#14)
+- S3: only stored-bytes rates are used, so a class that lists only a staging rate (Glacier Deep Archive in eu-west-1) falls back to the embedded price. (#14)
+
 ## v2.0.0
 
 ### Breaking Changes
