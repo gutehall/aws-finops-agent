@@ -280,8 +280,12 @@ def _filters(**fields: str) -> list[dict[str, str]]:
          _filters(location="EU (Ireland)", volumeType="Standard", productFamily="Storage")),
         ("AWSQueueService", "Standard",
          _filters(location="EU (Ireland)", queueType="Standard")),
+        ("AWSQueueService", "FIFO (first-in, first-out)",
+         _filters(location="EU (Ireland)", queueType="FIFO (first-in, first-out)")),
         ("AmazonApiGateway", "ApiGatewayRequest",
          _filters(location="EU (Ireland)", operation="ApiGatewayRequest")),
+        ("AmazonApiGateway", "ApiGatewayHttpApi",
+         _filters(location="EU (Ireland)", operation="ApiGatewayHttpApi")),
         ("AmazonApiGateway", "ApiGatewayCacheUsage:0.5GB",
          _filters(location="EU (Ireland)", cacheMemorySizeGb="0.5")),
     ],
@@ -317,9 +321,11 @@ def test_tiered_price_uses_the_first_tier():
 
 def test_s3_ignores_a_staging_rate_listed_under_the_same_class():
     def s3(usagetype: str, usd: str) -> str:
-        item = json.loads(product(usd))
-        item["product"] = {"attributes": {"usagetype": usagetype}}
-        return json.dumps(item)
+        dimension = {"unit": "GB-Mo", "pricePerUnit": {"USD": usd}}
+        return json.dumps({
+            "product": {"attributes": {"usagetype": usagetype}},
+            "terms": {"OnDemand": {"t1": {"priceDimensions": {"d1": dimension}}}},
+        })
 
     ctx = ScanContext(region="eu-west-1")
     with Stubber(ctx.pricing()) as stub, scan_scope(ctx):
@@ -329,4 +335,4 @@ def test_s3_ignores_a_staging_rate_listed_under_the_same_class():
         with pytest.raises(PricingError):
             service.quote_on_demand_price("AmazonS3", "Glacier Deep Archive", "eu-west-1")
         glacier = service.quote_on_demand_price("AmazonS3", "Amazon Glacier", "eu-west-1")
-    assert glacier == PriceQuote(0.0036 * 730, "price-list")
+    assert glacier == PriceQuote(0.0036, "price-list")
