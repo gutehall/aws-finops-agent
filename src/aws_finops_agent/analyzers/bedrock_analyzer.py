@@ -42,6 +42,9 @@ class ModelPrice(TypedDict):
 
 # fmt: off
 MODEL_PRICING: dict[str, ModelPrice] = {
+    # Claude 4.5
+    'anthropic.claude-sonnet-4-5-20250929-v1:0': { 'inputPer1K': 0.003,  'outputPer1K': 0.015,  'batchDiscountPct': 0.50, 'cacheReadPer1K': 0.0003, 'cacheWritePer1K': 0.00375, 'tier': 'mid' },
+    'anthropic.claude-haiku-4-5-20251001-v1:0':  { 'inputPer1K': 0.001,  'outputPer1K': 0.005,  'batchDiscountPct': 0.50, 'cacheReadPer1K': 0.0001, 'cacheWritePer1K': 0.00125, 'tier': 'cheap' },
     # Claude 3 / 3.5
     'anthropic.claude-3-opus-20240229-v1:0':     { 'inputPer1K': 0.015,  'outputPer1K': 0.075,  'batchDiscountPct': 0.50, 'cacheReadPer1K': 0.0015, 'cacheWritePer1K': 0.01875, 'tier': 'expensive' },
     'anthropic.claude-3-sonnet-20240229-v1:0':   { 'inputPer1K': 0.003,  'outputPer1K': 0.015,  'batchDiscountPct': 0.50, 'cacheReadPer1K': 0.0003, 'cacheWritePer1K': 0.00375, 'tier': 'mid' },
@@ -69,6 +72,7 @@ MODEL_PRICING: dict[str, ModelPrice] = {
 
 # Cheaper alternatives for each expensive/mid model
 MODEL_ALTERNATIVES: dict[str, list[str]] = {
+    'anthropic.claude-sonnet-4-5-20250929-v1:0': ['anthropic.claude-haiku-4-5-20251001-v1:0'],
     'anthropic.claude-3-opus-20240229-v1:0':     ['anthropic.claude-3-5-sonnet-20241022-v2:0', 'anthropic.claude-3-haiku-20240307-v1:0'],
     'anthropic.claude-v2:1':                     ['anthropic.claude-3-5-haiku-20241022-v1:0', 'anthropic.claude-3-haiku-20240307-v1:0'],
     'anthropic.claude-3-sonnet-20240229-v1:0':   ['anthropic.claude-3-5-haiku-20241022-v1:0', 'anthropic.claude-3-haiku-20240307-v1:0'],
@@ -78,6 +82,22 @@ MODEL_ALTERNATIVES: dict[str, list[str]] = {
     'meta.llama3-70b-instruct-v1:0':             ['meta.llama3-1-8b-instruct-v1:0'],
 }
 # fmt: on
+
+# Inference profile ids put a geography before the model id (`eu.anthropic.claude-...`).
+INFERENCE_PROFILE_PREFIXES = ("global.", "us.", "eu.", "apac.", "jp.", "au.", "ca.", "us-gov.")
+
+
+def _base_model_id(model_id: str) -> str:
+    """The model id without an inference-profile geography prefix."""
+    for prefix in INFERENCE_PROFILE_PREFIXES:
+        if model_id.startswith(prefix):
+            return model_id[len(prefix):]
+    return model_id
+
+
+def _model_price(model_id: str) -> ModelPrice | None:
+    """The base model's on-demand price; an inference profile is priced as its model."""
+    return MODEL_PRICING.get(_base_model_id(model_id))
 
 # Only flag batch opportunity when monthly invocations exceed this threshold
 BATCH_MIN_INVOCATIONS = 1000
@@ -113,7 +133,7 @@ def analyze_bedrock() -> list[OptimizationRecommendation]:
 
     for model_id in active_models:
         metrics = _get_per_model_metrics(model_id)
-        pricing = MODEL_PRICING.get(model_id)
+        pricing = _model_price(model_id)
 
         monthly_cost = (
             ((metrics.input_tokens / 1000) * pricing["inputPer1K"])
@@ -255,7 +275,7 @@ def _make_model_efficiency_recommendation(
     if not pricing or pricing["tier"] == "cheap":
         return None
 
-    alternatives = MODEL_ALTERNATIVES.get(model_id)
+    alternatives = MODEL_ALTERNATIVES.get(_base_model_id(model_id))
     if not alternatives:
         return None
 
@@ -312,7 +332,7 @@ def _make_batch_inference_recommendation(
     if batch_jobs_already_exist:
         return None  # already using batch
 
-    pricing = MODEL_PRICING.get(model_id)
+    pricing = _model_price(model_id)
     batch_discount = pricing["batchDiscountPct"] if pricing else 0.5
     savings = monthly_cost * batch_discount
 
@@ -419,7 +439,7 @@ def _make_cross_region_recommendation(
 
     expensive_models = [
         m for m in active_models
-        if (price := MODEL_PRICING.get(m)) is not None and price["tier"] == "expensive"
+        if (price := _model_price(m)) is not None and price["tier"] == "expensive"
     ]
     if len(expensive_models) == 0:
         return None

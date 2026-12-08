@@ -66,6 +66,9 @@ DATA_TRANSFER_THRESHOLDS = {
 }
 
 _GB = 1024 * 1024 * 1024
+# AllRequests is published only for a request-metrics configuration and needs its FilterId.
+# "EntireBucket" is the id the S3 console gives a whole-bucket configuration.
+_REQUEST_METRICS_FILTER_ID = "EntireBucket"
 _DEST_BUCKET_ARN = re.compile(r"arn:aws:s3:::([^:]+)")
 
 
@@ -73,7 +76,8 @@ _DEST_BUCKET_ARN = re.compile(r"arn:aws:s3:::([^:]+)")
 class _BucketMetrics:
     bucket_size_bytes: float = 0
     number_of_objects: float = 0
-    requests_per_day: float = 0
+    # None: no request metrics for the bucket, so its access rate is unknown.
+    requests_per_day: float | None = None
 
 
 @dataclass
@@ -119,6 +123,8 @@ class S3Analyzer:
         self.version = "1.0.0"
         self.enabled = True
         self.priority = 3
+        # (distribution id, origin domain names), listed once per run; see _distributions.
+        self._distribution_origins: list[tuple[str, list[str]]] | None = None
 
     def _get_s3_storage_pricing(self, storage_class: str, region: str) -> PriceQuote:
         """S3 storage pricing with dynamic pricing support."""
@@ -155,6 +161,7 @@ class S3Analyzer:
     def analyze(self, ctx: ScanContext | None = None) -> ServiceAnalysisResult:
         logger.info("Analyzing S3 buckets...")
         start = time.monotonic()
+        self._distribution_origins = None
 
         buckets = self._get_all_buckets()
         logger.info("Found %d S3 buckets", len(buckets))
@@ -193,6 +200,7 @@ class S3Analyzer:
         )
 
     def detect_waste(self) -> list[WasteDetectionResult]:
+        self._distribution_origins = None
         results: list[WasteDetectionResult] = []
         for bucket in self._get_all_buckets():
             name = bucket.get("Name")
@@ -209,6 +217,7 @@ class S3Analyzer:
         return results
 
     def get_right_sizing_recommendations(self) -> list[RightSizingRecommendation]:
+        self._distribution_origins = None
         recommendations: list[RightSizingRecommendation] = []
         for bucket in self._get_all_buckets():
             name = bucket.get("Name")
@@ -351,8 +360,11 @@ class S3Analyzer:
                 ),
                 metrics={"sizeGB": size_gb, "numberOfObjects": metrics.number_of_objects},
             )
-        # Recommend Standard-IA for infrequently accessed data
-        elif metrics.requests_per_day < 10 and size_gb > 5:
+        # Recommend Standard-IA for infrequently accessed data: only on a measured low rate.
+        elif (
+            metrics.requests_per_day is not None and metrics.requests_per_day < 10
+            and size_gb > 5
+        ):
             tier_quote = self._get_s3_storage_pricing("standardIA", bucket_region)
             standard_ia_price = tier_quote.price
             savings_per_gb = standard_price - standard_ia_price
@@ -431,7 +443,10 @@ class S3Analyzer:
             requests_response = cw.get_metric_statistics(
                 Namespace="AWS/S3",
                 MetricName="AllRequests",
-                Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
+                Dimensions=[
+                    {"Name": "BucketName", "Value": bucket_name},
+                    {"Name": "FilterId", "Value": _REQUEST_METRICS_FILTER_ID},
+                ],
                 StartTime=start_time,
                 EndTime=end_time,
                 Period=86400,
@@ -440,7 +455,7 @@ class S3Analyzer:
             requests_datapoints = requests_response.get("Datapoints") or []
             total_requests = sum(dp.get("Sum") or 0 for dp in requests_datapoints)
             requests_per_day = (
-                total_requests / len(requests_datapoints) if requests_datapoints else 0
+                total_requests / len(requests_datapoints) if requests_datapoints else None
             )
 
             return _BucketMetrics(bucket_size_bytes, number_of_objects, requests_per_day)
@@ -504,10 +519,15 @@ class S3Analyzer:
             )
             return _TransferMetrics()
 
-    def _check_cloudfront_usage(self, bucket_name: str) -> _CloudFrontUsage:
-        """Check if bucket is used as a CloudFront origin."""
+    def _distributions(self) -> list[tuple[str, list[str]]]:
+        """Every distribution's id and origin domain names, listed once per run.
+
+        A failed listing is logged once and read as no distributions.
+        """
+        if self._distribution_origins is not None:
+            return self._distribution_origins
+        origins: list[tuple[str, list[str]]] = []
         try:
-            distributions: list[str] = []
             marker: str | None = None
             while True:
                 params: dict[str, Any] = {"MaxItems": "100"}
@@ -516,22 +536,29 @@ class S3Analyzer:
                 response = cloudfront_client.list_distributions(**params)
                 dist_list = response.get("DistributionList") or {}
                 for dist in dist_list.get("Items") or []:
-                    # Check if any origin matches this bucket
-                    for origin in (dist.get("Origins") or {}).get("Items") or []:
-                        domain_name = origin.get("DomainName") or ""
-                        # Match bucket name in S3 origin domain
-                        if bucket_name in domain_name:
-                            distributions.append(dist.get("Id") or "")
-                            break
+                    domains = [
+                        origin.get("DomainName") or ""
+                        for origin in (dist.get("Origins") or {}).get("Items") or []
+                    ]
+                    origins.append((dist.get("Id") or "", domains))
                 marker = dist_list.get("NextMarker")
                 if not marker:
                     break
-            return _CloudFrontUsage(len(distributions) > 0, distributions)
         except Exception as error:
-            logger.warning(
-                "Could not check CloudFront usage for bucket %s: %r", bucket_name, error
-            )
-            return _CloudFrontUsage()
+            logger.warning("Could not list CloudFront distributions: %r", error)
+            origins = []
+        self._distribution_origins = origins
+        return origins
+
+    def _check_cloudfront_usage(self, bucket_name: str) -> _CloudFrontUsage:
+        """Check if bucket is used as a CloudFront origin."""
+        # Match bucket name in S3 origin domain
+        distributions = [
+            dist_id
+            for dist_id, domains in self._distributions()
+            if any(bucket_name in domain for domain in domains)
+        ]
+        return _CloudFrontUsage(len(distributions) > 0, distributions)
 
     def _check_replication_config(
         self, bucket_name: str, source_region: str | None = None

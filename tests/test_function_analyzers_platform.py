@@ -437,6 +437,35 @@ def test_bedrock_prices_an_expensive_model_and_suggests_all_four_changes(ctx, st
     assert cross_region.current_configuration == {"activeModels": [opus], "crossRegionProfiles": 0}
 
 
+def test_bedrock_prices_a_claude_4_5_inference_profile_as_its_model(ctx, stubs):
+    cw, bedrock = ctx.regional_client("cloudwatch"), ctx.regional_client("bedrock")
+    sonnet = "eu.anthropic.claude-sonnet-4-5-20250929-v1:0"
+    stubs.ok(cw, "list_metrics", {"Metrics": [
+        {"Namespace": "AWS/Bedrock", "Dimensions": [{"Name": "ModelId", "Value": sonnet}]},
+    ]}, {"Namespace": "AWS/Bedrock", "MetricName": "Invocations"})
+    stubs.ok(bedrock, "list_model_invocation_jobs", {"invocationJobSummaries": []}, {"maxResults": 1})
+    stubs.ok(bedrock, "list_inference_profiles",
+             {"inferenceProfileSummaries": [{"inferenceProfileId": sonnet}]}, {"maxResults": 50})
+    sums(stubs, cw, 20_000_000)  # InputTokens
+    sums(stubs, cw, 2_000_000)  # OutputTokens
+    sums(stubs, cw, 5000)  # Invocations
+    sums(stubs, cw)  # CacheReadInputTokenCount
+    sums(stubs, cw)  # CacheWriteInputTokenCount
+    sums(stubs, cw)  # InvocationLatency
+
+    with scan_scope(ctx):
+        efficiency, batch, cache = analyze_bedrock()
+
+    stubs.assert_done()
+    # $60 input + $30 output on Sonnet 4.5; Haiku 4.5 would cost $20 + $10.
+    assert efficiency.estimated_monthly_savings == pytest.approx(90 - 30)
+    assert efficiency.recommended_configuration["alternativeModels"] == [
+        "anthropic.claude-haiku-4-5-20251001-v1:0"
+    ]
+    assert batch.estimated_monthly_savings == pytest.approx(45)
+    assert cache.estimated_monthly_savings == pytest.approx(6000 * (0.003 - 0.0003))
+
+
 # ---------------------------------------------------------------- CodeBuild
 
 

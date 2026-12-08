@@ -86,7 +86,10 @@ def fake_catalog(analyze=None, scopes=None):
             return FakeAnalyzer(id, lambda: analyze(id))
 
         analyzers[id] = AnalyzerEntry(scope=scopes.get(id, entry.scope), load=load)
-    return AnalyzerCatalog(analyzers=analyzers, services=BUILT_IN_ANALYZERS.services), loads
+    catalog = AnalyzerCatalog(
+        analyzers=analyzers, services=BUILT_IN_ANALYZERS.services, also=BUILT_IN_ANALYZERS.also
+    )
+    return catalog, loads
 
 
 @pytest.fixture
@@ -295,6 +298,19 @@ class TestAnalyzeAllServices:
         # Each result names the billed services it covers; a shared analyzer covers both.
         assert [r.billed_services for r in results] == [[EC2], [FSX, EFS], [SQS], [S3]]
 
+    def test_ec2_other_runs_the_nat_and_ebs_analyzers(self, ctx):
+        catalog, loads = fake_catalog()
+        registry = AnalyzerRegistry(catalog=catalog)
+        services = [service("EC2 - Other", 100), service("Amazon Elastic Block Store", 5)]
+        registry.register_analyzers_for_services([s.service_name for s in services])
+        assert loads == ["natgateway", "ebs"]
+        results = registry.analyze_all_services(ctx, services)
+        # One result per analyzer; EBS runs once although both billed names map to it.
+        assert [(r.service_name, r.billed_services) for r in results] == [
+            ("natgateway", ["EC2 - Other"]),
+            ("ebs", ["EC2 - Other", "Amazon Elastic Block Store"]),
+        ]
+
     def test_never_has_more_than_concurrency_analyzers_in_flight(self, ctx):
         lock = threading.Lock()
         state = {"in_flight": 0, "peak": 0}
@@ -494,6 +510,7 @@ class TestCostExplorerServiceNames:
         [
             "EC2 - Other", "Amazon Elastic Load Balancing", "AmazonCloudWatch",
             "Amazon EC2 Container Registry (ECR)",
+            "Claude Sonnet 4.5 (Amazon Bedrock Edition)",
         ],
     )
     def test_maps_the_name_to_an_analyzer(self, name):
@@ -501,3 +518,4 @@ class TestCostExplorerServiceNames:
         mapping = get_service_mapping(name)
         assert mapping is not None
         assert mapping.friendly_name in BUILT_IN_ANALYZERS.services
+        assert mapping.cost_explorer_name == name

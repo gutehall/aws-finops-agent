@@ -93,19 +93,29 @@ SERVICE_MAPPINGS: tuple[ServiceMapping, ...] = (
 )
 
 
+# Cost Explorer bills Bedrock Marketplace models under their own names, e.g.
+# "Claude Sonnet 4.5 (Amazon Bedrock Edition)". The Bedrock analyzer covers them.
+BEDROCK_EDITION_SUFFIX = " (Amazon Bedrock Edition)"
+
+
 def get_service_mapping(cost_explorer_name: str) -> ServiceMapping | None:
-    """The mapping for an exact Cost Explorer service name, or None."""
-    return next((m for m in SERVICE_MAPPINGS if m.cost_explorer_name == cost_explorer_name), None)
+    """The mapping for a Cost Explorer service name, or None.
+
+    An exact name match, or the Bedrock mapping for a "... (Amazon Bedrock Edition)" name.
+    """
+    mapping = next(
+        (m for m in SERVICE_MAPPINGS if m.cost_explorer_name == cost_explorer_name), None
+    )
+    if mapping is None and cost_explorer_name.endswith(BEDROCK_EDITION_SUFFIX):
+        bedrock = get_service_mapping("Amazon Bedrock")
+        if bedrock is not None:
+            return bedrock.model_copy(update={"cost_explorer_name": cost_explorer_name})
+    return mapping
 
 
 def has_analyzer_for_service(service_name: str) -> bool:
     """Whether an analyzer covers the service, by Cost Explorer or friendly name."""
-    mapping = next(
-        (
-            m
-            for m in SERVICE_MAPPINGS
-            if m.cost_explorer_name == service_name or m.friendly_name == service_name
-        ),
-        None,
+    mapping = get_service_mapping(service_name) or next(
+        (m for m in SERVICE_MAPPINGS if m.friendly_name == service_name), None
     )
     return mapping.has_analyzer if mapping else False
