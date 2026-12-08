@@ -13,7 +13,7 @@ import logging
 import time
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from aws_finops_agent.analyzers.function_adapter import error_message
@@ -69,6 +69,9 @@ class AnalyzerCatalog:
     analyzers: Mapping[str, AnalyzerEntry]
     # SERVICE_MAPPINGS friendly_name -> analyzer id.
     services: Mapping[str, str]
+    # Friendly name -> further analyzer ids that also run for it. "EC2 - Other" bills NAT
+    # gateways and EBS volumes, so both analyzers run for it.
+    also: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -258,6 +261,7 @@ BUILT_IN_ANALYZERS = AnalyzerCatalog(
         "Amazon Q": "amazonq",
         "Support": "support",
     },
+    also={"Network Routing": ("ebs",)},
 )
 
 
@@ -329,8 +333,7 @@ class AnalyzerRegistry:
         """
         ids: dict[str, None] = {}
         for name in service_names:
-            analyzer_id = self._analyzer_id_for(name)
-            if analyzer_id:
+            for analyzer_id in self._analyzer_ids_for(name):
                 ids[analyzer_id] = None
 
         for analyzer_id in ids:
@@ -374,13 +377,25 @@ class AnalyzerRegistry:
         return list(self._loaded.values())
 
     def _analyzer_id_for(self, cost_explorer_name: str) -> str | None:
+        """The service's main analyzer id (the first of _analyzer_ids_for)."""
+        ids = self._analyzer_ids_for(cost_explorer_name)
+        return ids[0] if ids else None
+
+    def _analyzer_ids_for(self, cost_explorer_name: str) -> tuple[str, ...]:
+        """Every analyzer id that runs for a billed service: its main one, then `also`."""
         mapping = get_service_mapping(cost_explorer_name)
         if mapping is None or not mapping.has_analyzer:
-            return None
-        return self._catalog.services.get(mapping.friendly_name)
+            return ()
+        main = self._catalog.services.get(mapping.friendly_name)
+        if main is None:
+            return ()
+        return (main, *self._catalog.also.get(mapping.friendly_name, ()))
 
-    def analyze_service(self, ctx: ScanContext, service: ActiveService) -> ServiceAnalysisResult:
-        """Analyze one service in the context's active region."""
+    def analyze_service(
+        self, ctx: ScanContext, service: ActiveService, analyzer_id: str | None = None
+    ) -> ServiceAnalysisResult:
+        """Analyze one service in the context's active region with its main analyzer, or
+        with `analyzer_id`, one of its other analyzers."""
 
         def failed(error: str, analysis_time: float = 0) -> ServiceAnalysisResult:
             return ServiceAnalysisResult(
@@ -395,9 +410,10 @@ class AnalyzerRegistry:
                 error=error,
             )
 
-        registered = self.get_analyzer(service.service_name)
-        if registered is None:
+        if analyzer_id is None:
             analyzer_id = self._analyzer_id_for(service.service_name)
+        registered = self._loaded.get(analyzer_id) if analyzer_id else None
+        if registered is None:
             failure = self._failed.get(analyzer_id) if analyzer_id else None
             return failed(failure.message if failure else "No analyzer available for this service")
         if not registered.analyzer.enabled:
@@ -426,38 +442,40 @@ class AnalyzerRegistry:
         """Analyze services in the context's active region, highest spend first.
 
         At most `concurrency` analyzers are in flight. Services that share an analyzer run it
-        once, at the position of the highest-spending one. `scope` limits the run to regional
+        once, at the position of the highest-spending one. A service with several analyzers
+        (AnalyzerCatalog.also) gets one result per analyzer. `scope` limits the run to regional
         or global analyzers. `on_analyzer` is called as each analyzer starts; the function it
         returns is called when that analyzer ends.
         """
         limit = max(1, concurrency if concurrency is not None else DEFAULT_CONCURRENCY)
-        queue: list[ActiveService] = []
+        queue: list[tuple[ActiveService, str]] = []
         seen: set[str] = set()
         # Analyzer id -> the billed services it covers, highest spend first.
         covered: dict[str, list[str]] = {}
         for service in sorted(self._filter_services(services), key=lambda s: -s.monthly_cost):
-            analyzer_id = self._analyzer_id_for(service.service_name)
-            if analyzer_id is not None:
+            for analyzer_id in self._analyzer_ids_for(service.service_name):
                 covered.setdefault(analyzer_id, []).append(service.service_name)
-            if analyzer_id is None or analyzer_id in seen:
-                continue
-            registered = self._loaded.get(analyzer_id)
-            failure = self._failed.get(analyzer_id)
-            entry_scope = registered.scope if registered else failure.scope if failure else None
-            if entry_scope is None:
-                continue
-            if scope is not None and entry_scope != scope:
-                continue
-            seen.add(analyzer_id)
-            queue.append(service)
+                if analyzer_id in seen:
+                    continue
+                registered = self._loaded.get(analyzer_id)
+                failure = self._failed.get(analyzer_id)
+                entry_scope = (
+                    registered.scope if registered else failure.scope if failure else None
+                )
+                if entry_scope is None:
+                    continue
+                if scope is not None and entry_scope != scope:
+                    continue
+                seen.add(analyzer_id)
+                queue.append((service, analyzer_id))
 
-        def task(service: ActiveService) -> ServiceAnalysisResult:
+        def task(item: tuple[ActiveService, str]) -> ServiceAnalysisResult:
+            service, analyzer_id = item
             done = on_analyzer(service.service_name) if on_analyzer else None
             try:
-                result = self.analyze_service(ctx, service)
-                analyzer_id = self._analyzer_id_for(service.service_name)
-                names = covered.get(analyzer_id, []) if analyzer_id else []
-                return result.model_copy(update={"billed_services": names or [service.service_name]})
+                result = self.analyze_service(ctx, service, analyzer_id)
+                names = covered.get(analyzer_id) or [service.service_name]
+                return result.model_copy(update={"billed_services": names})
             finally:
                 if done is not None:
                     done()

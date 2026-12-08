@@ -144,6 +144,43 @@ def test_s3_reports_an_empty_bucket(ctx, stubs):
     assert result.resource_count == 1
 
 
+def _s3_bucket_calls(stubs, ctx, size_gb, requests):
+    """One bucket's S3 and CloudWatch calls; CloudFront is stubbed by the caller."""
+    s3, cw = ctx.global_client("s3"), ctx.regional_client("cloudwatch")
+    stubs.ok(s3, "get_bucket_location", {"LocationConstraint": "eu-west-1"})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": size_gb * 1024**3}]})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": 100.0}]})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": n} for n in requests]})
+    stubs.error(s3, "get_bucket_lifecycle_configuration", "NoSuchLifecycleConfiguration")
+    stubs.ok(s3, "get_bucket_versioning", {})
+    no_datapoints(stubs, cw, 2)
+    stubs.error(s3, "get_bucket_replication", "ReplicationConfigurationNotFoundError")
+    stubs.ok(s3, "get_bucket_accelerate_configuration", {})
+
+
+def test_s3_recommends_standard_ia_only_on_measured_request_rates(ctx, stubs, caplog):
+    s3 = ctx.global_client("s3")
+    stubs.ok(s3, "list_buckets", {"Buckets": [{"Name": "unknown"}, {"Name": "cold"}]})
+    stubs.error(ctx.pricing(), "get_products")  # Standard, looked up once
+    # No AllRequests datapoints (no request-metrics configuration): the rate is unknown.
+    _s3_bucket_calls(stubs, ctx, 20, [])
+    stubs.ok(ctx.global_client("cloudfront"), "list_distributions", {"DistributionList": {}})
+    _s3_bucket_calls(stubs, ctx, 20, [3, 5])
+    stubs.error(ctx.pricing(), "get_products")  # Standard-IA
+
+    with scan_scope(ctx):
+        result = S3Analyzer().analyze()
+
+    # One distribution listing serves every bucket: a second call would find no stub and log.
+    assert "CloudFront" not in caplog.text
+    for _, stub in stubs._stubs.values():
+        stub.assert_no_pending_responses()
+    assert [(r.resource_id, r.recommended_configuration) for r in result.recommendations] == [
+        ("cold", "S3 Standard-IA")
+    ]
+    assert result.recommendations[0].metrics["requestsPerDay"] == 4
+
+
 def test_ebs_reports_an_unattached_gp2_volume_and_recommends_gp3(ctx, stubs):
     stubs.ok(ctx.regional_client("ec2"), "describe_volumes", {"Volumes": [
         {"VolumeId": "vol-1", "VolumeType": "gp2", "Size": 100, "State": "available"},

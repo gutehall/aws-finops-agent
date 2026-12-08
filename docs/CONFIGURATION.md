@@ -52,6 +52,12 @@ Environment variables override the file, field by field, when they are set and n
 - **When neither has a price:** the price stays at zero, and a recommendation with no savings is left out.
 - **Commitments:** reservation and Savings Plan recommendations are totalled separately and never added to waste.
 
+## Services and metrics the analyzers rely on
+
+- **`EC2 - Other`:** Cost Explorer bills EBS volumes and snapshots, NAT gateways, Elastic IPs and data transfer on this line. The NAT gateway and EBS analyzers both run for it, and the Spend row shows `ran` only when both did.
+- **Bedrock Marketplace models:** Cost Explorer names such as `Claude Sonnet 4.5 (Amazon Bedrock Edition)` are covered by the Bedrock analyzer. Inference profile ids (`eu.anthropic.claude-...`) are priced as their base model.
+- **S3 Standard-IA:** this recommendation needs the bucket's request rate, from the CloudWatch `AllRequests` metric of a request-metrics configuration with the id `EntireBucket` (the id the S3 console gives a whole-bucket filter). Without it the rate is unknown and no Standard-IA recommendation is made.
+
 ## Local model review
 
 When a local model is available, it labels each finding `confirm`, `false_positive` or `unsure`, with one short reason. It can also suggest which billed services without an analyzer deserve a later look; these show as **Unverified notes**. The model never changes a finding, a dollar amount or the totals, so `--no-llm` produces the same savings.
