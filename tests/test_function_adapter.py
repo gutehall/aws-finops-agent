@@ -28,7 +28,7 @@ def test_splits_actions_into_right_sizing_and_waste():
         opt("timeout", "REDUCE_TIMEOUT", savings=0),
     ]
     out = FunctionBasedAnalyzerAdapter("RDS", lambda: recs).analyze()
-    # Dropped action types (SCHEDULE, REDUCE_TIMEOUT) are not counted as resources.
+    # Dropped actions (SCHEDULE, a REDUCE_TIMEOUT that saves nothing) are not counted.
     assert (out.service_name, out.analyzed, out.resource_count) == ("RDS", True, 3)
     assert out.total_monthly_cost == 0.0  # Function analyzers report savings, not total service spend
     assert [(r.resource_id, r.confidence, r.price_source) for r in out.recommendations] == [
@@ -46,12 +46,15 @@ def test_splits_actions_into_right_sizing_and_waste():
 
 
 def test_scale_and_memory_actions_become_right_sizing():
-    recs = [opt("nodes", "SCALE", savings=1500), opt("fn", "OPTIMIZE_MEMORY", savings=2)]
+    recs = [
+        opt("nodes", "SCALE", savings=1500), opt("fn", "OPTIMIZE_MEMORY", savings=2),
+        opt("slow", "REDUCE_TIMEOUT", savings=1),
+    ]
     out = FunctionBasedAnalyzerAdapter("Redshift", lambda: recs).analyze()
     assert [(r.resource_id, r.estimated_monthly_savings) for r in out.recommendations] == [
-        ("nodes", 1500), ("fn", 2),
+        ("nodes", 1500), ("fn", 2), ("slow", 1),
     ]
-    assert out.resource_count == 2
+    assert out.resource_count == 3
 
 
 def test_a_failing_function_gives_a_failed_result_with_the_aws_message(caplog):

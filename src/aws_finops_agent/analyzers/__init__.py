@@ -42,8 +42,8 @@ satisfying `AnalyzerFunction`::
 
     def analyze_rds_instances() -> list[OptimizationRecommendation]: ...
 
-The registry wraps it in `FunctionBasedAnalyzerAdapter`: RESIZE, MODIFY, SCALE and
-OPTIMIZE_MEMORY actions become right-sizing recommendations, TERMINATE actions become waste
+The registry wraps it in `FunctionBasedAnalyzerAdapter`: RESIZE, MODIFY, SCALE,
+OPTIMIZE_MEMORY and REDUCE_TIMEOUT actions become right-sizing recommendations, TERMINATE actions become waste
 findings, and other action types are dropped.
 """
 

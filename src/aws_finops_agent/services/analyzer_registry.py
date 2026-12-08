@@ -192,6 +192,9 @@ BUILT_IN_ANALYZERS = AnalyzerCatalog(
         "waf": _fn("regional", "WAF", "waf_analyzer", "analyze_waf", _E),
         "config": _fn("regional", "Config", "config_analyzer", "analyze_config", _E),
         "guardduty": _fn("regional", "GuardDuty", "guardduty_analyzer", "analyze_guardduty", _E),
+        "securityhub": _fn(
+            "regional", "Security Hub", "securityhub_analyzer", "analyze_securityhub", _E
+        ),
         "macie": _fn("regional", "Macie", "macie_analyzer", "analyze_macie", _E),
         "codebuild": _fn("regional", "CodeBuild", "codebuild_analyzer", "analyze_codebuild", _E),
         "connect": _fn("regional", "Connect", "connect_analyzer", "analyze_connect", _E),
@@ -248,6 +251,7 @@ BUILT_IN_ANALYZERS = AnalyzerCatalog(
         "WAF": "waf",
         "Config": "config",
         "GuardDuty": "guardduty",
+        "Security Hub": "securityhub",
         "Macie": "macie",
         "CodeBuild": "codebuild",
         "Connect": "connect",

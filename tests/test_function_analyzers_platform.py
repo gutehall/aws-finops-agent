@@ -4,6 +4,7 @@ from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 
 import pytest
+from botocore.exceptions import ClientError
 from botocore.stub import ANY, Stubber
 
 from aws_finops_agent.analyzers import support_analyzer
@@ -16,6 +17,7 @@ from aws_finops_agent.analyzers.codebuild_analyzer import analyze_codebuild
 from aws_finops_agent.analyzers.config_analyzer import analyze_config
 from aws_finops_agent.analyzers.connect_analyzer import analyze_connect
 from aws_finops_agent.analyzers.guardduty_analyzer import analyze_guardduty
+from aws_finops_agent.analyzers.securityhub_analyzer import analyze_securityhub
 from aws_finops_agent.analyzers.inspector_analyzer import analyze_inspector
 from aws_finops_agent.analyzers.kms_analyzer import analyze_kms
 from aws_finops_agent.analyzers.macie_analyzer import analyze_macie
@@ -464,6 +466,102 @@ def test_bedrock_prices_a_claude_4_5_inference_profile_as_its_model(ctx, stubs):
     ]
     assert batch.estimated_monthly_savings == pytest.approx(45)
     assert cache.estimated_monthly_savings == pytest.approx(6000 * (0.003 - 0.0003))
+
+
+# ---------------------------------------------------------------- Security Hub
+
+CIS_12 = "ruleset/cis-aws-foundations-benchmark/v/1.2.0"
+CIS_14 = "standards/cis-aws-foundations-benchmark/v/1.4.0"
+FSBP = "standards/aws-foundational-security-best-practices/v/1.0.0"
+
+
+def _finding(*standards):
+    return {"Compliance": {"AssociatedStandards": [{"StandardsId": s} for s in standards]}}
+
+
+def test_securityhub_prices_a_superseded_standard_and_lists_inactive_members(ctx, stubs):
+    hub = ctx.regional_client("securityhub")
+    stubs.ok(hub, "describe_hub", {"HubArn": "arn:aws:securityhub:eu-west-1:1:hub/default"})
+    stubs.ok(hub, "get_enabled_standards", {"StandardsSubscriptions": [
+        {"StandardsSubscriptionArn": "s1", "StandardsArn": f"arn:aws:securityhub:::{CIS_12}",
+         "StandardsInput": {}, "StandardsStatus": "READY"},
+        {"StandardsSubscriptionArn": "s2",
+         "StandardsArn": f"arn:aws:securityhub:eu-west-1::{CIS_14}",
+         "StandardsInput": {}, "StandardsStatus": "READY"},
+        {"StandardsSubscriptionArn": "s3",
+         "StandardsArn": f"arn:aws:securityhub:eu-west-1::{FSBP}",
+         "StandardsInput": {}, "StandardsStatus": "READY"},
+    ]})
+    # Findings of CIS 1.2.0, the older CIS version: two come only from it.
+    stubs.ok(hub, "get_findings", {"Findings": [
+        _finding(CIS_12), _finding(CIS_12, CIS_14), _finding(CIS_12),
+    ]}, {
+        "Filters": {
+            "ComplianceAssociatedStandardsId": [{"Value": CIS_12, "Comparison": "EQUALS"}],
+            "RecordState": [{"Value": "ACTIVE", "Comparison": "EQUALS"}],
+        },
+        "MaxResults": 100,
+    })
+    stubs.ok(hub, "list_members", {"Members": [
+        {"AccountId": "111111111111", "MemberStatus": "Resigned"},
+        {"AccountId": "222222222222", "MemberStatus": "Enabled"},
+    ]}, {"OnlyAssociated": False, "MaxResults": 50})
+
+    with scan_scope(ctx):
+        recs = analyze_securityhub()
+
+    stubs.assert_done()
+    assert [(r.resource_id, r.action_type, r.estimated_monthly_savings) for r in recs] == [
+        (CIS_12, "TERMINATE", pytest.approx(0.06)), ("111111111111", "TERMINATE", 0),
+    ]
+    assert recs[1].reasoning == (
+        "Member account 111111111111 is Resigned and no longer sends findings. "
+        "Remove the member association."
+    )
+
+
+def test_securityhub_counts_only_checks_no_other_enabled_standard_runs(ctx, stubs):
+    hub = ctx.regional_client("securityhub")
+    stubs.ok(hub, "describe_hub", {})
+    stubs.ok(hub, "get_enabled_standards", {"StandardsSubscriptions": [
+        {"StandardsSubscriptionArn": "s1", "StandardsArn": f"arn:aws:securityhub:::{CIS_12}",
+         "StandardsInput": {}, "StandardsStatus": "READY"},
+        {"StandardsSubscriptionArn": "s2",
+         "StandardsArn": f"arn:aws:securityhub:eu-west-1::{CIS_14}",
+         "StandardsInput": {}, "StandardsStatus": "READY"},
+    ]})
+    stubs.ok(hub, "get_findings", {
+        "Findings": [_finding(CIS_12), _finding(CIS_12, CIS_14)], "NextToken": "t",
+    })
+    stubs.ok(hub, "get_findings", {"Findings": [_finding(CIS_12)]})
+    stubs.ok(hub, "list_members", {"Members": []})
+
+    with scan_scope(ctx):
+        [rec] = analyze_securityhub()
+
+    stubs.assert_done()
+    # 2 findings only in CIS 1.2.0 x 30 checks/month x $0.001.
+    assert rec.estimated_monthly_savings == pytest.approx(0.06)
+    assert (rec.evidence, rec.recommended_configuration) == ("share", {"standard": CIS_14})
+    assert rec.reasoning.startswith(
+        f"Standard {CIS_12} is enabled next to the newer {CIS_14}. 2 active control finding(s)"
+    )
+
+
+def test_securityhub_skips_a_region_where_it_is_not_enabled(ctx, stubs):
+    stubs.error(ctx.regional_client("securityhub"), "describe_hub", "InvalidAccessException")
+
+    with scan_scope(ctx):
+        assert analyze_securityhub() == []
+
+    stubs.assert_done()
+
+
+def test_securityhub_raises_other_errors(ctx, stubs):
+    stubs.error(ctx.regional_client("securityhub"), "describe_hub", "AccessDeniedException")
+
+    with scan_scope(ctx), pytest.raises(ClientError):
+        analyze_securityhub()
 
 
 # ---------------------------------------------------------------- CodeBuild

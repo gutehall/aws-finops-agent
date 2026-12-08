@@ -1,5 +1,6 @@
 """Stubber-driven smoke tests: one finding path per network, messaging and storage analyzer."""
 
+import logging
 from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 
@@ -361,7 +362,9 @@ def test_messaging_reports_an_unused_queue_with_legacy_pricing(ctx, stubs):
     )
 
 
-def test_messaging_looks_up_the_sqs_price_once_per_queue_type_and_region(ctx, stubs, monkeypatch):
+def test_messaging_looks_up_the_sqs_price_once_per_queue_type_and_region(
+    ctx, stubs, monkeypatch, caplog
+):
     sqs, cw = ctx.regional_client("sqs"), ctx.regional_client("cloudwatch")
     base = "https://sqs.eu-west-1.amazonaws.com/1/"
     urls = [base + "a", base + "b", base + "c.fifo", base + "d.fifo"]
@@ -385,6 +388,11 @@ def test_messaging_looks_up_the_sqs_price_once_per_queue_type_and_region(ctx, st
     stubs.assert_done()
     assert len(recs) == 4
     assert fetch == [("standard", "eu-west-1"), ("fifo", "eu-west-1")]
+    # The embedded SQS rate is used without a messaging warning.
+    assert not [
+        r for r in caplog.records
+        if r.name.endswith("messaging_analyzer") and r.levelno >= logging.WARNING
+    ]
 
 
 def test_messaging_retries_a_price_lookup_that_raised(monkeypatch):

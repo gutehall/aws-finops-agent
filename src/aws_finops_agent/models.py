@@ -38,7 +38,7 @@ OptimizationResourceType = Literal[
     "MACIE", "ASG", "CODEBUILD", "CONNECT", "WORKSPACES", "KMS", "INSPECTOR", "TIMESTREAM",
     "XRAY", "SECRETS_MANAGER", "TRANSFER", "OUTPOSTS", "SUPPORT", "AMAZON_Q", "APPRUNNER",
     "LIGHTSAIL", "GLOBAL_ACCELERATOR", "MWAA", "MEDIACONVERT", "DATASYNC", "APP_MESH",
-    "COMPUTE_OPTIMIZER",
+    "COMPUTE_OPTIMIZER", "SECURITY_HUB",
 ]
 OptimizationConfidence = Literal["high", "medium", "low", "HIGH", "MEDIUM", "LOW"]
 OptimizationAction = Literal[
