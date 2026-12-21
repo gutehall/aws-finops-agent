@@ -282,7 +282,7 @@ class SageMakerAnalyzer:
             avg_cpu = _avg(cpu)
             avg_mem = _avg(mem)
 
-            if len(cpu) > 0 and avg_cpu < 5 and avg_mem < 10:
+            if len(cpu) > 0 and len(mem) > 0 and avg_cpu < 5 and avg_mem < 10:
                 waste.append(
                     WasteDetectionResult(
                         resource_id=name,
@@ -300,7 +300,7 @@ class SageMakerAnalyzer:
                         auto_remediable=False,
                     )
                 )
-            elif len(cpu) > 0 and avg_cpu < 20 and avg_mem < 30:
+            elif len(cpu) > 0 and len(mem) > 0 and avg_cpu < 20 and avg_mem < 30:
                 # 3. Right-size
                 recs.append(
                     RightSizingRecommendation(

@@ -172,6 +172,25 @@ def test_analytics_reports_an_idle_waiting_emr_cluster_and_an_unused_kinesis_str
     )
 
 
+def test_kinesis_missing_record_metrics_is_not_unused(ctx, stubs):
+    emr = ctx.regional_client("emr")
+    kinesis, cw = ctx.regional_client("kinesis"), ctx.regional_client("cloudwatch")
+    stubs.ok(emr, "list_clusters", {"Clusters": []})
+    stubs.ok(kinesis, "list_streams", {"StreamNames": ["s1"], "HasMoreStreams": False})
+    stubs.ok(kinesis, "describe_stream", {"StreamDescription": {
+        "StreamName": "s1", "Shards": [{"ShardId": "a"}, {"ShardId": "b"}],
+        "StreamModeDetails": {"StreamMode": "PROVISIONED"},
+    }}, {"StreamName": "s1"})
+    sums(stubs, cw)  # IncomingRecords: no datapoints
+    sums(stubs, cw)  # GetRecords.Records: no datapoints
+    sums(stubs, cw, 0)  # IncomingBytes: measured zero
+    sums(stubs, cw, 0)  # GetRecords.Bytes: measured zero
+
+    with scan_scope(ctx):
+        assert analyze_analytics_services() == []
+    stubs.assert_done()
+
+
 def test_analytics_skips_unknown_traffic_and_on_demand_streams(ctx, stubs):
     emr = ctx.regional_client("emr")
     kinesis, cw = ctx.regional_client("kinesis"), ctx.regional_client("cloudwatch")

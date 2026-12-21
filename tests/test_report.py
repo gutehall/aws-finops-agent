@@ -170,6 +170,62 @@ class TestBuildReport:
         other = result.model_copy(update={"recommendations": [graviton, moved]})
         assert build_report(**make_input(results=[other])).savings.total == 200 + 8 + 150
 
+    def test_counts_a_parent_resource_and_its_children_once(self):
+        idle = WasteDetectionResult(
+            resource_id="prod", resource_type="EKS", waste_type="idle", severity="high",
+            estimated_monthly_cost=100, description="Idle cluster.",
+            recommendation="Terminate.", auto_remediable=False, region="eu-west-1",
+        )
+        spot = RightSizingRecommendation(
+            resource_id="prod/m5.large", resource_type="EKS",
+            current_configuration="On-Demand", recommended_configuration="Spot",
+            estimated_monthly_savings=40, confidence="high", reasoning="Spot is cheaper.",
+            region="eu-west-1",
+        )
+        other = RightSizingRecommendation(
+            resource_id="prod/ng-b", resource_type="EKS",
+            current_configuration="m5.large", recommended_configuration="m5.xlarge",
+            estimated_monthly_savings=25, confidence="medium", reasoning="Low pod density.",
+            region="eu-west-1",
+        )
+        result = ServiceAnalysisResult(
+            service_name="EKS", analyzed=True, resource_count=1, total_monthly_cost=100,
+            recommendations=[spot, other], waste_detected=[idle], metrics=ServiceMetrics(),
+            analysis_time=1,
+        )
+        savings = build_report(**make_input(results=[result])).savings
+        assert (savings.total, savings.waste, savings.right_sizing) == (100, 100, 0)
+
+    def test_counts_eks_consolidation_or_the_named_clusters_not_both(self):
+        prod = WasteDetectionResult(
+            resource_id="prod", resource_type="EKS", waste_type="idle", severity="high",
+            estimated_monthly_cost=100, description="Idle cluster.",
+            recommendation="Terminate.", auto_remediable=False, region="eu-west-1",
+        )
+        staging = WasteDetectionResult(
+            resource_id="staging", resource_type="EKS", waste_type="idle", severity="high",
+            estimated_monthly_cost=50, description="Idle cluster.",
+            recommendation="Terminate.", auto_remediable=False, region="eu-west-1",
+        )
+        consolidation = RightSizingRecommendation(
+            resource_id="consolidation/eu-west-1/2-clusters", resource_type="EKS",
+            current_configuration='{"clusterNames": "prod, staging"}',
+            recommended_configuration="{}", estimated_monthly_savings=80,
+            confidence="medium", reasoning="Consolidate.", region="eu-west-1", evidence="share",
+        )
+        result = ServiceAnalysisResult(
+            service_name="EKS", analyzed=True, resource_count=2, total_monthly_cost=150,
+            recommendations=[consolidation], waste_detected=[prod, staging],
+            metrics=ServiceMetrics(), analysis_time=1,
+        )
+        savings = build_report(**make_input(results=[result])).savings
+        assert (savings.total, savings.waste, savings.right_sizing) == (150, 150, 0)
+
+        bigger = consolidation.model_copy(update={"estimated_monthly_savings": 200})
+        result = result.model_copy(update={"recommendations": [bigger]})
+        savings = build_report(**make_input(results=[result])).savings
+        assert (savings.total, savings.waste, savings.right_sizing) == (200, 0, 200)
+
     def test_applies_the_savings_floor_to_the_findings_and_the_totals(self):
         data = build_report(**make_input(min_savings=10))
         assert [f.resource_type for f in data.findings] == ["EC2 Instance", "EC2 Instance"]

@@ -50,6 +50,8 @@ class KinesisMetrics:
     peak_incoming_records: float
     peak_incoming_bytes: float
     peak_outgoing_bytes: float
+    # False when IncomingRecords or GetRecords.Records had no datapoints.
+    records_measured: bool = True
 
 
 def _analyze_emr_clusters() -> list[OptimizationRecommendation]:
@@ -266,7 +268,7 @@ def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics | None:
     start_time = end_time - timedelta(days=7)  # 7 days
     measured = False
 
-    def hourly(metric_name: str) -> list[float]:
+    def hourly(metric_name: str) -> tuple[list[float], bool]:
         nonlocal measured
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/Kinesis",
@@ -279,14 +281,14 @@ def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics | None:
         )
         points = response.get("Datapoints") or []
         measured = measured or bool(points)
-        return [float(dp.get("Sum") or 0) for dp in points]
+        return [float(dp.get("Sum") or 0) for dp in points], bool(points)
 
     try:
-        incoming_records = hourly("IncomingRecords")
+        incoming_records, incoming_records_measured = hourly("IncomingRecords")
         # Stream-level read metrics (OutgoingRecords is a shard-level metric).
-        outgoing_records = hourly("GetRecords.Records")
-        incoming_bytes = hourly("IncomingBytes")
-        outgoing_bytes = hourly("GetRecords.Bytes")
+        outgoing_records, outgoing_records_measured = hourly("GetRecords.Records")
+        incoming_bytes, _ = hourly("IncomingBytes")
+        outgoing_bytes, _ = hourly("GetRecords.Bytes")
     except Exception as error:
         logger.warning("Could not fetch Kinesis metrics for %s: %r", stream_name, error)
         return None
@@ -299,6 +301,7 @@ def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics | None:
         peak_incoming_records=max(incoming_records, default=0),
         peak_incoming_bytes=max(incoming_bytes, default=0),
         peak_outgoing_bytes=max(outgoing_bytes, default=0),
+        records_measured=incoming_records_measured and outgoing_records_measured,
     )
 
 
@@ -322,8 +325,12 @@ def _analyze_kinesis_stream(
     if shard_count == 0:
         return None
 
-    # Check for unused stream: measured, no records written or read
-    if metrics.incoming_records == 0 and metrics.outgoing_records == 0:
+    # Check for unused stream: measured record metrics, no records written or read
+    if (
+        metrics.records_measured
+        and metrics.incoming_records == 0
+        and metrics.outgoing_records == 0
+    ):
         estimated_monthly_cost = shard_count * KINESIS_SHARD_HOUR * _MONTH_HOURS
         return OptimizationRecommendation(
             resource_id=name,
@@ -341,7 +348,10 @@ def _analyze_kinesis_stream(
             tags={},
         )
 
-    # Right-size: the shards the busiest hour needs, with headroom, at most halving
+    # Right-size: the shards the busiest hour needs, with headroom, at most halving.
+    # Missing record metrics make the record peak unknown, not zero.
+    if not metrics.records_measured:
+        return None
     hour = 3600.0
     needed = max(
         metrics.peak_incoming_bytes / hour / _SHARD_IN_BYTES_PER_SEC,

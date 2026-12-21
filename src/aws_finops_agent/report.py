@@ -68,29 +68,82 @@ def priority_of(monthly_savings: float) -> Priority:
 # ---------------------------------------------------------------- build
 
 
+def _resource_group(resource_id: str, ids: set[str]) -> str:
+    """Shortest id that is this resource or a parent (`cluster` owns `cluster/nodegroup`)."""
+    parents = [item for item in ids if resource_id == item or resource_id.startswith(item + "/")]
+    return min(parents, key=len) if parents else resource_id
+
+
+def _consolidation_clusters(finding: ReportFinding) -> set[str]:
+    if not finding.resource_id.startswith("consolidation/"):
+        return set()
+    raw = finding.current_configuration or ""
+    try:
+        config = json.loads(raw) if raw.startswith("{") else {}
+    except json.JSONDecodeError:
+        return set()
+    names = config.get("clusterNames") or ""
+    if not isinstance(names, str):
+        return set()
+    return {part.strip() for part in names.split(",") if part.strip()}
+
+
 def _counted_ids(findings: Sequence[ReportFinding]) -> set[str]:
     """Ids of the findings the savings totals add up.
 
     Waste and right-size findings on one resource (service, region, resource id) are
     alternatives: an idle instance is removed, so its Graviton or resize saving never comes on
-    top. Only the largest one counts, waste first on a tie. Commitments are kept apart and
-    always count. Every finding stays on the page; only the totals change.
+    top. A parent id also owns child ids (`cluster` and `cluster/nodegroup`). Only the largest
+    one counts, waste first on a tie. An EKS consolidation finding is an alternative to the
+    named clusters' own findings: the larger of those two totals counts. Commitments are kept
+    apart and always count. Every finding stays on the page; only the totals change.
     """
     counted: set[str] = set()
-    best: dict[tuple[str, str, str], ReportFinding] = {}
+    candidates: list[ReportFinding] = []
+    ids_by_scope: dict[tuple[str, str], set[str]] = {}
     for f in findings:
         if f.kind == "governance":
             continue
         if f.commitment:
             counted.add(f.id)
             continue
-        key = (f.service_name, f.region or "", f.resource_id)
+        candidates.append(f)
+        ids_by_scope.setdefault((f.service_name, f.region or ""), set()).add(f.resource_id)
+    best: dict[tuple[str, str, str], ReportFinding] = {}
+    for f in candidates:
+        scope = (f.service_name, f.region or "")
+        key = (*scope, _resource_group(f.resource_id, ids_by_scope[scope]))
         held = best.get(key)
         if held is None or (f.monthly_savings, f.kind == "waste") > (
             held.monthly_savings, held.kind == "waste"
         ):
             best[key] = f
     counted.update(f.id for f in best.values())
+
+    by_id = {f.id: f for f in findings}
+    for cons in [f for f in best.values() if f.resource_id.startswith("consolidation/")]:
+        names = _consolidation_clusters(cons)
+        if not names:
+            continue
+        overlapping = [
+            by_id[fid]
+            for fid in counted
+            if fid != cons.id
+            and fid in by_id
+            and not by_id[fid].commitment
+            and by_id[fid].kind != "governance"
+            and by_id[fid].service_name == cons.service_name
+            and (by_id[fid].region or "") == (cons.region or "")
+            and any(
+                by_id[fid].resource_id == name or by_id[fid].resource_id.startswith(name + "/")
+                for name in names
+            )
+        ]
+        overlap_total = sum(f.monthly_savings for f in overlapping)
+        if cons.monthly_savings >= overlap_total:
+            counted.difference_update(f.id for f in overlapping)
+        else:
+            counted.discard(cons.id)
     return counted
 
 

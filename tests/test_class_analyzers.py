@@ -583,6 +583,27 @@ def test_vpc_endpoint_without_datapoints_is_not_unused(ctx, stubs):
     assert [w.resource_id for w in result.waste_detected] == ["vpce-2"]
 
 
+def test_cloudfront_missing_bytes_is_not_a_price_class_finding(ctx, stubs):
+    cf, cw = ctx.global_client("cloudfront"), ctx.global_client("cloudwatch")
+    stubs.ok(cf, "list_distributions", {"DistributionList": {"Items": [{"Id": "D1"}]}})
+    stubs.ok(cf, "get_distribution", {"Distribution": {
+        "Id": "D1", "ARN": "arn:aws:cloudfront::1:distribution/D1",
+        "DistributionConfig": {"Enabled": True, "PriceClass": "PriceClass_All",
+                               "DefaultCacheBehavior": {"Compress": True}},
+    }})
+    stubs.ok(cf, "list_tags_for_resource", {"Tags": {"Items": []}})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})  # BytesDownloaded unknown
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 5000.0}]})  # Requests
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})  # CacheHitRate
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})  # 5xxErrorRate
+
+    with scan_scope(ctx):
+        result = CloudFrontAnalyzer().analyze()
+
+    assert result.recommendations == []
+    assert result.waste_detected == []
+
+
 def test_cloudfront_denied_metrics_are_not_low_usage(ctx, stubs):
     cf, cw = ctx.global_client("cloudfront"), ctx.global_client("cloudwatch")
     stubs.ok(cf, "list_distributions", {"DistributionList": {"Items": [{"Id": "D1"}]}})
@@ -677,6 +698,29 @@ def test_sagemaker_reports_a_stopped_notebook(ctx, stubs):
     assert waste.description == (
         "Stopped notebook instance ml.t3.medium — EBS volume still incurring storage charges"
     )
+
+
+def test_sagemaker_notebook_without_memory_metrics_is_not_idle(ctx, stubs):
+    sm, cw = ctx.regional_client("sagemaker"), ctx.regional_client("cloudwatch")
+    stubs.ok(sm, "list_notebook_instances", {"NotebookInstances": [{
+        "NotebookInstanceName": "nb", "NotebookInstanceStatus": "InService",
+        "InstanceType": "ml.t3.medium",
+    }]})
+    stubs.ok(sm, "list_endpoints", {"Endpoints": []})
+    stubs.ok(sm, "list_training_jobs", {"TrainingJobSummaries": []})
+    stubs.ok(sm, "list_processing_jobs", {"ProcessingJobSummaries": []})
+    stubs.ok(sm, "list_domains", {"Domains": []})
+    stubs.ok(sm, "list_pipelines", {"PipelineSummaries": []})
+    stubs.error(ctx.pricing(), "get_products")
+    stubs.ok(sm, "describe_notebook_instance", {})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": 1.0}]})  # CPU
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})  # MemoryUtilization unknown
+
+    with scan_scope(ctx):
+        result = SageMakerAnalyzer().analyze()
+
+    assert result.waste_detected == []
+    assert result.recommendations == []
 
 
 def _sagemaker_lists(stubs, sm, endpoints=(), training_jobs=()):

@@ -167,10 +167,11 @@ class ElastiCacheAnalyzer:
             # memory metric) is no evidence of low use: no idle or downsize finding.
             has_usage = bool(cpu) and bool(memory)
 
-            # 1. Idle detection
+            # 1. Idle detection. Missing NetworkBytesIn is unknown traffic, not zero.
             if (
                 has_usage
                 and bool(connections)
+                and bool(network_in)
                 and avg_cpu < 5
                 and avg_mem < 5
                 and avg_conn < 1

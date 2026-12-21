@@ -194,8 +194,8 @@ class CloudFrontAnalyzer:
                     )
                 )
 
-            # 4. Price class optimization
-            if price_class == "PriceClass_All" and monthly_gb < 100:
+            # 4. Price class optimization. No BytesDownloaded datapoints is unknown volume.
+            if price_class == "PriceClass_All" and bytes_downloaded and monthly_gb < 100:
                 recommendations.append(
                     RightSizingRecommendation(
                         resource_id=dist_id,

@@ -60,6 +60,8 @@ class StepFunctionMetrics:
     analysis_date: str
     # False when ExecutionsStarted had no datapoints: use unknown, not zero.
     measured: bool = True
+    # False when ExecutionTime had no datapoints: duration unknown, not "very short".
+    duration_measured: bool = True
 
 
 @dataclass
@@ -273,6 +275,7 @@ def _get_step_function_metrics(state_machine: dict[str, Any]) -> StepFunctionMet
         monthly_cost=monthly_cost,
         analysis_date=datetime.now(timezone.utc).isoformat(),
         measured=bool(started),
+        duration_measured=bool(execution_time),
     )
 
 
@@ -541,6 +544,8 @@ def _has_high_failure_rate(metrics: StepFunctionMetrics) -> bool:
 def _should_optimize_state_machine_type(metrics: StepFunctionMetrics) -> bool:
     # Express workflows suit high-volume, short-duration workflows; Standard workflows suit
     # long-running, auditable workflows.
+    if not metrics.duration_measured:
+        return False
     if metrics.state_machine_type == "STANDARD":
         # Consider Express if executions are frequent and short (< 5 seconds)
         return metrics.executions_started > 100 and metrics.average_execution_time < 5000

@@ -113,6 +113,15 @@ class TestFindings:
         assert result.waste_detected == []
         assert result.recommendations == []
 
+    def test_missing_network_bytes_is_not_idle(self):
+        ctx = ScanContext(region="eu-west-1")
+        datapoints = {**IDLE, "NetworkBytesIn": []}
+        with ExitStack() as stack:
+            stub_account(stack, ctx, IDLE_REDIS, datapoints=datapoints)
+            with scan_scope(ctx):
+                result = ElastiCacheAnalyzer().analyze()
+        assert result.waste_detected == []
+
     def test_a_denied_describe_call_raises_for_the_registry(self):
         ctx = ScanContext(region="eu-west-1")
         with Stubber(ctx.regional_client("elasticache")) as cache, scan_scope(ctx):

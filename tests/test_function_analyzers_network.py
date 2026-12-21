@@ -25,7 +25,11 @@ from aws_finops_agent.analyzers.msk_analyzer import analyze_msk_clusters
 from aws_finops_agent.analyzers.networking_analyzer import analyze_networking_services
 from aws_finops_agent.analyzers.route53_analyzer import analyze_route53
 from aws_finops_agent.analyzers.storage_analyzer import analyze_storage_services
-from aws_finops_agent.analyzers.workflow_analyzer import analyze_workflow_services
+from aws_finops_agent.analyzers.workflow_analyzer import (
+    StepFunctionMetrics,
+    _should_optimize_state_machine_type,
+    analyze_workflow_services,
+)
 from aws_finops_agent.utils.js_number import to_fixed
 from aws_finops_agent.aws.context import ScanContext
 from aws_finops_agent.aws.scan_scope import scan_scope
@@ -811,6 +815,25 @@ def test_workflow_reports_a_failing_state_machine_and_an_unused_rule(ctx, stubs)
     assert rule.current_configuration == {
         "state": "ENABLED", "eventBusName": "default", "matchedEvents": 0,
     }
+
+
+def test_step_functions_type_change_needs_measured_duration():
+    unknown = StepFunctionMetrics(
+        state_machine_arn="arn", state_machine_name="flow", state_machine_type="STANDARD",
+        executions_started=1000, executions_succeeded=1000, executions_failed=0,
+        executions_aborted=0, executions_timed_out=0, average_execution_time=0,
+        state_transitions=5000, tags={}, monthly_cost=10, analysis_date="",
+        measured=True, duration_measured=False,
+    )
+    assert not _should_optimize_state_machine_type(unknown)
+    measured = StepFunctionMetrics(
+        state_machine_arn="arn", state_machine_name="flow", state_machine_type="STANDARD",
+        executions_started=1000, executions_succeeded=1000, executions_failed=0,
+        executions_aborted=0, executions_timed_out=0, average_execution_time=100,
+        state_transitions=5000, tags={}, monthly_cost=10, analysis_date="",
+        measured=True, duration_measured=True,
+    )
+    assert _should_optimize_state_machine_type(measured)
 
 
 def test_workflow_reads_custom_bus_rules_and_skips_unmeasured_ones(ctx, stubs):
