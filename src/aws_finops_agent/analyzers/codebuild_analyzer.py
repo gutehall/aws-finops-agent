@@ -75,7 +75,8 @@ def analyze_codebuild() -> list[OptimizationRecommendation]:
                             resource_id=arn,
                             resource_type="CODEBUILD",
                             action_type="MODIFY",
-                            estimated_monthly_savings=5,
+                            estimated_monthly_savings=5,  # fixed guess
+                            evidence="share",
                             confidence="LOW",
                             reasoning=(
                                 f'CodeBuild project "{name}" uses local cache. Consider cache '
@@ -97,7 +98,8 @@ def analyze_codebuild() -> list[OptimizationRecommendation]:
                     resource_id=arn,
                     resource_type="CODEBUILD",
                     action_type="RESIZE",
-                    estimated_monthly_savings=15,
+                    estimated_monthly_savings=15,  # fixed guess, not from build minutes
+                    evidence="share",
                     confidence="MEDIUM",
                     reasoning=(
                         f'CodeBuild project "{name}" uses large compute ({compute_type}). '

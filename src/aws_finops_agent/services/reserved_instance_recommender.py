@@ -1,12 +1,17 @@
 """Reserved Instance Recommender.
 
-Analyses usage patterns and recommends Reserved Instances (RIs) for EC2 instances.
+Recommends Reserved Instances (RIs) for EC2 instances that run nearly all the time. An RI
+bills every hour of its term, so suitability depends on runtime hours, not CPU: a steady
+instance at 15% CPU is a candidate, a busy one that runs a few hours a day is not. Hours are
+counted from hourly CPUUtilization datapoints, which EC2 publishes only while an instance
+runs.
 """
 
 from __future__ import annotations
 
 import logging
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
@@ -18,6 +23,7 @@ from aws_finops_agent.services.aws_pricing_service import (
     RIPaymentOption,
     RITerm,
     combined_source,
+    ec2_price_attributes,
     get_pricing_service,
 )
 from aws_finops_agent.utils.js_number import js_div, parse_float, to_fixed
@@ -25,6 +31,10 @@ from aws_finops_agent.utils.js_number import js_div, parse_float, to_fixed
 logger = logging.getLogger(__name__)
 
 RIType = Literal["Standard", "Convertible"]
+
+# Runtime is measured over this window, counted in hourly datapoints.
+RUNTIME_WINDOW_DAYS = 30
+_WINDOW_HOURS = RUNTIME_WINDOW_DAYS * 24
 Level = Literal["HIGH", "MEDIUM", "LOW"]
 
 
@@ -43,7 +53,7 @@ class RIRecommendation:
     savings_percentage: float
     confidence: Level
     reasoning: str
-    utilization_threshold: float  # Minimum utilisation % to recommend an RI
+    utilization_threshold: float  # Minimum runtime % of the window to recommend an RI
     # `legacy-table` when the on-demand price or the RI options came from estimates.
     price_source: PriceSource
 
@@ -62,10 +72,13 @@ class RIOption:
 
 @dataclass
 class Utilization:
-    avg_utilization: float
-    min_utilization: float
-    max_utilization: float
+    """Hours the instance ran in the window (hourly datapoints present)."""
+
     hours_running: int
+
+    @property
+    def runtime_percent(self) -> float:
+        return min(100.0, self.hours_running / _WINDOW_HOURS * 100)
 
 
 class ReservedInstanceRecommender:
@@ -82,29 +95,45 @@ class ReservedInstanceRecommender:
         instance_id: str,
         instance_type: str,
         region: str,
-        min_utilization_percent: float = 70,
+        min_runtime_percent: float = 90,
         min_monthly_cost: float = 50,
+        instance: Mapping[str, Any] | None = None,
     ) -> RIRecommendation | None:
-        """An RI recommendation for one instance, or None when not worth it or unpriced."""
+        """An RI recommendation for one instance, or None when not worth it or unpriced.
+
+        `instance` (the DescribeInstances entry) gives the platform and tenancy that the
+        on-demand price and the RI offerings are looked up for; without it, Linux shared.
+        """
         try:
-            utilization = self._get_instance_utilization(instance_id, 30)
-            if utilization.avg_utilization < min_utilization_percent:
+            instance = instance or {}
+            attributes = ec2_price_attributes(instance)
+            if attributes is None:
+                logger.info("No RI recommendation for %s: platform not priceable", instance_id)
+                return None
+            utilization = self._get_instance_utilization(instance_id, RUNTIME_WINDOW_DAYS)
+            if utilization.runtime_percent < min_runtime_percent:
                 return None
 
             on_demand_quote = self._pricing.quote_on_demand_price(
-                "AmazonEC2", instance_type, region
+                "AmazonEC2", instance_type, region, attributes or None
             )
-            on_demand_monthly = on_demand_quote.price
-            if on_demand_monthly < min_monthly_cost:
+            if on_demand_quote.price < min_monthly_cost:
                 return None
+            # On-demand bills only the hours the instance runs; an RI bills every hour.
+            on_demand_monthly = on_demand_quote.price * utilization.runtime_percent / 100
 
-            ri_options = self._get_ri_options(instance_type, region)
+            ri_options = self._get_ri_options(
+                instance_type,
+                product_description=instance.get("PlatformDetails") or "Linux/UNIX",
+                tenancy=(instance.get("Placement") or {}).get("Tenancy") or "default",
+                full_time_monthly=on_demand_quote.price,
+            )
             if not ri_options:
                 logger.warning("No RI offerings found for %s in %s", instance_type, region)
                 return None
 
             best = self._find_best_ri_option(
-                ri_options, on_demand_monthly, utilization.avg_utilization
+                ri_options, on_demand_monthly, utilization.runtime_percent
             )
             if best is None or best.savings_percentage < 20:
                 return None  # Not worth it below 20% savings
@@ -123,7 +152,7 @@ class ReservedInstanceRecommender:
                 savings_percentage=best.savings_percentage,
                 confidence=self._calculate_confidence(utilization, best.savings_percentage),
                 reasoning=self._generate_reasoning(utilization, best),
-                utilization_threshold=min_utilization_percent,
+                utilization_threshold=min_runtime_percent,
                 price_source=combined_source(
                     on_demand_quote, PriceQuote(0, self._options_source)
                 ),
@@ -136,25 +165,20 @@ class ReservedInstanceRecommender:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=days)
         cpu_metrics = self._get_metric(instance_id, "CPUUtilization", start_time, end_time)
+        hours = {dp.get("Timestamp") for dp in cpu_metrics} if cpu_metrics else set()
+        # Datapoints without a timestamp still count one hour each.
+        return Utilization(hours_running=max(len(hours), len(cpu_metrics)))
 
-        cpu_values = [dp.get("Average") or 0 for dp in cpu_metrics]
-        avg = sum(cpu_values) / len(cpu_values) if cpu_values else 0.0
-        min_val = min(cpu_values) if cpu_values else 0.0
-        max_val = max(cpu_values) if cpu_values else 0.0
-        timestamps = [dp["Timestamp"] for dp in cpu_metrics if isinstance(dp.get("Timestamp"), datetime)]
-        if len(timestamps) >= 2:
-            span_hours = int((max(timestamps) - min(timestamps)).total_seconds() // 3600) + 1
-            hours_running = max(len(cpu_metrics), span_hours)
-        else:
-            hours_running = len(cpu_metrics)
-        return Utilization(
-            avg_utilization=avg,
-            min_utilization=min_val,
-            max_utilization=max_val,
-            hours_running=hours_running,
-        )
-
-    def _get_ri_options(self, instance_type: str, region: str) -> list[RIOption]:
+    def _get_ri_options(
+        self,
+        instance_type: str,
+        product_description: str = "Linux/UNIX",
+        tenancy: str = "default",
+        full_time_monthly: float = 0.0,
+    ) -> list[RIOption]:
+        """AWS RI offerings for the platform and tenancy (no Marketplace resales), else
+        estimates from `full_time_monthly`, the 730-hour on-demand price.
+        """
         offering_type_map: dict[str, RIPaymentOption] = {
             "No Upfront": "no-upfront",
             "Partial Upfront": "partial-upfront",
@@ -166,7 +190,9 @@ class ReservedInstanceRecommender:
             while True:
                 params: dict[str, Any] = {
                     "InstanceType": instance_type,
-                    "ProductDescription": "Linux/UNIX",
+                    "ProductDescription": product_description,
+                    "InstanceTenancy": tenancy,
+                    "IncludeMarketplace": False,
                     "MaxResults": 100,
                 }
                 if next_token:
@@ -220,10 +246,12 @@ class ReservedInstanceRecommender:
             logger.error("Error fetching RI options for %s: %r", instance_type, error)
             # Estimated options from typical savings.
             self._options_source = "legacy-table"
-            return self._get_estimated_ri_options(instance_type)
+            return self._get_estimated_ri_options(full_time_monthly)
 
-    def _get_estimated_ri_options(self, instance_type: str) -> list[RIOption]:
-        on_demand = self._pricing.get_on_demand_price("AmazonEC2", instance_type, self.region)
+    @staticmethod
+    def _get_estimated_ri_options(on_demand: float) -> list[RIOption]:
+        if on_demand <= 0:
+            return []
         return [
             # ~42% savings
             RIOption("Standard", "1yr", "no-upfront", on_demand * 0.58, 0),
@@ -237,15 +265,15 @@ class ReservedInstanceRecommender:
 
     @staticmethod
     def _find_best_ri_option(
-        options: list[RIOption], on_demand_monthly: float, utilization: float
+        options: list[RIOption], on_demand_monthly: float, runtime_percent: float
     ) -> RIOption | None:
         best: RIOption | None = None
         best_score = 0.0
         for option in options:
             monthly_savings = on_demand_monthly - option.monthly_cost
             savings_percentage = js_div(monthly_savings, on_demand_monthly) * 100
-            # Prefer 3yr only when utilisation is high, and no-upfront payment.
-            term_score = 1.2 if option.term == "3yr" and utilization > 85 else 1.0
+            # Prefer 3yr only for instances that ran every hour, and no-upfront payment.
+            term_score = 1.2 if option.term == "3yr" and runtime_percent >= 99 else 1.0
             payment_score = 1.1 if option.payment_option == "no-upfront" else 1.0
             score = savings_percentage * term_score * payment_score
             if score > best_score and savings_percentage > 20:
@@ -257,13 +285,8 @@ class ReservedInstanceRecommender:
 
     @staticmethod
     def _calculate_confidence(utilization: Utilization, savings_percentage: float) -> Level:
-        if (
-            utilization.avg_utilization > 85
-            and utilization.min_utilization > 70
-            and savings_percentage > 40
-        ):
-            return "HIGH"
-        if utilization.avg_utilization > 70 and savings_percentage > 30:
+        # 30 days of runtime says little about the next one to three years.
+        if utilization.runtime_percent >= 99 and savings_percentage > 30:
             return "MEDIUM"
         return "LOW"
 
@@ -275,11 +298,10 @@ class ReservedInstanceRecommender:
             else "1-year term provides flexibility."
         )
         return (
-            "Instance has consistent high utilization "
-            f"(avg {to_fixed(utilization.avg_utilization, 1)}%, "
-            f"min {to_fixed(utilization.min_utilization, 1)}%). "
-            f"A {option.term} {option.ri_type} Reserved Instance with {option.payment_option} "
-            "payment would save "
+            f"Instance ran {utilization.hours_running} of {_WINDOW_HOURS} hours "
+            f"({to_fixed(utilization.runtime_percent, 1)}%) in the last {RUNTIME_WINDOW_DAYS} "
+            f"days. A {option.term} {option.ri_type} Reserved Instance with "
+            f"{option.payment_option} payment would save "
             f"${to_fixed(option.monthly_savings, 2)}/month "
             f"({to_fixed(option.savings_percentage, 1)}% savings). "
             f"{term_note}"
@@ -305,9 +327,12 @@ class ReservedInstanceRecommender:
 
 
 def get_ri_recommendations(
-    instance_id: str, instance_type: str, region: str
+    instance_id: str,
+    instance_type: str,
+    region: str,
+    instance: Mapping[str, Any] | None = None,
 ) -> RIRecommendation | None:
     """An RI recommendation for one instance with the default thresholds."""
     return ReservedInstanceRecommender(region).recommend_reserved_instances(
-        instance_id, instance_type, region
+        instance_id, instance_type, region, instance=instance
     )

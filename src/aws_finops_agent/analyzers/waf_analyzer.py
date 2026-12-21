@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
 from aws_finops_agent.aws.scan_scope import (
     current_scan_context,
     global_client,
@@ -102,19 +103,25 @@ def _get_web_acl_details(acl_id: str, name: str, scope: str) -> dict[str, Any] |
         return None
 
 
-def _get_waf_metrics(web_acl_name: str, scope: str) -> WafMetrics:
+def _get_waf_metrics(web_acl_name: str, scope: str) -> WafMetrics | None:
+    """Web ACL totals for 7 days, or None when CloudWatch has no datapoints or fails.
+
+    The web ACL total is the `Rule=ALL` series. CloudFront web ACLs publish in us-east-1
+    without a Region dimension; regional ones carry `Region=<region>`.
+    """
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)  # 7 days
     use_global = scope == "CLOUDFRONT" and current_scan_context().region != "us-east-1"
 
-    def total(metric_name: str) -> float:
+    dimensions = [{"Name": "WebACL", "Value": web_acl_name}, {"Name": "Rule", "Value": "ALL"}]
+    if scope != "CLOUDFRONT":
+        dimensions.append({"Name": "Region", "Value": scan_region()})
+
+    def total(metric_name: str) -> float | None:
         params: dict[str, Any] = {
             "Namespace": "AWS/WAFV2",
             "MetricName": metric_name,
-            "Dimensions": [
-                {"Name": "WebACL", "Value": web_acl_name},
-                {"Name": "Region", "Value": "Global" if scope == "CLOUDFRONT" else scan_region()},
-            ],
+            "Dimensions": dimensions,
             "StartTime": start_time,
             "EndTime": end_time,
             "Period": 86400,
@@ -125,21 +132,25 @@ def _get_waf_metrics(web_acl_name: str, scope: str) -> WafMetrics:
             if use_global
             else cloudwatch_client.get_metric_statistics(**params)
         )
-        return sum(dp.get("Sum") or 0 for dp in response.get("Datapoints") or [])
+        points = response.get("Datapoints") or []
+        return sum(dp.get("Sum") or 0 for dp in points) if points else None
 
     try:
         allowed = total("AllowedRequests")
         blocked = total("BlockedRequests")
-        return WafMetrics(
-            request_count=allowed + blocked, blocked_requests=blocked, allowed_requests=allowed
-        )
-    except Exception:
-        logger.warning("Could not fetch WAF metrics for %s", web_acl_name)
-        return WafMetrics(0, 0, 0)
+    except Exception as error:
+        logger.warning("Could not fetch WAF metrics for %s: %s", web_acl_name, error)
+        return None
+    if allowed is None and blocked is None:
+        return None  # no data is not "no traffic"
+    allowed, blocked = allowed or 0, blocked or 0
+    return WafMetrics(
+        request_count=allowed + blocked, blocked_requests=blocked, allowed_requests=allowed
+    )
 
 
 def _analyze_web_acl(
-    web_acl: dict[str, Any] | None, metrics: WafMetrics, scope: str
+    web_acl: dict[str, Any] | None, metrics: WafMetrics | None, scope: str
 ) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
     if not web_acl or not web_acl.get("ARN") or not web_acl.get("Name"):
@@ -150,7 +161,7 @@ def _analyze_web_acl(
     rule_count = len(web_acl.get("Rules") or [])
 
     # Check for unused WebACL (no traffic)
-    if metrics.request_count == 0:
+    if metrics is not None and metrics.request_count == 0:
         # WAF pricing: $5/month per WebACL + $1/month per rule
         estimated_monthly_cost = 5 + rule_count
         recommendations.append(
@@ -172,7 +183,7 @@ def _analyze_web_acl(
         )
 
     # Check for WebACL with no blocked requests (rules might not be effective)
-    if metrics.request_count > 1000 and metrics.blocked_requests == 0:
+    if metrics is not None and metrics.request_count > 1000 and metrics.blocked_requests == 0:
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=arn,
@@ -209,7 +220,7 @@ def _analyze_web_acl(
                 evidence="share",
                 confidence="LOW",
                 reasoning=(
-                    f'WebACL "{name}" has {rule_count} rules (${js_str(rule_cost)}/month for '
+                    f'{TRADE_OFF}WebACL "{name}" has {rule_count} rules (${js_str(rule_cost)}/month for '
                     "rules). Consider consolidating or removing unused rules."
                 ),
                 auto_executable=False,
@@ -220,7 +231,7 @@ def _analyze_web_acl(
         )
 
     # Check for low block rate (might indicate rules are too permissive or not needed)
-    if metrics.request_count > 10000 and metrics.blocked_requests > 0:
+    if metrics is not None and metrics.request_count > 10000 and metrics.blocked_requests > 0:
         block_rate = (metrics.blocked_requests / metrics.request_count) * 100
         if block_rate < 0.1:
             recommendations.append(

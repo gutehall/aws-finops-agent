@@ -50,10 +50,39 @@ def _get_all_workspaces() -> list[dict[str, Any]]:
     return workspaces
 
 
+def _get_last_connections(workspace_ids: list[str]) -> dict[str, datetime]:
+    """LastKnownUserConnectionTimestamp per WorkSpace (DescribeWorkspaces has no activity
+    field). A failed lookup or a WorkSpace never connected to is left out: unknown, not idle."""
+    out: dict[str, datetime] = {}
+    try:
+        for start in range(0, len(workspace_ids), 25):  # at most 25 ids per request
+            batch = workspace_ids[start : start + 25]
+            next_token: str | None = None
+            while True:
+                params: dict[str, Any] = {"WorkspaceIds": batch}
+                if next_token:
+                    params["NextToken"] = next_token
+                response = client.describe_workspaces_connection_status(**params)
+                for status in response.get("WorkspacesConnectionStatus") or []:
+                    when = status.get("LastKnownUserConnectionTimestamp")
+                    if status.get("WorkspaceId") and isinstance(when, datetime):
+                        out[status["WorkspaceId"]] = when
+                next_token = response.get("NextToken")
+                if not next_token:
+                    break
+    except Exception as error:
+        logger.warning("WorkSpaces connection status unavailable: %r", error)
+        return {}
+    return out
+
+
 def analyze_workspaces() -> list[OptimizationRecommendation]:
     logger.info("Starting WorkSpaces analysis")
     workspaces = _get_all_workspaces()
     recommendations: list[OptimizationRecommendation] = []
+    last_connections = _get_last_connections(
+        [ws["WorkspaceId"] for ws in workspaces if ws.get("State") == "AVAILABLE"]
+    )
 
     for ws in workspaces:
         workspace_id = ws.get("WorkspaceId")
@@ -83,7 +112,7 @@ def analyze_workspaces() -> list[OptimizationRecommendation]:
 
         ws_props = ws.get("WorkspaceProperties") or {}
         running_mode = ws_props.get("RunningMode") or ws.get("RunningMode")
-        last_user_activity = ws.get("LastUserActivityTimestamp")
+        last_user_activity = last_connections.get(workspace_id)
         compute_type = ws_props.get("ComputeTypeName")
 
         if running_mode == "ALWAYS_ON" and compute_type and "PERFORMANCE" in compute_type:
@@ -92,7 +121,8 @@ def analyze_workspaces() -> list[OptimizationRecommendation]:
                     resource_id=workspace_id,
                     resource_type="WORKSPACES",
                     action_type="RESIZE",
-                    estimated_monthly_savings=20,
+                    estimated_monthly_savings=20,  # fixed guess, not the bundle price
+                    evidence="share",
                     confidence="MEDIUM",
                     reasoning=(
                         f"WorkSpace {workspace_id} uses performance bundle (ALWAYS_ON). "
@@ -121,7 +151,8 @@ def analyze_workspaces() -> list[OptimizationRecommendation]:
                         resource_id=workspace_id,
                         resource_type="WORKSPACES",
                         action_type="MODIFY",
-                        estimated_monthly_savings=30,
+                        estimated_monthly_savings=30,  # fixed guess, not the bundle price
+                        evidence="share",
                         confidence="MEDIUM",
                         reasoning=(
                             f"WorkSpace {workspace_id} has no user activity for "

@@ -15,6 +15,7 @@ from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
 from aws_finops_agent.models import (
+    Evidence,
     RightSizingRecommendation,
     ServiceAnalysisResult,
     ServiceMetrics,
@@ -23,6 +24,7 @@ from aws_finops_agent.models import (
 from aws_finops_agent.services.aws_pricing_service import (
     PriceQuote,
     get_pricing_service,
+    combined_source,
     legacy_price,
 )
 from aws_finops_agent.utils.js_number import to_fixed
@@ -34,6 +36,7 @@ logger = logging.getLogger(__name__)
 
 sm_client = regional_client("sagemaker")
 cw_client = regional_client("cloudwatch")
+auto_scaling_client = regional_client("application-autoscaling")
 
 # Fallback hourly pricing by instance family (eu-west-1 on-demand)
 SM_INSTANCE_HOURLY: dict[str, float] = {
@@ -52,11 +55,6 @@ SM_INSTANCE_HOURLY: dict[str, float] = {
 _Analysis = tuple[list[WasteDetectionResult], list[RightSizingRecommendation], float]
 
 
-def _text(value: Any) -> str:
-    """A template-string interpolation of a string field: None prints as "undefined"."""
-    return "undefined" if value is None else str(value)
-
-
 def _get_instance_monthly_cost(instance_type: str) -> PriceQuote:
     try:
         enabled = get_config("ENABLE_DYNAMIC_PRICING")
@@ -72,6 +70,14 @@ def _get_instance_monthly_cost(instance_type: str) -> PriceQuote:
         pass  # configuration unavailable
     family = ".".join(instance_type.split(".")[:2])
     return legacy_price(SM_INSTANCE_HOURLY.get(family, 0.23) * 730)
+
+
+def _cost_evidence(instance_type: str, quote: PriceQuote) -> Evidence | None:
+    """`share` when the price is the 0.23/h default for a family the table does not know."""
+    family = ".".join(instance_type.split(".")[:2])
+    if quote.source == "legacy-table" and family not in SM_INSTANCE_HOURLY:
+        return "share"
+    return None
 
 
 def _get_cw_metric(
@@ -92,8 +98,23 @@ def _get_cw_metric(
             Statistics=["Average", "Sum"],
         )
         return list(res.get("Datapoints") or [])
-    except Exception:
+    except Exception as exc:
+        # Callers read [] as "no data", never as zero use.
+        logger.warning("CloudWatch %s %s query failed: %s", namespace, metric_name, exc)
         return []
+
+
+def _may_autoscale(endpoint: str, variants: list[str]) -> bool:
+    """True when a variant already has a scalable target, or when the lookup fails."""
+    try:
+        res = auto_scaling_client.describe_scalable_targets(
+            ServiceNamespace="sagemaker",
+            ResourceIds=[f"endpoint/{endpoint}/variant/{v}" for v in variants],
+        )
+        return bool(res.get("ScalableTargets"))
+    except Exception as exc:
+        logger.warning("Application Auto Scaling lookup for endpoint %s failed: %s", endpoint, exc)
+        return True
 
 
 def _avg(dp: list[dict[str, Any]]) -> float:
@@ -164,13 +185,7 @@ class SageMakerAnalyzer:
             recommendations.extend(ep_recs)
             total_cost += cost
 
-        # Training jobs
-        for job in training_jobs:
-            recommendations.extend(self._analyze_training_job(job))
-
-        # Processing jobs
-        for job in processing_jobs:
-            recommendations.extend(self._analyze_processing_job(job))
+        # Training and processing jobs are only counted: per-job advice had no measured saving.
 
         # Studio domains
         for domain in domains:
@@ -275,6 +290,7 @@ class SageMakerAnalyzer:
                         waste_type="idle",
                         severity="high",
                         estimated_monthly_cost=cost,
+                        evidence=_cost_evidence(instance_type, cost_quote),
                         price_source=cost_quote.source,
                         description=(
                             f"Idle running notebook: CPU {to_fixed(avg_cpu, 1)}%, memory "
@@ -313,8 +329,6 @@ class SageMakerAnalyzer:
         waste: list[WasteDetectionResult] = []
         recs: list[RightSizingRecommendation] = []
         name: str = ep["EndpointName"]
-        instance_type = "ml.m5.large"
-        instance_count = 1
 
         try:
             details = sm_client.describe_endpoint(EndpointName=name)
@@ -322,30 +336,76 @@ class SageMakerAnalyzer:
             record_identity(id=name, tags=details.get("Tags"))
             if is_excluded(tags):
                 return waste, recs, 0
+            # DescribeEndpoint has the live instance counts; the instance types are only in
+            # the endpoint config.
+            config = sm_client.describe_endpoint_config(
+                EndpointConfigName=details["EndpointConfigName"]
+            )
+        except Exception as exc:
+            # Without the variants neither the instance type nor the metrics are known.
+            logger.warning("SageMaker endpoint %s could not be described: %s", name, exc)
+            return waste, recs, 0
+        types = {
+            v.get("VariantName"): v.get("InstanceType")
+            for v in config.get("ProductionVariants") or []
+        }
 
-            variants = details.get("ProductionVariants") or []
-            config = variants[0] if variants else {}
-            instance_type = config.get("InstanceType") or "ml.m5.large"
-            current_count = config.get("CurrentInstanceCount")
-            instance_count = current_count if current_count is not None else 1
-            cost_quote = _get_instance_monthly_cost(instance_type)
-            cost = cost_quote.price * instance_count
-        except Exception:
-            cost_quote = _get_instance_monthly_cost(instance_type)
-            cost = cost_quote.price
+        # Only instance-backed variants bill per hour; serverless variants have no InstanceType.
+        variants = [
+            {**v, "InstanceType": types[v["VariantName"]]}
+            for v in details.get("ProductionVariants") or []
+            if v.get("VariantName") and types.get(v["VariantName"])
+        ]
+        if not variants:
+            return waste, recs, 0
+        instance_types: list[str] = []
+        instance_count = 0
+        cost = 0.0
+        quotes: list[PriceQuote] = []
+        evidence: Evidence | None = None
+        for v in variants:
+            v_type: str = v["InstanceType"]
+            current_count = v.get("CurrentInstanceCount")
+            v_count = current_count if current_count is not None else 1
+            v_quote = _get_instance_monthly_cost(v_type)
+            quotes.append(v_quote)
+            evidence = evidence or _cost_evidence(v_type, v_quote)
+            cost += v_quote.price * v_count
+            instance_count += v_count
+            if v_type not in instance_types:
+                instance_types.append(v_type)
+        instance_type = ", ".join(instance_types)
+        cost_quote = PriceQuote(cost, combined_source(*quotes))
 
         end_time = datetime.now(timezone.utc)
         window_start = end_time - timedelta(days=14)
-        dims = [{"Name": "EndpointName", "Value": name}]
-        invocations = _get_cw_metric("AWS/SageMaker", "Invocations", dims, window_start, end_time)
-        cpu = _get_cw_metric("AWS/SageMaker", "CPUUtilization", dims, window_start, end_time)
+        # Invocations: AWS/SageMaker; CPUUtilization: /aws/sagemaker/Endpoints. Both need
+        # EndpointName + VariantName; a variant without datapoints leaves the endpoint unmeasured.
+        invocations: list[dict[str, Any]] | None = []
+        cpu: list[dict[str, Any]] | None = []
+        for v in variants:
+            dims = [
+                {"Name": "EndpointName", "Value": name},
+                {"Name": "VariantName", "Value": v["VariantName"]},
+            ]
+            v_inv = _get_cw_metric("AWS/SageMaker", "Invocations", dims, window_start, end_time)
+            v_cpu = _get_cw_metric(
+                "/aws/sagemaker/Endpoints", "CPUUtilization", dims, window_start, end_time
+            )
+            invocations = invocations + v_inv if invocations is not None and v_inv else None
+            cpu = cpu + v_cpu if cpu is not None and v_cpu else None
 
-        total_invocations = _sum_dp(invocations)
-        avg_cpu = _avg(cpu)
+        if invocations is None:
+            invocations_known = False
+            total_invocations = 0.0
+        else:
+            invocations_known = True
+            total_invocations = _sum_dp(invocations)
+        avg_cpu = _avg(cpu or [])
         daily_invocations = total_invocations / 14
 
-        # 4. Zero invocations
-        if total_invocations == 0:
+        # 4. Zero invocations (measured: every variant reported datapoints that sum to 0)
+        if invocations_known and total_invocations == 0:
             waste.append(
                 WasteDetectionResult(
                     resource_id=name,
@@ -353,6 +413,7 @@ class SageMakerAnalyzer:
                     waste_type="idle",
                     severity="high",
                     estimated_monthly_cost=cost,
+                    evidence=evidence,
                     price_source=cost_quote.source,
                     description=f"No invocations in 14 days on {instance_type}",
                     recommendation="Delete endpoint if model serving is no longer needed.",
@@ -362,7 +423,7 @@ class SageMakerAnalyzer:
             return waste, recs, cost
 
         # 5. Near-idle endpoint
-        if daily_invocations < 10:
+        if invocations_known and daily_invocations < 10:
             waste.append(
                 WasteDetectionResult(
                     resource_id=name,
@@ -370,6 +431,7 @@ class SageMakerAnalyzer:
                     waste_type="idle",
                     severity="medium",
                     estimated_monthly_cost=cost,
+                    evidence=evidence,
                     price_source=cost_quote.source,
                     description=(
                         f"Very low endpoint traffic: {to_fixed(daily_invocations, 1)} "
@@ -381,7 +443,7 @@ class SageMakerAnalyzer:
             )
 
         # 6. Oversized endpoint
-        if len(cpu) > 0 and avg_cpu < 20:
+        if cpu and avg_cpu < 20:
             recs.append(
                 RightSizingRecommendation(
                     resource_id=name,
@@ -402,7 +464,12 @@ class SageMakerAnalyzer:
             )
 
         # Detection 7: Missing auto-scaling on fixed multi-instance endpoint with real traffic
-        if total_invocations > 0 and daily_invocations >= 10 and instance_count > 1:
+        if (
+            invocations_known
+            and daily_invocations >= 10
+            and instance_count > 1
+            and not _may_autoscale(name, [v["VariantName"] for v in variants])
+        ):
             recs.append(
                 RightSizingRecommendation(
                     resource_id=name,
@@ -424,69 +491,6 @@ class SageMakerAnalyzer:
             )
 
         return waste, recs, cost
-
-    def _analyze_training_job(self, job: dict[str, Any]) -> list[RightSizingRecommendation]:
-        job_name = job.get("TrainingJobName")
-        if not job_name:
-            return []
-        recs: list[RightSizingRecommendation] = []
-
-        # Detection 8: Spot opportunity for all training jobs
-        recs.append(
-            RightSizingRecommendation(
-                resource_id=job_name,
-                resource_type="SageMaker Training Job",
-                current_configuration=f"On-demand training: {_text(job.get('TrainingJobStatus'))}",
-                recommended_configuration="Managed Spot Training (up to 90% cost reduction)",
-                estimated_monthly_savings=0,
-                confidence="medium",
-                reasoning=(
-                    f"Training job {job_name} — switching to Managed Spot Training can reduce "
-                    "training costs up to 90%. Use spot checkpointing to handle interruptions."
-                ),
-            )
-        )
-
-        # Detection 9: Repeated failures on large/expensive instances
-        if job.get("TrainingJobStatus") == "Failed":
-            recs.append(
-                RightSizingRecommendation(
-                    resource_id=job_name,
-                    resource_type="SageMaker Training Job",
-                    current_configuration="Failed training job",
-                    recommended_configuration=(
-                        "Debug with smaller instance first; fix before re-running on ml.p3/ml.p4"
-                    ),
-                    estimated_monthly_savings=0,
-                    confidence="medium",
-                    reasoning=(
-                        f"Failed training job {job_name} — if this is a recurring pattern on "
-                        "expensive ml.p3/ml.p4 instances, wasted compute adds up quickly. Debug "
-                        "on smaller instances (ml.m5) before scaling up."
-                    ),
-                )
-            )
-
-        return recs
-
-    def _analyze_processing_job(self, job: dict[str, Any]) -> list[RightSizingRecommendation]:
-        job_name = job.get("ProcessingJobName")
-        if not job_name:
-            return []
-        return [
-            RightSizingRecommendation(
-                resource_id=job_name,
-                resource_type="SageMaker Processing Job",
-                current_configuration=f"Processing job: {_text(job.get('ProcessingJobStatus'))}",
-                recommended_configuration="Review instance type and use Spot if fault-tolerant",
-                estimated_monthly_savings=0,
-                confidence="low",
-                reasoning=(
-                    f"Processing job {job_name} — review instance type for right-sizing and "
-                    "consider Spot instances for fault-tolerant processing workloads."
-                ),
-            )
-        ]
 
     def _analyze_studio_domain(
         self, domain_id: str, domain_name: str

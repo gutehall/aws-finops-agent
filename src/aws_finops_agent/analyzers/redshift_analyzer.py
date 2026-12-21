@@ -13,7 +13,7 @@ from typing import Any
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
-from aws_finops_agent.models import OptimizationRecommendation, PriceSource
+from aws_finops_agent.models import Evidence, OptimizationRecommendation, PriceSource
 from aws_finops_agent.services.aws_pricing_service import get_pricing_service
 from aws_finops_agent.utils.js_number import js_str, to_fixed
 
@@ -92,6 +92,9 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
     region = scan_region()
 
     price_source: PriceSource = "legacy-table"
+    # "share" when the node price is the $500 guess for a node type the table does not know.
+    evidence: Evidence | None = None
+    quoted = False
     try:
         dynamic_enabled = get_config("ENABLE_DYNAMIC_PRICING")
         use_dynamic = dynamic_enabled is not None and dynamic_enabled.lower() == "true"
@@ -100,12 +103,14 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
             quote = get_pricing_service().quote_on_demand_price("AmazonRedshift", node_type, region)
             estimated_monthly_cost = quote.price * node_count
             price_source = quote.source
-        else:
-            price_per_node = NODE_TYPE_PRICING.get(node_type.lower()) or 500
-            estimated_monthly_cost = price_per_node * node_count
+            quoted = True
     except Exception as error:
         logger.warning("Failed to get Redshift pricing for %s, using estimate: %s", node_type, error)
-        estimated_monthly_cost = node_count * 500  # Fallback estimate
+    if not quoted:
+        table_price = NODE_TYPE_PRICING.get(node_type.lower())
+        if table_price is None:
+            evidence = "share"
+        estimated_monthly_cost = (table_price or 500) * node_count
 
     # Check for paused cluster (compute billing is suspended while paused; only storage bills)
     if cluster.get("ClusterStatus") == "paused":
@@ -135,6 +140,10 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
         )
         return recommendations
 
+    # No datapoints (new cluster, or the metric query failed) is no evidence of low use.
+    if not cpu_metrics or not connections:
+        return recommendations
+
     # Check for idle cluster
     if avg_cpu < 5 and avg_connections < 1:
         recommendations.append(
@@ -150,6 +159,7 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
                 },
                 recommended_configuration={},
                 estimated_monthly_savings=estimated_monthly_cost,
+                evidence=evidence,
                 price_source=price_source,
                 confidence="HIGH",
                 action_type="TERMINATE",
@@ -163,10 +173,21 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
             )
         )
 
-    # Check for oversized cluster with sophisticated right-sizing
+    # Check for oversized cluster: fewer nodes by CPU with 30% headroom. On node types with
+    # local storage (not ra3) the remaining nodes must also hold the data, so the measured disk
+    # use sets a floor; without disk data there is no recommendation.
     if avg_cpu < 30 and node_count > 1:
-        # Optimal node count based on CPU utilization with 30% headroom
         recommended_nodes = max(1, math.ceil(node_count * (avg_cpu / 100) * 1.3))
+        if not node_type.lower().startswith("ra3"):
+            disk = _get_redshift_metric(
+                cluster_id, "PercentageDiskSpaceUsed", start_time, end_time
+            )
+            disk_pct = max((dp.get("Average") or 0 for dp in disk), default=None)
+            if disk_pct is None:
+                return recommendations
+            recommended_nodes = max(
+                recommended_nodes, math.ceil(node_count * (disk_pct / 100) * 1.3)
+            )
         price_per_node = estimated_monthly_cost / node_count
         recommended_cost = recommended_nodes * price_per_node
         savings = estimated_monthly_cost - recommended_cost
@@ -188,8 +209,10 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
                         "estimatedMonthlyCost": recommended_cost,
                     },
                     estimated_monthly_savings=savings,
+                    evidence=evidence,
                     price_source=price_source,
-                    confidence="HIGH" if avg_cpu < 20 else "MEDIUM",
+                    # CPU (and disk) only: memory and concurrency are not measured.
+                    confidence="MEDIUM",
                     action_type="SCALE",
                     reasoning=(
                         "Redshift cluster is oversized with low CPU utilization "

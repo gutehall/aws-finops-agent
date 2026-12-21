@@ -96,65 +96,68 @@ def _get_all_transit_gateways() -> list[dict[str, Any]]:
 
 
 def _get_transit_gateway_attachments(transit_gateway_id: str) -> list[dict[str, Any]]:
-    try:
-        attachments: list[dict[str, Any]] = []
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {
-                "Filters": [{"Name": "transit-gateway-id", "Values": [transit_gateway_id]}],
-                "MaxResults": 100,
-            }
-            if next_token:
-                params["NextToken"] = next_token
-            response = ec2_client.describe_transit_gateway_attachments(**params)
-            attachments.extend(response.get("TransitGatewayAttachments") or [])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-        return attachments
-    except Exception:
-        logger.warning("Could not get Transit Gateway attachments for %s", transit_gateway_id)
-        return []
+    # A failure raises: an unknown attachment list is not "no attachments".
+    attachments: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {
+            "Filters": [{"Name": "transit-gateway-id", "Values": [transit_gateway_id]}],
+            "MaxResults": 100,
+        }
+        if next_token:
+            params["NextToken"] = next_token
+        response = ec2_client.describe_transit_gateway_attachments(**params)
+        attachments.extend(response.get("TransitGatewayAttachments") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return attachments
 
 
-def _bytes_in_gb(dimensions: list[dict[str, str]], days: int) -> float:
+def _traffic_gb(dimensions: list[dict[str, str]], days: int) -> float | None:
+    """BytesIn + BytesOut in GB; None when neither metric has datapoints (unknown)."""
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=days)
-    response = cloudwatch_client.get_metric_statistics(
-        Namespace="AWS/TransitGateway",
-        MetricName="BytesIn",
-        Dimensions=dimensions,
-        StartTime=start_time,
-        EndTime=end_time,
-        Period=86400,  # Daily
-        Statistics=["Sum"],
-    )
-    total_bytes = sum(dp.get("Sum") or 0 for dp in response.get("Datapoints") or [])
-    return total_bytes / (1024 * 1024 * 1024)  # GB
+    total_bytes = 0.0
+    measured = False
+    for metric in ("BytesIn", "BytesOut"):
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/TransitGateway",
+            MetricName=metric,
+            Dimensions=dimensions,
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,  # Daily
+            Statistics=["Sum"],
+        )
+        datapoints = response.get("Datapoints") or []
+        measured = measured or bool(datapoints)
+        total_bytes += sum(dp.get("Sum") or 0 for dp in datapoints)
+    return total_bytes / (1024 * 1024 * 1024) if measured else None  # GB
 
 
-def _get_transit_gateway_data_transfer(transit_gateway_id: str, days: int = 30) -> float:
+def _get_transit_gateway_data_transfer(transit_gateway_id: str, days: int = 30) -> float | None:
     try:
-        return _bytes_in_gb([{"Name": "TransitGateway", "Value": transit_gateway_id}], days)
+        return _traffic_gb([{"Name": "TransitGateway", "Value": transit_gateway_id}], days)
     except Exception:
         logger.warning("Could not get data transfer metrics for %s", transit_gateway_id)
-        return 0
+        return None
 
 
 def _get_attachment_data_transfer(
     transit_gateway_id: str, attachment_id: str, days: int = 30
-) -> float:
+) -> float | None:
     try:
-        return _bytes_in_gb(
+        return _traffic_gb(
             [
                 {"Name": "TransitGateway", "Value": transit_gateway_id},
                 {"Name": "TransitGatewayAttachment", "Value": attachment_id},
             ],
             days,
         )
-    except Exception:
-        # Silently fail for individual attachments to avoid excessive logging
-        return 0
+    except Exception as error:
+        logger.warning("Could not get traffic for attachment %s: %r", attachment_id, error)
+        return None
 
 
 # Cost calculation helper functions
@@ -280,7 +283,10 @@ def _analyze_transit_gateway(
         )
         return recommendations
 
-    monthly_data_transfer_gb = _get_transit_gateway_data_transfer(transit_gateway_id, 30)
+    measured_gb = _get_transit_gateway_data_transfer(transit_gateway_id, 30)
+    # Volume-based advice below needs a measured volume.
+    volume_known = measured_gb is not None
+    monthly_data_transfer_gb = measured_gb or 0.0
     current_tgw_cost = _calculate_transit_gateway_cost(attachment_count, monthly_data_transfer_gb)
 
     # Analyze each attachment for usage
@@ -299,9 +305,14 @@ def _analyze_transit_gateway(
             }
         )
 
-    # Check for unused attachments (zero traffic over 30 days)
+    # Check for unused attachments: measured zero traffic (in and out) over 30 days, on an
+    # available VPC or VPN attachment. Peering and Connect attachments are left out (peering
+    # often carries failover routes; Connect rides on a transport attachment).
     unused = [
-        a for a in attachment_analysis if a["dataTransferGB"] == 0 and a["state"] == "available"
+        a for a in attachment_analysis
+        if a["dataTransferGB"] == 0
+        and a["state"] == "available"
+        and a["resourceType"] in ("vpc", "vpn")
     ]
     if unused:
         total_savings = len(unused) * _ATTACHMENT_MONTHLY
@@ -311,11 +322,12 @@ def _analyze_transit_gateway(
                 resource_type="TRANSIT_GATEWAY",
                 action_type="MODIFY",
                 estimated_monthly_savings=total_savings,
-                confidence="HIGH",
+                confidence="MEDIUM",
                 reasoning=(
                     f"Transit Gateway has {len(unused)} attachment(s) with zero data transfer "
                     "over the last 30 days. Removing unused attachments would save "
-                    f"${to_fixed(total_savings, 2)}/month."
+                    f"${to_fixed(total_savings, 2)}/month. Check first that none is a "
+                    "failover or disaster-recovery path."
                 ),
                 auto_executable=False,
                 current_configuration={
@@ -340,7 +352,7 @@ def _analyze_transit_gateway(
         )
 
     # Compare with VPC Peering for small deployments
-    if attachment_count <= 3 and monthly_data_transfer_gb < _LOW_DATA_VOLUME_GB:
+    if volume_known and attachment_count <= 3 and monthly_data_transfer_gb < _LOW_DATA_VOLUME_GB:
         comparison = _compare_transit_gateway_vs_vpc_peering(
             attachment_count, monthly_data_transfer_gb
         )
@@ -442,7 +454,7 @@ def _analyze_transit_gateway(
             )
 
     # If minimal attachments but not covered by VPC peering comparison above
-    if attachment_count == 1 and monthly_data_transfer_gb >= _LOW_DATA_VOLUME_GB:
+    if volume_known and attachment_count == 1 and monthly_data_transfer_gb >= _LOW_DATA_VOLUME_GB:
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=transit_gateway_id,

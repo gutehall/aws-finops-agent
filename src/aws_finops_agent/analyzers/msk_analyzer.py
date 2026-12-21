@@ -21,8 +21,15 @@ kafka_client = regional_client("kafka")
 cloudwatch_client = regional_client("cloudwatch")
 
 
+# MSK has no Price List lookup here: this per-broker figure is an assumption, so every
+# saving built on it is graded share.
+ASSUMED_BROKER_MONTHLY = 100
+
+
 @dataclass
 class MskMetrics:
+    """Cluster totals: the per-broker averages summed over every broker."""
+
     bytes_in_per_sec: float
     bytes_out_per_sec: float
     messages_in_per_sec: float
@@ -79,41 +86,80 @@ def _get_cluster_details(cluster_arn: str) -> dict[str, Any] | None:
         return None
 
 
-def _get_msk_metrics(cluster_name: str) -> MskMetrics:
+def _broker_ids(cluster_name: str) -> list[str]:
+    """Broker IDs with BytesInPerSec metrics: MSK publishes these per broker only."""
+    ids: dict[str, None] = {}
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {
+            "Namespace": "AWS/Kafka",
+            "MetricName": "BytesInPerSec",
+            "Dimensions": [{"Name": "Cluster Name", "Value": cluster_name}],
+        }
+        if next_token:
+            params["NextToken"] = next_token
+        response = cloudwatch_client.list_metrics(**params)
+        for metric in response.get("Metrics") or []:
+            dims = {d.get("Name"): d.get("Value") for d in metric.get("Dimensions") or []}
+            broker = dims.get("Broker ID")
+            if broker and set(dims) == {"Cluster Name", "Broker ID"}:
+                ids[broker] = None
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return list(ids)
+
+
+def _get_msk_metrics(cluster_name: str) -> MskMetrics | None:
+    """Cluster traffic, or None when unknown (no broker datapoints or a failed query)."""
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
+    measured = False
 
-    def average(metric_name: str) -> float:
+    def average(metric_name: str, broker_id: str) -> float:
+        nonlocal measured
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/Kafka",
             MetricName=metric_name,
-            Dimensions=[{"Name": "Cluster Name", "Value": cluster_name}],
+            Dimensions=[
+                {"Name": "Cluster Name", "Value": cluster_name},
+                {"Name": "Broker ID", "Value": broker_id},
+            ],
             StartTime=start_time,
             EndTime=end_time,
             Period=3600,
             Statistics=["Average"],
         )
         points = response.get("Datapoints") or []
+        measured = measured or bool(points)
         return sum(dp.get("Average") or 0 for dp in points) / len(points) if points else 0
 
     try:
-        bytes_in = average("BytesInPerSec")
-        bytes_out = average("BytesOutPerSec")
-        messages_in = average("MessagesInPerSec")
-        return MskMetrics(bytes_in, bytes_out, messages_in)
-    except Exception:
-        logger.warning("Could not fetch MSK metrics for %s", cluster_name)
-        return MskMetrics(0, 0, 0)
+        brokers = _broker_ids(cluster_name)
+        bytes_in = sum(average("BytesInPerSec", b) for b in brokers)
+        bytes_out = sum(average("BytesOutPerSec", b) for b in brokers)
+        messages_in = sum(average("MessagesInPerSec", b) for b in brokers)
+    except Exception as error:
+        logger.warning("Could not fetch MSK metrics for %s: %r", cluster_name, error)
+        return None
+    if not measured:
+        logger.info("No MSK broker metrics for %s: traffic unknown", cluster_name)
+        return None
+    return MskMetrics(bytes_in, bytes_out, messages_in)
 
 
 def _analyze_msk_cluster(
-    cluster: dict[str, Any] | None, metrics: MskMetrics
+    cluster: dict[str, Any] | None, metrics: MskMetrics | None
 ) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
     if not cluster or not cluster.get("ClusterArn") or not cluster.get("ClusterName"):
         return recommendations
+    if metrics is None:
+        return recommendations  # traffic unknown: no idle or right-size finding
     arn: str = cluster["ClusterArn"]
     broker_count: int = cluster.get("NumberOfBrokerNodes") or 1
+    # Broker count must stay a multiple of the number of Availability Zones (client subnets).
+    zones = len((cluster.get("BrokerNodeGroupInfo") or {}).get("ClientSubnets") or []) or 1
 
     # Check for idle MSK cluster
     if (
@@ -121,14 +167,16 @@ def _analyze_msk_cluster(
         and metrics.bytes_out_per_sec == 0
         and metrics.messages_in_per_sec == 0
     ):
-        estimated_monthly_cost = broker_count * 100  # Approximate $100/month per broker
+        estimated_monthly_cost = broker_count * ASSUMED_BROKER_MONTHLY
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=arn,
                 resource_type="MSK",
                 action_type="TERMINATE",
                 estimated_monthly_savings=estimated_monthly_cost,
-                confidence="HIGH",
+                evidence="share",
+                # Zero traffic for a week can be a standby or DR cluster.
+                confidence="MEDIUM",
                 reasoning=(
                     "MSK cluster appears idle (no message traffic). Cluster with "
                     f"{broker_count} broker(s) is incurring costs."
@@ -142,9 +190,9 @@ def _analyze_msk_cluster(
 
     # Check for right-sizing opportunity (low utilization)
     avg_throughput_mbps = (metrics.bytes_in_per_sec + metrics.bytes_out_per_sec) / (1024 * 1024)
-    if broker_count > 1 and avg_throughput_mbps < 10:
-        recommended_brokers = max(1, math.ceil(broker_count / 2))
-        savings = (broker_count - recommended_brokers) * 100
+    if broker_count > zones and avg_throughput_mbps < 10:
+        recommended_brokers = max(zones, math.ceil(broker_count / 2 / zones) * zones)
+        savings = (broker_count - recommended_brokers) * ASSUMED_BROKER_MONTHLY
         if savings > 50:
             recommendations.append(
                 OptimizationRecommendation(
@@ -152,6 +200,7 @@ def _analyze_msk_cluster(
                     resource_type="MSK",
                     action_type="RESIZE",
                     estimated_monthly_savings=savings,
+                    evidence="share",
                     confidence="MEDIUM",
                     reasoning=(
                         f"MSK cluster has low throughput ({to_fixed(avg_throughput_mbps, 2)} "

@@ -47,8 +47,12 @@ THRESHOLDS = {
     "LOW_TRAFFIC_DAILY_GB": 15,
     "MULTI_AZ_MIN_NAT_COUNT": 2,
     "MIN_NAT_INSTANCE_SAVINGS": 10,
-    "NAT_GATEWAY_MONTHLY_FIXED": 32.85,
+    "NAT_GATEWAY_MONTHLY_FIXED": 32.85,  # NAT_GATEWAY_HOUR * 730
 }
+
+_MONTH_HOURS = 730
+# Traffic through a NAT gateway: outbound to the destination plus the replies back.
+_NAT_BYTE_METRICS = ("BytesOutToDestination", "BytesInFromDestination")
 
 UtilizationTier = Literal["IDLE", "LOW", "MODERATE", "HIGH"]
 
@@ -83,34 +87,41 @@ class NatGatewayAnalyzer:
             if not vpc_id:
                 continue
 
-            try:
-                nat_gateways = self._get_nat_gateways_for_vpc(vpc_id)
-                vpc_endpoints = self._get_vpc_endpoints_for_vpc(vpc_id)
+            # Listing errors raise: the registry reports a failed result.
+            nat_gateways = self._get_nat_gateways_for_vpc(vpc_id)
+            vpc_endpoints = self._get_vpc_endpoints_for_vpc(vpc_id)
 
-                resource_count += len(nat_gateways)
+            resource_count += len(nat_gateways)
 
-                subnet_ids = [ng["SubnetId"] for ng in nat_gateways if ng.get("SubnetId")]
-                subnet_az_map = self._get_subnet_az_map(subnet_ids)
+            subnet_ids = [ng["SubnetId"] for ng in nat_gateways if ng.get("SubnetId")]
+            subnet_az_map = self._get_subnet_az_map(subnet_ids)
 
-                for nat in nat_gateways:
-                    nat_waste, nat_recs = self._analyze_nat_gateway(nat, vpc_id)
-                    waste_detected.extend(nat_waste)
-                    recommendations.extend(nat_recs)
+            flagged: set[str] = set()
+            for nat in nat_gateways:
+                nat_waste, nat_recs = self._analyze_nat_gateway(nat, vpc_id)
+                waste_detected.extend(nat_waste)
+                recommendations.extend(nat_recs)
+                flagged.update(w.resource_id for w in nat_waste)
+                flagged.update(r.resource_id for r in nat_recs)
 
-                    # Estimate monthly cost for total (fixed hourly + data charges)
-                    total_monthly_cost += THRESHOLDS["NAT_GATEWAY_MONTHLY_FIXED"]
+                # Estimate monthly cost for total (fixed hourly + data charges)
+                total_monthly_cost += THRESHOLDS["NAT_GATEWAY_MONTHLY_FIXED"]
 
-                recommendations.extend(
-                    self._analyze_multi_az_nat_gateways(vpc_id, nat_gateways, subnet_az_map)
+            # Consolidation saves the fixed cost of gateways that have no finding of their
+            # own; an idle or convertible gateway's cost is already counted there.
+            recommendations.extend(
+                self._analyze_multi_az_nat_gateways(
+                    vpc_id,
+                    [ng for ng in nat_gateways if ng.get("NatGatewayId") not in flagged],
+                    subnet_az_map,
                 )
+            )
 
-                endpoint_recs, endpoint_waste = self._analyze_vpc_endpoint_opportunities(
-                    vpc_id, nat_gateways, vpc_endpoints
-                )
-                recommendations.extend(endpoint_recs)
-                waste_detected.extend(endpoint_waste)
-            except Exception:
-                logger.exception("Error analyzing VPC %s:", vpc_id)
+            endpoint_recs, endpoint_waste = self._analyze_vpc_endpoint_opportunities(
+                vpc_id, nat_gateways, vpc_endpoints
+            )
+            recommendations.extend(endpoint_recs)
+            waste_detected.extend(endpoint_waste)
 
         return ServiceAnalysisResult(
             service_name=self.service_name,
@@ -132,83 +143,67 @@ class NatGatewayAnalyzer:
         return self.analyze().recommendations
 
     def _get_all_vpcs(self) -> list[dict[str, Any]]:
-        try:
-            vpcs: list[dict[str, Any]] = []
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {}
-                if next_token:
-                    params["NextToken"] = next_token
-                response = ec2_client.describe_vpcs(**params)
-                vpcs.extend(response.get("Vpcs") or [])
-                next_token = response.get("NextToken")
-                if not next_token:
-                    break
-            return vpcs
-        except Exception:
-            logger.exception("Error getting VPCs")
-            return []
+        vpcs: list[dict[str, Any]] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {}
+            if next_token:
+                params["NextToken"] = next_token
+            response = ec2_client.describe_vpcs(**params)
+            vpcs.extend(response.get("Vpcs") or [])
+            next_token = response.get("NextToken")
+            if not next_token:
+                break
+        return vpcs
 
     def _get_nat_gateways_for_vpc(self, vpc_id: str) -> list[dict[str, Any]]:
-        try:
-            nat_gateways: list[dict[str, Any]] = []
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {
-                    "Filter": [
-                        {"Name": "vpc-id", "Values": [vpc_id]},
-                        {"Name": "state", "Values": ["available"]},
-                    ]
-                }
-                if next_token:
-                    params["NextToken"] = next_token
-                response = ec2_client.describe_nat_gateways(**params)
-                page = list(response.get("NatGateways") or [])
-                for nat in page:
-                    record_identity(id=nat.get("NatGatewayId"), tags=nat.get("Tags"))
-                nat_gateways.extend(page)
-                next_token = response.get("NextToken")
-                if not next_token:
-                    break
-            return nat_gateways
-        except Exception:
-            logger.exception("Error getting NAT Gateways for VPC %s:", vpc_id)
-            return []
+        nat_gateways: list[dict[str, Any]] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "Filter": [
+                    {"Name": "vpc-id", "Values": [vpc_id]},
+                    {"Name": "state", "Values": ["available"]},
+                ]
+            }
+            if next_token:
+                params["NextToken"] = next_token
+            response = ec2_client.describe_nat_gateways(**params)
+            page = list(response.get("NatGateways") or [])
+            for nat in page:
+                record_identity(id=nat.get("NatGatewayId"), tags=nat.get("Tags"))
+            nat_gateways.extend(page)
+            next_token = response.get("NextToken")
+            if not next_token:
+                break
+        return nat_gateways
 
     def _get_vpc_endpoints_for_vpc(self, vpc_id: str) -> list[dict[str, Any]]:
-        try:
-            endpoints: list[dict[str, Any]] = []
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {"Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]}
-                if next_token:
-                    params["NextToken"] = next_token
-                response = ec2_client.describe_vpc_endpoints(**params)
-                page = list(response.get("VpcEndpoints") or [])
-                for endpoint in page:
-                    record_identity(id=endpoint.get("VpcEndpointId"), tags=endpoint.get("Tags"))
-                endpoints.extend(page)
-                next_token = response.get("NextToken")
-                if not next_token:
-                    break
-            return endpoints
-        except Exception:
-            logger.exception("Error getting VPC Endpoints for VPC %s:", vpc_id)
-            return []
+        endpoints: list[dict[str, Any]] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]}
+            if next_token:
+                params["NextToken"] = next_token
+            response = ec2_client.describe_vpc_endpoints(**params)
+            page = list(response.get("VpcEndpoints") or [])
+            for endpoint in page:
+                record_identity(id=endpoint.get("VpcEndpointId"), tags=endpoint.get("Tags"))
+            endpoints.extend(page)
+            next_token = response.get("NextToken")
+            if not next_token:
+                break
+        return endpoints
 
     def _get_subnet_az_map(self, subnet_ids: list[str]) -> dict[str, str]:
         if not subnet_ids:
             return {}
-        try:
-            response = ec2_client.describe_subnets(SubnetIds=subnet_ids)
-            out: dict[str, str] = {}
-            for subnet in response.get("Subnets") or []:
-                if subnet.get("SubnetId") and subnet.get("AvailabilityZone"):
-                    out[subnet["SubnetId"]] = subnet["AvailabilityZone"]
-            return out
-        except Exception:
-            logger.exception("Error getting subnet AZ map")
-            return {}
+        response = ec2_client.describe_subnets(SubnetIds=subnet_ids)
+        out: dict[str, str] = {}
+        for subnet in response.get("Subnets") or []:
+            if subnet.get("SubnetId") and subnet.get("AvailabilityZone"):
+                out[subnet["SubnetId"]] = subnet["AvailabilityZone"]
+        return out
 
     @staticmethod
     def _get_utilization_tier(avg_daily_data_gb: float) -> UtilizationTier:
@@ -234,22 +229,14 @@ class NatGatewayAnalyzer:
             end_time = datetime.now(timezone.utc)
             start_time = end_time - timedelta(days=7)
 
-            bytes_out_response = cloudwatch_client.get_metric_statistics(
-                Namespace="AWS/NatGateway",
-                MetricName="BytesOutToDestination",
-                Dimensions=[{"Name": "NatGatewayId", "Value": nat_id}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,
-                Statistics=["Sum"],
-            )
-            total_bytes_out = _sum_datapoints(bytes_out_response)
+            total_bytes = self._nat_bytes(nat_id, start_time, end_time)
+            if total_bytes is None:
+                return waste, recs  # no datapoints: traffic unknown, not idle
 
-            monthly_data_gb = (total_bytes_out / (1024 * 1024 * 1024)) * (30 / 7)
+            monthly_data_gb = (total_bytes / (1024 * 1024 * 1024)) * (30 / 7)
             avg_daily_data_gb = monthly_data_gb / 30
 
-            monthly_hours = 24 * 30
-            current_monthly_cost = (NETWORK_PRICING["NAT_GATEWAY_HOUR"] * monthly_hours) + (
+            current_monthly_cost = (NETWORK_PRICING["NAT_GATEWAY_HOUR"] * _MONTH_HOURS) + (
                 NETWORK_PRICING["NAT_GATEWAY_DATA_GB"] * monthly_data_gb
             )
 
@@ -322,6 +309,26 @@ class NatGatewayAnalyzer:
 
         return waste, recs
 
+    @staticmethod
+    def _nat_bytes(nat_id: str, start_time: datetime, end_time: datetime) -> float | None:
+        """Bytes through the gateway in the window; None when no metric has datapoints.
+        A failed query raises (callers catch it per gateway)."""
+        total = 0.0
+        measured = False
+        for metric in _NAT_BYTE_METRICS:
+            response = cloudwatch_client.get_metric_statistics(
+                Namespace="AWS/NatGateway",
+                MetricName=metric,
+                Dimensions=[{"Name": "NatGatewayId", "Value": nat_id}],
+                StartTime=start_time,
+                EndTime=end_time,
+                Period=86400,
+                Statistics=["Sum"],
+            )
+            measured = measured or bool(response.get("Datapoints"))
+            total += _sum_datapoints(response)
+        return total if measured else None
+
     def _analyze_multi_az_nat_gateways(
         self, vpc_id: str, nat_gateways: list[dict[str, Any]], subnet_az_map: dict[str, str]
     ) -> list[RightSizingRecommendation]:
@@ -378,86 +385,78 @@ class NatGatewayAnalyzer:
         recommendations: list[RightSizingRecommendation] = []
         waste: list[WasteDetectionResult] = []
 
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=30)
         try:
-            if nat_gateways:
-                nat_gateway = nat_gateways[0]
+            total_bytes_out = 0.0
+            for nat_gateway in nat_gateways:
                 nat_id = nat_gateway.get("NatGatewayId")
                 if nat_id:
-                    end_time = datetime.now(timezone.utc)
-                    start_time = end_time - timedelta(days=30)
-
-                    bytes_out_response = cloudwatch_client.get_metric_statistics(
-                        Namespace="AWS/NatGateway",
-                        MetricName="BytesOutToDestination",
-                        Dimensions=[{"Name": "NatGatewayId", "Value": nat_id}],
-                        StartTime=start_time,
-                        EndTime=end_time,
-                        Period=86400,
-                        Statistics=["Sum"],
-                    )
-                    total_bytes_out = _sum_datapoints(bytes_out_response)
-
-                    monthly_data_gb = total_bytes_out / (1024 * 1024 * 1024)
-                    estimated_endpointable_traffic = monthly_data_gb * 0.4
-
-                    if estimated_endpointable_traffic > 100:
-                        nat_gateway_data_cost = (
-                            NETWORK_PRICING["NAT_GATEWAY_DATA_GB"] * estimated_endpointable_traffic
-                        )
-                        interface_endpoint_cost = NETWORK_PRICING["VPC_ENDPOINT_HOUR"] * 24 * 30 * 2
-                        interface_endpoint_data_cost = (
-                            NETWORK_PRICING["VPC_ENDPOINT_DATA_GB"]
-                            * estimated_endpointable_traffic
-                            * 0.5
-                        )
-                        endpoint_monthly_cost = interface_endpoint_cost + interface_endpoint_data_cost
-                        monthly_savings = nat_gateway_data_cost - endpoint_monthly_cost
-
-                        if monthly_savings > 20:
-                            recommendations.append(
-                                RightSizingRecommendation(
-                                    resource_id=f"{vpc_id}/network-routing",
-                                    resource_type="NETWORK_ROUTING",
-                                    current_configuration=json_stringify(
-                                        {
-                                            "vpcId": vpc_id,
-                                            "natGateways": len(nat_gateways),
-                                            "estimatedMonthlyDataGB": to_fixed(monthly_data_gb, 2),
-                                            "natGatewayDataCost": to_fixed(nat_gateway_data_cost, 2),
-                                            "natGatewayHourlyCost": to_fixed(
-                                                NETWORK_PRICING["NAT_GATEWAY_HOUR"] * 24 * 30, 2
-                                            ),
-                                        }
-                                    ),
-                                    recommended_configuration=json_stringify(
-                                        {
-                                            "vpcEndpoints": (
-                                                "S3 (Gateway - free), DynamoDB (Gateway - free), "
-                                                "EC2/Lambda (Interface)"
-                                            ),
-                                            "estimatedMonthlyCost": to_fixed(
-                                                endpoint_monthly_cost, 2
-                                            ),
-                                            "estimatedSavings": to_fixed(monthly_savings, 2),
-                                        }
-                                    ),
-                                    estimated_monthly_savings=monthly_savings,
-                                    evidence="share",
-                                    confidence="medium",
-                                    reasoning=(
-                                        f"VPC Endpoints could save ~${to_fixed(monthly_savings, 2)}"
-                                        "/month by avoiding NAT Gateway data charges for AWS "
-                                        "services."
-                                    ),
-                                )
-                            )
-
-            for endpoint in vpc_endpoints:
-                endpoint_waste = self._analyze_idle_endpoint(endpoint)
-                if endpoint_waste:
-                    waste.append(endpoint_waste)
+                    total_bytes_out += self._nat_bytes(nat_id, start_time, end_time) or 0
         except Exception:
-            logger.exception("Error analyzing VPC Endpoint opportunities for VPC %s:", vpc_id)
+            logger.exception("Error getting NAT Gateway traffic for VPC %s:", vpc_id)
+            nat_gateways = []  # traffic unknown: no endpoint recommendation
+        if nat_gateways:
+            monthly_data_gb = total_bytes_out / (1024 * 1024 * 1024)
+            # Share of NAT traffic assumed to go to AWS services (not measured).
+            estimated_endpointable_traffic = monthly_data_gb * 0.4
+
+            if estimated_endpointable_traffic > 100:
+                nat_gateway_data_cost = (
+                    NETWORK_PRICING["NAT_GATEWAY_DATA_GB"] * estimated_endpointable_traffic
+                )
+                interface_endpoint_cost = NETWORK_PRICING["VPC_ENDPOINT_HOUR"] * _MONTH_HOURS * 2
+                interface_endpoint_data_cost = (
+                    NETWORK_PRICING["VPC_ENDPOINT_DATA_GB"]
+                    * estimated_endpointable_traffic
+                    * 0.5
+                )
+                endpoint_monthly_cost = interface_endpoint_cost + interface_endpoint_data_cost
+                monthly_savings = nat_gateway_data_cost - endpoint_monthly_cost
+
+                if monthly_savings > 20:
+                    recommendations.append(
+                        RightSizingRecommendation(
+                            resource_id=f"{vpc_id}/network-routing",
+                            resource_type="NETWORK_ROUTING",
+                            current_configuration=json_stringify(
+                                {
+                                    "vpcId": vpc_id,
+                                    "natGateways": len(nat_gateways),
+                                    "estimatedMonthlyDataGB": to_fixed(monthly_data_gb, 2),
+                                    "natGatewayDataCost": to_fixed(nat_gateway_data_cost, 2),
+                                    "natGatewayHourlyCost": to_fixed(
+                                        NETWORK_PRICING["NAT_GATEWAY_HOUR"] * _MONTH_HOURS, 2
+                                    ),
+                                }
+                            ),
+                            recommended_configuration=json_stringify(
+                                {
+                                    "vpcEndpoints": (
+                                        "S3 (Gateway - free), DynamoDB (Gateway - free), "
+                                        "EC2/Lambda (Interface)"
+                                    ),
+                                    "estimatedMonthlyCost": to_fixed(
+                                        endpoint_monthly_cost, 2
+                                    ),
+                                    "estimatedSavings": to_fixed(monthly_savings, 2),
+                                }
+                            ),
+                            estimated_monthly_savings=monthly_savings,
+                            evidence="share",
+                            confidence="medium",
+                            reasoning=(
+                                f"VPC Endpoints could save ~${to_fixed(monthly_savings, 2)}"
+                                "/month by avoiding NAT Gateway data charges for AWS "
+                                "services."
+                            ),
+                        )
+                    )
+
+        for endpoint in vpc_endpoints:
+            endpoint_waste = self._analyze_idle_endpoint(endpoint)
+            if endpoint_waste:
+                waste.append(endpoint_waste)
 
         return recommendations, waste
 
@@ -479,10 +478,12 @@ class NatGatewayAnalyzer:
                 Period=86400,
                 Statistics=["Sum"],
             )
+            if not bytes_response.get("Datapoints"):
+                return None  # no data is unknown use, not an unused endpoint
             total_bytes = _sum_datapoints(bytes_response)
 
             monthly_data_gb = total_bytes / (1024 * 1024 * 1024)
-            monthly_cost = (NETWORK_PRICING["VPC_ENDPOINT_HOUR"] * 24 * 30) + (
+            monthly_cost = (NETWORK_PRICING["VPC_ENDPOINT_HOUR"] * _MONTH_HOURS) + (
                 NETWORK_PRICING["VPC_ENDPOINT_DATA_GB"] * monthly_data_gb
             )
 
@@ -503,6 +504,6 @@ class NatGatewayAnalyzer:
                     auto_remediable=False,
                 )
         except Exception:
-            pass  # Metrics might not be available, skip
+            logger.warning("No BytesProcessed metric for VPC endpoint %s", endpoint_id)
 
         return None

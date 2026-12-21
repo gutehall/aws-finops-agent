@@ -22,7 +22,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -328,6 +328,93 @@ def _term_match(field: str, value: str) -> dict[str, str]:
     return {"Type": "TERM_MATCH", "Field": field, "Value": value}
 
 
+# EC2 `PlatformDetails` -> Price List `operatingSystem` (the part before " with SQL Server").
+_EC2_OPERATING_SYSTEMS: dict[str, str] = {
+    "Linux/UNIX": "Linux",
+    "Windows": "Windows",
+    "Red Hat Enterprise Linux": "RHEL",
+    "Red Hat Enterprise Linux with HA": "Red Hat Enterprise Linux with HA",
+    "SUSE Linux": "SUSE",
+    "Ubuntu Pro": "Ubuntu Pro",
+    "Linux": "Linux",
+}
+_SQL_SERVER_EDITIONS: dict[str, str] = {
+    "Standard": "SQL Std", "Enterprise": "SQL Ent", "Web": "SQL Web",
+}
+
+
+def ec2_price_attributes(instance: Mapping[str, Any]) -> dict[str, str] | None:
+    """Price List overrides for an instance's OS, licensed software and tenancy.
+
+    {} for Linux on shared tenancy (the default filters). None when the platform or tenancy
+    has no known Price List mapping (e.g. dedicated hosts, which bill per host).
+    """
+    details = instance.get("PlatformDetails") or (
+        "Windows" if (instance.get("Platform") or "").lower() == "windows" else "Linux/UNIX"
+    )
+    base, _, sql = details.partition(" with SQL Server ")
+    os_name = _EC2_OPERATING_SYSTEMS.get(base)
+    edition = _SQL_SERVER_EDITIONS.get(sql) if sql else "NA"
+    tenancy = {"default": "Shared", "dedicated": "Dedicated"}.get(
+        (instance.get("Placement") or {}).get("Tenancy") or "default"
+    )
+    if os_name is None or edition is None or tenancy is None:
+        return None
+    attrs: dict[str, str] = {}
+    if os_name != "Linux":
+        attrs["operatingSystem"] = os_name
+    if edition != "NA":
+        attrs["preInstalledSw"] = edition
+    if os_name == "Windows":
+        attrs["licenseModel"] = "No License required"  # Windows license is in the price
+    if tenancy != "Shared":
+        attrs["tenancy"] = tenancy
+    return attrs
+
+
+# RDS `Engine` -> Price List (`databaseEngine`, `databaseEdition` or None).
+_RDS_ENGINES: dict[str, tuple[str, str | None]] = {
+    "mysql": ("MySQL", None),
+    "postgres": ("PostgreSQL", None),
+    "mariadb": ("MariaDB", None),
+    "oracle-ee": ("Oracle", "Enterprise"),
+    "oracle-ee-cdb": ("Oracle", "Enterprise"),
+    "oracle-se2": ("Oracle", "Standard Two"),
+    "oracle-se2-cdb": ("Oracle", "Standard Two"),
+    "sqlserver-ee": ("SQL Server", "Enterprise"),
+    "sqlserver-se": ("SQL Server", "Standard"),
+    "sqlserver-ex": ("SQL Server", "Express"),
+    "sqlserver-web": ("SQL Server", "Web"),
+}
+_RDS_LICENSES: dict[str, str] = {
+    "license-included": "License included",
+    "bring-your-own-license": "Bring your own license",
+    "general-public-license": "No license required",
+    "postgresql-license": "No license required",
+}
+
+
+def rds_price_attributes(instance: Mapping[str, Any]) -> dict[str, str] | None:
+    """Price List overrides for an RDS instance's engine, edition and license model (per
+    instance, Single-AZ: callers double for Multi-AZ). {} for MySQL without a license; None
+    when the engine or license has no known mapping.
+    """
+    engine = _RDS_ENGINES.get((instance.get("Engine") or "").lower())
+    license_model = instance.get("LicenseModel")
+    license_name = _RDS_LICENSES.get(license_model) if license_model else "No license required"
+    if engine is None or license_name is None:
+        return None
+    database_engine, edition = engine
+    attrs: dict[str, str] = {}
+    if database_engine != "MySQL":
+        attrs["databaseEngine"] = database_engine
+    if edition:
+        attrs["databaseEdition"] = edition
+    if license_name != "No license required":
+        attrs["licenseModel"] = license_name
+    return attrs
+
+
 class PricingError(Exception):
     """No price from the Price List API nor from the embedded tables."""
 
@@ -349,11 +436,21 @@ class AWSPricingService:
         return self.quote_on_demand_price(service_code, instance_type, region).price
 
     def quote_on_demand_price(
-        self, service_code: str, instance_type: str, region: str
+        self,
+        service_code: str,
+        instance_type: str,
+        region: str,
+        attributes: Mapping[str, str] | None = None,
     ) -> PriceQuote:
         """On-demand price with its source: the Price List API (or its cached quote), else
         the embedded fallback table. Raises PricingError when neither has a price.
+
+        `attributes` are Price List fields that replace or add to the default filters, e.g.
+        `ec2_price_attributes` / `rds_price_attributes`. Without them the key is unchanged,
+        so cached default (Linux shared, MySQL Single-AZ) quotes stay valid. The embedded
+        tables only hold those defaults, so a fallback for other attributes understates.
         """
+        attrs = dict(sorted((attributes or {}).items()))
 
         def fallback(error: Exception) -> PriceQuote:
             logger.warning(
@@ -373,9 +470,14 @@ class AWSPricingService:
                 f"Unable to determine pricing for {service_code} {instance_type} in {region}"
             ) from error
 
+        key = f"ondemand|{service_code}|{instance_type}|{region}"
+        if attrs:
+            key += "|" + ",".join(f"{k}={v}" for k, v in attrs.items())
         return _cached_quote(
-            f"ondemand|{service_code}|{instance_type}|{region}",
-            lambda: self._fetch_price_from_api(service_code, instance_type, region),
+            key,
+            (lambda: self._fetch_price_from_api(service_code, instance_type, region, attrs))
+            if attrs
+            else (lambda: self._fetch_price_from_api(service_code, instance_type, region)),
             fallback,
         )
 
@@ -556,9 +658,21 @@ class AWSPricingService:
 
     # ------------------------------------------------------------------ Price List
 
-    def _fetch_price_from_api(self, service_code: str, instance_type: str, region: str) -> float:
+    def _fetch_price_from_api(
+        self,
+        service_code: str,
+        instance_type: str,
+        region: str,
+        attributes: Mapping[str, str] | None = None,
+    ) -> float:
         aws_service_code = _SERVICE_CODES.get(service_code) or service_code
         filters = self._build_pricing_filters(aws_service_code, instance_type, region)
+        if attributes:
+            fields = {f["Field"] for f in filters}
+            filters = [
+                _term_match(f["Field"], attributes[f["Field"]]) if f["Field"] in attributes else f
+                for f in filters
+            ] + [_term_match(k, v) for k, v in attributes.items() if k not in fields]
         response = self._pricing.get_products(
             ServiceCode=aws_service_code, Filters=filters, MaxResults=10
         )

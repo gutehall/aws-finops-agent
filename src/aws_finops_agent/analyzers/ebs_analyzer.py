@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import time
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
@@ -19,7 +20,7 @@ from aws_finops_agent.models import (
     ServiceMetrics,
     WasteDetectionResult,
 )
-from aws_finops_agent.utils.js_number import js_str
+from aws_finops_agent.utils.js_number import js_str, to_fixed
 
 if TYPE_CHECKING:
     from aws_finops_agent.aws.context import ScanContext
@@ -27,6 +28,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 ec2_client = regional_client("ec2")
+cloudwatch_client = regional_client("cloudwatch")
 
 # Legacy EBS pricing per GB/month - eu-west-1, updated 2026-03
 EBS_PRICING_LEGACY: dict[str, float] = {
@@ -49,6 +51,10 @@ _GP3_FREE_IOPS = 3000
 _GP3_FREE_THROUGHPUT_MBPS = 125
 _GP3_EXTRA_IOPS_PRICE = 0.005
 _GP3_EXTRA_THROUGHPUT_PRICE = 0.04
+_GP3_MAX_IOPS = 16000
+# sc1 is for cold, sequential data. Average IOPS below this over the window counts as cold.
+_SC1_MAX_AVG_IOPS = 5.0
+_IO_WINDOW_DAYS = 7
 
 
 def _text(value: Any) -> str:
@@ -234,30 +240,112 @@ class EBSAnalyzer:
                     },
                 )
 
-        # Recommend Cold HDD (sc1) for infrequently accessed large volumes
+        # Cold HDD only when measured I/O is low: size alone is not evidence of cold data.
         if volume_type in ("gp2", "gp3") and size_gb > 500:
-            current_cost = cost
-            sc1_cost = size_gb * pricing["sc1"]
-            savings = current_cost - sc1_cost
+            usage = _volume_io(volume_id)
+            if usage is not None and usage.avg_iops < _SC1_MAX_AVG_IOPS:
+                current_cost = cost
+                sc1_cost = size_gb * pricing["sc1"]
+                savings = current_cost - sc1_cost
 
-            if savings > 10:
-                # Significant savings for large volumes
-                return RightSizingRecommendation(
-                    resource_id=volume_id,
-                    resource_type="EBS Volume",
-                    current_configuration=f"{volume_type} ({size} GB)",
-                    recommended_configuration=f"sc1 ({size} GB)",
-                    estimated_monthly_savings=savings,
-                    confidence="medium",
-                    reasoning=(
-                        f"Large volume ({size} GB) could use Cold HDD for infrequently accessed "
-                        "data with 70-85% cost savings"
-                    ),
-                    metrics={
-                        "sizeGB": size_gb,
-                        "currentCost": current_cost,
-                        "recommendedCost": sc1_cost,
-                    },
-                )
+                if savings > 10:
+                    return RightSizingRecommendation(
+                        resource_id=volume_id,
+                        resource_type="EBS Volume",
+                        current_configuration=f"{volume_type} ({size} GB)",
+                        recommended_configuration=f"sc1 ({size} GB)",
+                        estimated_monthly_savings=savings,
+                        confidence="medium",
+                        evidence="share",
+                        reasoning=(
+                            f"Large volume ({size} GB) averaged {to_fixed(usage.avg_iops, 2)} "
+                            "IOPS over 7 days and could use Cold HDD for infrequently accessed "
+                            "data. sc1 is a poor fit for random or latency-sensitive I/O."
+                        ),
+                        metrics={
+                            "sizeGB": size_gb,
+                            "avgIops": usage.avg_iops,
+                            "currentCost": current_cost,
+                            "recommendedCost": sc1_cost,
+                        },
+                    )
+
+        # io1/io2: gp3 is cheaper when provisioned IOPS fit gp3 and measured peaks fit too.
+        if volume_type in ("io1", "io2"):
+            provisioned = volume.get("Iops") or 0
+            if 0 < provisioned <= _GP3_MAX_IOPS:
+                usage = _volume_io(volume_id)
+                if usage is not None and usage.peak_iops <= _GP3_MAX_IOPS:
+                    gp3_iops = max(_GP3_FREE_IOPS, min(_GP3_MAX_IOPS, provisioned))
+                    gp3_cost = (
+                        size_gb * pricing["gp3"]
+                        + max(0, gp3_iops - _GP3_FREE_IOPS) * _GP3_EXTRA_IOPS_PRICE
+                    )
+                    savings = cost - gp3_cost
+                    if savings > 1:
+                        return RightSizingRecommendation(
+                            resource_id=volume_id,
+                            resource_type="EBS Volume",
+                            current_configuration=f"{volume_type} ({size} GB, {js_str(provisioned)} IOPS)",
+                            recommended_configuration=f"gp3 ({size} GB, {js_str(gp3_iops)} IOPS)",
+                            estimated_monthly_savings=savings,
+                            confidence="medium",
+                            evidence="share",
+                            reasoning=(
+                                f"{volume_type} volume provisioned at {js_str(provisioned)} IOPS "
+                                f"peaked at {to_fixed(usage.peak_iops, 1)} IOPS over 7 days. "
+                                "gp3 covers that IOPS range at a lower GB and IOPS price."
+                            ),
+                            metrics={
+                                "sizeGB": size_gb,
+                                "provisionedIops": float(provisioned),
+                                "peakIops": usage.peak_iops,
+                                "currentCost": cost,
+                                "recommendedCost": gp3_cost,
+                            },
+                        )
 
         return None
+
+
+class _VolumeIo:
+    def __init__(self, avg_iops: float, peak_iops: float) -> None:
+        self.avg_iops = avg_iops
+        self.peak_iops = peak_iops
+
+
+def _volume_io(volume_id: str) -> _VolumeIo | None:
+    """Average and peak IOPS over 7 days, or None when either metric has no datapoints."""
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=_IO_WINDOW_DAYS)
+    reads = _volume_ops(volume_id, "VolumeReadOps", start_time, end_time)
+    writes = _volume_ops(volume_id, "VolumeWriteOps", start_time, end_time)
+    if not reads or not writes:
+        return None
+    by_hour: dict[datetime, float] = {}
+    for point in reads + writes:
+        stamp = point.get("Timestamp")
+        if stamp is None:
+            continue
+        by_hour[stamp] = by_hour.get(stamp, 0.0) + float(point.get("Sum") or 0)
+    if not by_hour:
+        return None
+    hourly_iops = [ops / 3600 for ops in by_hour.values()]
+    window_seconds = _IO_WINDOW_DAYS * 86400
+    total_ops = sum(by_hour.values())
+    return _VolumeIo(avg_iops=total_ops / window_seconds, peak_iops=max(hourly_iops))
+
+
+def _volume_ops(
+    volume_id: str, metric_name: str, start_time: datetime, end_time: datetime
+) -> list[dict[str, Any]]:
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="AWS/EBS",
+        MetricName=metric_name,
+        Dimensions=[{"Name": "VolumeId", "Value": volume_id}],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=3600,
+        Statistics=["Sum"],
+    )
+    return list(response.get("Datapoints") or [])

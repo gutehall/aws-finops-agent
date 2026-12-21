@@ -132,6 +132,7 @@ class NodegroupDetail:
     min_size: int
     max_size: int
     desired_size: int
+    capacity_type: str = "ON_DEMAND"
 
 
 @dataclass
@@ -255,6 +256,7 @@ def _analyze_eks_cluster(
                 min_size=min_size,
                 max_size=max_size,
                 desired_size=desired_size,
+                capacity_type=nodegroup.get("capacityType") or "ON_DEMAND",
             )
         )
 
@@ -263,16 +265,17 @@ def _analyze_eks_cluster(
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
 
-    cpu_metrics = _get_eks_metrics(name, "CPUUtilization", start_time, end_time)
-    memory_metrics = _get_eks_metrics(name, "MemoryUtilization", start_time, end_time)
+    # Container Insights metric names; they exist only when Container Insights is on.
+    cpu_metrics = _get_eks_metrics(name, "node_cpu_utilization", start_time, end_time)
+    memory_metrics = _get_eks_metrics(name, "node_memory_utilization", start_time, end_time)
     avg_cpu = _calculate_average(cpu_metrics)
     avg_memory = _calculate_average(memory_metrics)
+    pod_metrics = _get_eks_metrics(name, "node_number_of_running_pods", start_time, end_time)
+    # No datapoints (Container Insights off, or the query failed) is no evidence of low use:
+    # no idle, oversized, consolidation or utilization-based node findings.
+    has_metrics = bool(cpu_metrics) and bool(memory_metrics)
 
-    pod_metrics = _get_eks_metrics(name, "pod_cpu_utilization", start_time, end_time)
-    _get_eks_metrics(name, "node_cpu_utilization", start_time, end_time)  # fetched, unused
-    _get_eks_metrics(name, "node_memory_utilization", start_time, end_time)  # fetched, unused
-
-    analysis_data = ClusterAnalysisData(
+    analysis_data = None if not has_metrics else ClusterAnalysisData(
         cluster=cluster,
         avg_cpu=avg_cpu,
         avg_memory=avg_memory,
@@ -283,7 +286,7 @@ def _analyze_eks_cluster(
     )
 
     # Check for idle cluster
-    if total_nodes == 0 or (avg_cpu < 5 and avg_memory < 5):
+    if has_metrics and avg_cpu < 5 and avg_memory < 5:
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=name,
@@ -313,7 +316,7 @@ def _analyze_eks_cluster(
         )
 
     # Check for oversized cluster with sophisticated right-sizing
-    if avg_cpu < 30 and avg_memory < 30 and total_nodes > 0:
+    if has_metrics and avg_cpu < 30 and avg_memory < 30 and total_nodes > 0:
         cpu_based_nodes = math.ceil(total_nodes * (avg_cpu / 100) * 1.2)  # 20% headroom
         memory_based_nodes = math.ceil(total_nodes * (avg_memory / 100) * 1.2)
         recommended_nodes = max(1, max(cpu_based_nodes, memory_based_nodes))
@@ -366,6 +369,9 @@ def _analyze_eks_cluster(
 
     # Add spot instance recommendations for cost savings
     for detail in nodegroup_details:
+        # A SPOT nodegroup already runs on Spot.
+        if detail.capacity_type == "SPOT":
+            continue
         if detail.node_count > 0 and detail.instance_type != "unknown":
             try:
                 spot = _calculate_spot_instance_savings(
@@ -406,8 +412,8 @@ def _analyze_eks_cluster(
                     "Error calculating spot savings for %s: %s", detail.instance_type, error
                 )
 
-    # Analyze individual nodegroups with enhanced rightsizing
-    for nodegroup in nodegroups:
+    # Analyze individual nodegroups with enhanced rightsizing (needs utilization data)
+    for nodegroup in nodegroups if has_metrics else []:
         if not nodegroup.get("nodegroupName"):
             continue
         recommendations.extend(_analyze_nodegroup(name, nodegroup, avg_cpu, avg_memory, tags))
@@ -756,10 +762,10 @@ def _analyze_pod_density(
         if not max_pod_capacity:
             continue
 
-        # Estimate current pod count (use metrics if available, otherwise estimate)
-        avg_pods_per_node = (
-            _calculate_average(pod_metrics) if pod_metrics else max_pod_capacity * 0.4
-        )
+        # Running pods per node from Container Insights; without it there is nothing to judge.
+        if not pod_metrics:
+            continue
+        avg_pods_per_node = _calculate_average(pod_metrics)
         pod_density = (avg_pods_per_node / max_pod_capacity) * 100
 
         # If pod density is low (< 40%), recommend smaller instance type

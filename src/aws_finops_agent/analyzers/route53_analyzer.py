@@ -62,21 +62,48 @@ _AWS_SERVICE_DOMAINS = (
 )
 
 
+class _Zones:
+    """The hosted zones of one run, with record sets and query counts fetched once per zone.
+
+    `records` is None for a zone whose record listing failed; `query_count` is None when
+    the count is unknown (private zone, no datapoints, or a failed query).
+    """
+
+    def __init__(self) -> None:
+        self.zones = _get_all_hosted_zones()
+        self._records: dict[str, list[dict[str, Any]] | None] = {}
+        self._queries: dict[str, float | None] = {}
+
+    def records(self, zone_id: str) -> list[dict[str, Any]] | None:
+        if zone_id not in self._records:
+            self._records[zone_id] = _get_record_sets_for_zone(zone_id)
+        return self._records[zone_id]
+
+    def query_count(self, zone: dict[str, Any]) -> float | None:
+        zone_id: str = zone["Id"]
+        if zone_id not in self._queries:
+            # DNSQueries exists only for public hosted zones.
+            private = (zone.get("Config") or {}).get("PrivateZone")
+            self._queries[zone_id] = None if private else _get_zone_query_count(zone_id, _ZERO_DAYS)
+        return self._queries[zone_id]
+
+
 def analyze_route53() -> list[OptimizationRecommendation]:
     logger.info("Starting Route 53 analysis...")
+    zones = _Zones()
     recommendations = [
-        *_analyze_hosted_zones(),
-        *_analyze_health_checks(),
-        *_analyze_query_costs(),
-        *_analyze_record_sets(),
+        *_analyze_hosted_zones(zones),
+        *_analyze_health_checks(zones),
+        *_analyze_query_costs(zones),
+        *_analyze_record_sets(zones),
     ]
     logger.info("Generated %d Route 53 optimization recommendations", len(recommendations))
     return recommendations
 
 
-def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
+def _analyze_hosted_zones(cache: _Zones) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    zones = _get_all_hosted_zones()
+    zones = cache.zones
     logger.info("Found %d Route 53 hosted zones", len(zones))
 
     # Track zone names to detect duplicates
@@ -90,13 +117,17 @@ def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
         zone_name_map.setdefault(name.lower(), []).append(zone)
 
         try:
-            record_count = len(_get_record_sets_for_zone(zone_id))
+            records = cache.records(zone_id)
+            if records is None:
+                continue  # unknown records: no usage-based finding
+            query_count = cache.query_count(zone)
+            if query_count is None:
+                continue  # unknown queries (private zone or no data): no usage-based finding
+            record_count = len(records)
             zone_tags = {"zoneId": zone_id, "zoneName": name}
 
             # Check for empty or minimal zones
-            if record_count <= _MIN_RECORDS:
-                # Check query metrics to confirm it's unused
-                query_count = _get_zone_query_count(zone_id, _ZERO_DAYS)
+            if record_count < _MIN_RECORDS:
                 if query_count == 0:
                     recommendations.append(
                         OptimizationRecommendation(
@@ -122,7 +153,7 @@ def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
                             tags=zone_tags,
                         )
                     )
-                elif 0 <= query_count < 100:
+                elif query_count < 100:
                     # Low usage zone
                     recommendations.append(
                         OptimizationRecommendation(
@@ -150,8 +181,7 @@ def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
                     )
 
             # Check for zones with no queries despite having records
-            if record_count > _MIN_RECORDS:
-                query_count = _get_zone_query_count(zone_id, _ZERO_DAYS)
+            if record_count >= _MIN_RECORDS:
                 if query_count == 0:
                     recommendations.append(
                         OptimizationRecommendation(
@@ -218,38 +248,29 @@ def _analyze_hosted_zones() -> list[OptimizationRecommendation]:
     return recommendations
 
 
-def _analyze_health_checks() -> list[OptimizationRecommendation]:
+def _analyze_health_checks(cache: _Zones) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
     health_checks = _get_all_health_checks()
     logger.info("Found %d Route 53 health checks", len(health_checks))
     if not health_checks:
         return recommendations
 
-    # Get all record sets across all zones to find health check associations
-    health_check_usage: dict[str, dict[str, list[str]]] = {}
-    for zone in _get_all_hosted_zones():
-        if not zone.get("Id"):
-            continue
-        try:
-            for record in _get_record_sets_for_zone(zone["Id"]):
-                hc_id = record.get("HealthCheckId")
-                if hc_id:
-                    usage = health_check_usage.setdefault(hc_id, {"zones": [], "records": []})
-                    zone_name = zone.get("Name") or ""
-                    if zone_name not in usage["zones"]:
-                        usage["zones"].append(zone_name)
-                    usage["records"].append(record.get("Name") or "")
-        except Exception:
-            logger.warning("Could not get record sets for zone %s", zone.get("Id"))
+    referenced = _referenced_health_check_ids(cache, health_checks)
+    if referenced is None:
+        # Orphan findings need every reference source; if one is unknown, none are made.
+        logger.warning("Health check references unknown; skipping orphaned health checks")
+        referenced_ids: set[str] = set()
+        health_checks_to_check: list[dict[str, Any]] = []
+    else:
+        referenced_ids, health_checks_to_check = referenced, health_checks
 
     # Analyze each health check
-    for health_check in health_checks:
+    for health_check in health_checks_to_check:
         hc_id = health_check.get("Id")
         if not hc_id:
             continue
         try:
-            hc_usage = health_check_usage.get(hc_id)
-            if not hc_usage or not hc_usage["records"]:
+            if hc_id not in referenced_ids:
                 config = health_check.get("HealthCheckConfig") or {}
                 hc_type = config.get("Type")
                 # Calculate cost based on health check type
@@ -265,10 +286,12 @@ def _analyze_health_checks() -> list[OptimizationRecommendation]:
                         resource_type="ROUTE53",
                         action_type="TERMINATE",
                         estimated_monthly_savings=monthly_cost,
-                        confidence="high",
+                        # Traffic policies and other tools can use a health check unseen.
+                        confidence="medium",
                         reasoning=(
-                            "Health check is not associated with any DNS records. It may be "
-                            "orphaned and can be deleted to save costs."
+                            "Health check is not used by any DNS record, calculated health "
+                            "check or CloudWatch alarm. It may be orphaned and can be deleted "
+                            "to save costs."
                         ),
                         auto_executable=False,
                         current_configuration={
@@ -314,17 +337,39 @@ def _analyze_health_checks() -> list[OptimizationRecommendation]:
     return recommendations
 
 
-def _analyze_query_costs() -> list[OptimizationRecommendation]:
+def _referenced_health_check_ids(
+    cache: _Zones, health_checks: list[dict[str, Any]]
+) -> set[str] | None:
+    """Ids used by a DNS record, a calculated parent check or a CloudWatch alarm; None when
+    a zone's records or the alarms could not be listed."""
+    referenced: set[str] = set()
+    for zone in cache.zones:
+        if not zone.get("Id"):
+            continue
+        records = cache.records(zone["Id"])
+        if records is None:
+            return None
+        referenced.update(r["HealthCheckId"] for r in records if r.get("HealthCheckId"))
+    for health_check in health_checks:
+        config = health_check.get("HealthCheckConfig") or {}
+        referenced.update(config.get("ChildHealthChecks") or [])
+    alarmed = _get_alarmed_health_check_ids()
+    if alarmed is None:
+        return None
+    return referenced | alarmed
+
+
+def _analyze_query_costs(cache: _Zones) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    for zone in _get_all_hosted_zones():
+    for zone in cache.zones:
         zone_id = zone.get("Id")
         name = zone.get("Name")
         if not zone_id or not name:
             continue
         try:
-            # Get query count for the last 30 days
-            query_count = _get_zone_query_count(zone_id, 30)
-            if query_count <= 0:
+            # Query count for the last 30 days
+            query_count = cache.query_count(zone)
+            if query_count is None or query_count <= 0:
                 continue
             millions = query_count / 1_000_000
             per_million = ROUTE53_PRICING["QUERIES_PER_MILLION"]
@@ -404,15 +449,15 @@ def _analyze_query_costs() -> list[OptimizationRecommendation]:
     return recommendations
 
 
-def _analyze_record_sets() -> list[OptimizationRecommendation]:
+def _analyze_record_sets(cache: _Zones) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    for zone in _get_all_hosted_zones():
+    for zone in cache.zones:
         zone_id = zone.get("Id")
         name = zone.get("Name")
         if not zone_id or not name:
             continue
         try:
-            record_sets = _get_record_sets_for_zone(zone_id)
+            record_sets = cache.records(zone_id) or []
 
             # Track CNAME records that could potentially be Alias records
             for cname in (r for r in record_sets if r.get("Type") == "CNAME"):
@@ -426,14 +471,15 @@ def _analyze_record_sets() -> list[OptimizationRecommendation]:
                 ):
                     continue
                 # Alias records are free for AWS resources, CNAME records incur query
-                # charges. Conservative estimate based on typical query volume.
+                # charges. Fixed guess, not measured per record.
                 recommendations.append(
                     OptimizationRecommendation(
                         resource_id=f"{zone_id}/{cname['Name']}",
                         resource_type="ROUTE53",
                         action_type="MODIFY",
                         estimated_monthly_savings=0.10,
-                        confidence="high",
+                        evidence="share",
+                        confidence="medium",
                         reasoning=(
                             f'CNAME record "{cname["Name"]}" points to AWS service '
                             f'"{target}". Convert to Alias record to eliminate query '
@@ -535,7 +581,8 @@ def _get_all_health_checks() -> list[dict[str, Any]]:
     return health_checks
 
 
-def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]]:
+def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]] | None:
+    """All record sets of a zone; None when the listing fails (do not assume none)."""
     record_sets: list[dict[str, Any]] = []
     next_name: str | None = None
     next_type: str | None = None
@@ -560,12 +607,34 @@ def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]]:
                 break
     except Exception:
         logger.warning("Could not get record sets for zone %s", hosted_zone_id)
-        return []
+        return None
     return record_sets
 
 
-def _get_zone_query_count(hosted_zone_id: str, days: int) -> float:
-    """Query count from CloudWatch; -1 when metrics are unavailable (do not assume zero)."""
+def _get_alarmed_health_check_ids() -> set[str] | None:
+    """Health check ids used by a CloudWatch alarm in us-east-1; None when the lookup fails."""
+    ids: set[str] = set()
+    try:
+        for page in cloudwatch_client.get_paginator("describe_alarms").paginate():
+            for alarm in page.get("MetricAlarms") or []:
+                dimension_lists = [alarm.get("Dimensions") or []] + [
+                    ((m.get("MetricStat") or {}).get("Metric") or {}).get("Dimensions") or []
+                    for m in alarm.get("Metrics") or []
+                ]
+                for dimensions in dimension_lists:
+                    ids.update(
+                        d["Value"] for d in dimensions
+                        if d.get("Name") == "HealthCheckId" and d.get("Value")
+                    )
+    except Exception:
+        logger.warning("Could not list CloudWatch alarms for Route 53 health checks")
+        return None
+    return ids
+
+
+def _get_zone_query_count(hosted_zone_id: str, days: int) -> float | None:
+    """DNSQueries sum from CloudWatch (us-east-1, public zones); None when there are no
+    datapoints or the query fails (do not assume zero)."""
     try:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=days)
@@ -573,16 +642,18 @@ def _get_zone_query_count(hosted_zone_id: str, days: int) -> float:
         clean_zone_id = hosted_zone_id.replace("/hostedzone/", "", 1)
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/Route53",
-            MetricName="QueryCount",
+            MetricName="DNSQueries",
             Dimensions=[{"Name": "HostedZoneId", "Value": clean_zone_id}],
             StartTime=start_time,
             EndTime=end_time,
             Period=86400,  # Daily
             Statistics=["Sum"],
         )
-        total = sum(dp.get("Sum") or 0 for dp in response.get("Datapoints") or [])
-        return js_round(total)
+        datapoints = response.get("Datapoints") or []
+        if not datapoints:
+            return None
+        return js_round(sum(dp.get("Sum") or 0 for dp in datapoints))
     except Exception:
         # CloudWatch metrics might not be available for all zones
         logger.warning("Could not get query metrics for zone %s", hosted_zone_id)
-        return -1
+        return None

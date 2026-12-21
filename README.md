@@ -44,7 +44,7 @@ aws-finops-agent --profile prod --service "Amazon Simple Storage Service" --no-l
 
 The report is a single HTML file with inline CSS and script, no external loads, and the Content Security Policy `default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'`. Every section shows with JavaScript off. It has a **Summary**, a filterable **Findings** view, and a **Spend** view listing every billed service and whether an analyzer ran.
 
-Each finding carries an evidence grade: **priced** (a measured quantity times a live Price List quote), **rate card** (a measured quantity times an embedded unit price), **assumed share** (an assumed fraction of a service or feature cost), or **ungraded**. The Summary headline is actionable savings, priced plus rate card. The line under it splits the full estimate into the four grades. In `--json`, `savings.total` is every waste and right-size finding, `savings.actionable` is the headline, and `savings.byEvidence` holds the four grades; each finding has `evidence`.
+Each finding carries an evidence grade: **priced** (a measured quantity times a live Price List quote), **rate card** (a measured quantity times an embedded unit price), **assumed share** (an assumed fraction of a service or feature cost), or **ungraded**. The Summary headline is actionable savings, priced plus rate card. The line under it splits the full estimate into the four grades. In `--json`, `savings.total` is the waste and right-size savings with each resource counted once at its largest finding (an idle instance's Graviton or resize saving does not add on top of removing it; every finding still shows), `savings.actionable` is the headline, and `savings.byEvidence` holds the four grades; each finding has `evidence`. A saving that switches off or narrows a security control starts with "Security trade-off" and is graded assumed share, so it stays out of the headline.
 
 ## Limitations
 
@@ -52,6 +52,7 @@ Each finding carries an evidence grade: **priced** (a measured quantity times a 
 - **Cost Explorer is required.** It is the only cost source, so it must be enabled and the profile needs `ce:GetCostAndUsage`.
 - **Self-hosted models only.** The optional model review uses Ollama or an OpenAI-compatible server you run.
 - **Recommendations, not remediation.** Savings are estimates from list prices. You decide what to act on.
+- **No metric data is not idle.** A resource whose CloudWatch metrics are missing or cannot be read gets no idle, unused or oversized finding. EKS utilization findings need Container Insights on the cluster.
 
 ## Permissions and what is read
 

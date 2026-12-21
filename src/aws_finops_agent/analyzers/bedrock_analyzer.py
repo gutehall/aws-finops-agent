@@ -165,7 +165,11 @@ def analyze_bedrock() -> list[OptimizationRecommendation]:
             recommendations.append(cache_rec)
 
     # 4. Cross-region inference
-    cross_region_rec = _make_cross_region_recommendation(active_models, inference_profiles)
+    cross_region_rec = (
+        _make_cross_region_recommendation(active_models, inference_profiles)
+        if inference_profiles is not None
+        else None
+    )
     if cross_region_rec:
         recommendations.append(cross_region_rec)
 
@@ -241,24 +245,40 @@ def _get_per_model_metrics(model_id: str) -> PerModelMetrics:
 # ─── Batch jobs detection ────────────────────────────────────────────────────
 
 
-def _has_batch_jobs() -> bool:
+def _has_batch_jobs() -> bool | None:
+    """Whether any batch job exists; None when the lookup failed (unknown)."""
     try:
         resp = bedrock_client.list_model_invocation_jobs(maxResults=1)
         return len(resp.get("invocationJobSummaries") or []) > 0
-    except Exception:
-        return False
+    except Exception as error:
+        logger.warning("Bedrock batch job lookup failed: %r", error)
+        return None
 
 
 # ─── Inference profiles ───────────────────────────────────────────────────────
 
 
-def _get_inference_profiles() -> list[str]:
+def _get_inference_profiles() -> list[str] | None:
+    """Every inference profile id; None when the listing failed (unknown)."""
+    ids: list[str] = []
     try:
-        resp = bedrock_client.list_inference_profiles(maxResults=50)
-        ids = [p.get("inferenceProfileId") or "" for p in resp.get("inferenceProfileSummaries") or []]
-        return [i for i in ids if i]
-    except Exception:
-        return []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"maxResults": 50}
+            if next_token:
+                params["nextToken"] = next_token
+            resp = bedrock_client.list_inference_profiles(**params)
+            ids.extend(
+                p.get("inferenceProfileId") or ""
+                for p in resp.get("inferenceProfileSummaries") or []
+            )
+            next_token = resp.get("nextToken")
+            if not next_token:
+                break
+    except Exception as error:
+        logger.warning("Bedrock inference profile listing failed: %r", error)
+        return None
+    return [i for i in ids if i]
 
 
 # ─── Recommendation builders ─────────────────────────────────────────────────
@@ -295,7 +315,9 @@ def _make_model_efficiency_recommendation(
         resource_id=f"bedrock-model-{model_id}",
         resource_type="BEDROCK",
         action_type="MODIFY",
+        # Assumes the cheaper model serves every call equally well.
         estimated_monthly_savings=savings,
+        evidence="share",
         confidence="MEDIUM",
         reasoning=(
             f"Model {model_id} costs ~${to_fixed(monthly_cost, 2)}/month for "
@@ -323,14 +345,14 @@ def _make_batch_inference_recommendation(
     model_id: str,
     metrics: PerModelMetrics,
     monthly_cost: float,
-    batch_jobs_already_exist: bool,
+    batch_jobs_already_exist: bool | None,
 ) -> OptimizationRecommendation | None:
     if metrics.invocations < BATCH_MIN_INVOCATIONS:
         return None
     if monthly_cost < MODEL_COST_THRESHOLD_USD:
         return None
-    if batch_jobs_already_exist:
-        return None  # already using batch
+    if batch_jobs_already_exist is not False:
+        return None  # already using batch, or unknown
 
     pricing = _model_price(model_id)
     batch_discount = pricing["batchDiscountPct"] if pricing else 0.5
@@ -340,7 +362,9 @@ def _make_batch_inference_recommendation(
         resource_id=f"bedrock-batch-{model_id}",
         resource_type="BEDROCK",
         action_type="MODIFY",
+        # Assumes every invocation could be batched.
         estimated_monthly_savings=savings,
+        evidence="share",
         confidence="MEDIUM",
         reasoning=(
             f"{model_id} had {to_fixed(metrics.invocations, 0)} on-demand invocations/month "
@@ -401,7 +425,8 @@ def _make_prompt_caching_recommendation(
         resource_id=f"bedrock-cache-{model_id}",
         resource_type="BEDROCK",
         action_type="MODIFY",
-        estimated_monthly_savings=savings_from_caching,
+        estimated_monthly_savings=savings_from_caching,  # assumes 30% cacheable input
+        evidence="share",
         confidence="LOW",
         reasoning=(
             f"{model_id} has {to_fixed(cache_miss_rate * 100, 0)}% cache-miss rate "

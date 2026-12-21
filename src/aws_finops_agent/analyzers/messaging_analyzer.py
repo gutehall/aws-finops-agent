@@ -70,6 +70,8 @@ class SqsQueueMetrics:
     monthly_cost: float
     price_source: PriceSource
     analysis_date: str
+    # False when no activity metric had a datapoint: usage unknown, not zero.
+    measured: bool = True
 
 
 def _parse_int(value: str) -> float:
@@ -180,20 +182,26 @@ def _get_sqs_queue_metrics(queue_url: str) -> SqsQueueMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=METRIC_WINDOW_DAYS)
 
-    def total(metric_name: str) -> float:
+    measured = False
+
+    def total(metric_name: str, activity: bool = True) -> float:
+        nonlocal measured
         points = _get_sqs_metric(queue_name, metric_name, start_time, end_time)
+        measured = measured or (activity and bool(points))
         return sum(dp.get("Sum") or 0 for dp in points)
 
     total_sent = total("NumberOfMessagesSent")
     total_received = total("NumberOfMessagesReceived")
     total_deleted = total("NumberOfMessagesDeleted")
     total_empty_receives = total("NumberOfEmptyReceives")
-    total_sent_size = total("SentMessageSize")
-    total_received_size = total("SizeOfMessagesReceived")
+    total_sent_size = total("SentMessageSize", activity=False)
+    total_received_size = total("SizeOfMessagesReceived", activity=False)
 
     # Calculate estimated monthly cost with dynamic pricing
     request_quote = _get_sqs_pricing("fifo" if is_fifo else "standard", queue_region)
-    total_requests = total_sent + total_received + total_deleted
+    # Message counts stand in for API requests: send, receive (including empty receives,
+    # which are billed requests) and delete. Batches of up to 10 make this an upper bound.
+    total_requests = total_sent + total_received + total_deleted + total_empty_receives
     request_cost = total_requests * request_quote.price
     monthly_cost = (request_cost * 30) / METRIC_WINDOW_DAYS  # Extrapolate the window to 30 days
 
@@ -220,6 +228,7 @@ def _get_sqs_queue_metrics(queue_url: str) -> SqsQueueMetrics:
         monthly_cost=monthly_cost,
         price_source=request_quote.source,
         analysis_date=datetime.now(timezone.utc).isoformat(),
+        measured=measured,
     )
 
 
@@ -254,9 +263,10 @@ def _analyze_sqs_queue(metrics: SqsQueueMetrics) -> OptimizationRecommendation |
                 "monthlyCost": metrics.monthly_cost,
             },
             recommended_configuration={},
-            estimated_monthly_savings=metrics.monthly_cost,
+            # An idle queue makes no billed requests: removing it saves nothing measurable.
+            estimated_monthly_savings=0,
             price_source=metrics.price_source,
-            confidence="HIGH",
+            confidence="MEDIUM",
             action_type="TERMINATE",
             reasoning=(
                 f"Queue has processed {js_str(metrics.messages_sent + metrics.messages_received)} "
@@ -307,8 +317,14 @@ def _analyze_sqs_queue(metrics: SqsQueueMetrics) -> OptimizationRecommendation |
 
 
 def _is_dead_queue(metrics: SqsQueueMetrics) -> bool:
-    # Consider queue dead if no messages sent or received in the analysis period
-    return metrics.messages_sent == 0 and metrics.messages_received == 0
+    # Dead: measured, and no messages sent, received or polled for in the analysis period.
+    # A consumer polling an empty queue (empty receives) still uses it.
+    return (
+        metrics.measured
+        and metrics.messages_sent == 0
+        and metrics.messages_received == 0
+        and metrics.number_of_empty_receives == 0
+    )
 
 
 def _has_high_empty_receive_ratio(metrics: SqsQueueMetrics) -> bool:

@@ -74,6 +74,9 @@ def _analyze_vpc_peering_inefficiencies() -> list[OptimizationRecommendation]:
         if status == "active":
             if not requester_vpc_id or not accepter_vpc_id:
                 continue
+            # Route tables are visible only for VPCs of this account in this region.
+            if not _both_sides_visible(conn):
+                continue
             requester_has_routes = _vpc_has_peering_routes(requester_vpc_id, conn_id)
             accepter_has_routes = _vpc_has_peering_routes(accepter_vpc_id, conn_id)
             if not requester_has_routes and not accepter_has_routes:
@@ -116,24 +119,35 @@ def _get_vpc_peering_connections() -> list[dict[str, Any]]:
     return connections
 
 
+def _both_sides_visible(conn: dict[str, Any]) -> bool:
+    """Both VPCs belong to one owner in the scanned region, so both route tables can be read."""
+    requester = conn.get("RequesterVpcInfo") or {}
+    accepter = conn.get("AccepterVpcInfo") or {}
+    region = scan_region()
+    return (
+        bool(requester.get("OwnerId"))
+        and requester.get("OwnerId") == accepter.get("OwnerId")
+        and requester.get("Region", region) == region
+        and accepter.get("Region", region) == region
+    )
+
+
 def _vpc_has_peering_routes(vpc_id: str, peering_connection_id: str) -> bool:
-    try:
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {"Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]}
-            if next_token:
-                params["NextToken"] = next_token
-            response = ec2_client.describe_route_tables(**params)
-            for rt in response.get("RouteTables") or []:
-                for route in rt.get("Routes") or []:
-                    if route.get("VpcPeeringConnectionId") == peering_connection_id:
-                        return True
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-        return False
-    except Exception:
-        return False
+    # A failure raises: unknown routes must not make a peering look orphaned.
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"Filters": [{"Name": "vpc-id", "Values": [vpc_id]}]}
+        if next_token:
+            params["NextToken"] = next_token
+        response = ec2_client.describe_route_tables(**params)
+        for rt in response.get("RouteTables") or []:
+            for route in rt.get("Routes") or []:
+                if route.get("VpcPeeringConnectionId") == peering_connection_id:
+                    return True
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
+    return False
 
 
 def _analyze_vpc_data_transfer_costs() -> list[OptimizationRecommendation]:

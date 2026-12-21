@@ -68,6 +68,32 @@ def priority_of(monthly_savings: float) -> Priority:
 # ---------------------------------------------------------------- build
 
 
+def _counted_ids(findings: Sequence[ReportFinding]) -> set[str]:
+    """Ids of the findings the savings totals add up.
+
+    Waste and right-size findings on one resource (service, region, resource id) are
+    alternatives: an idle instance is removed, so its Graviton or resize saving never comes on
+    top. Only the largest one counts, waste first on a tie. Commitments are kept apart and
+    always count. Every finding stays on the page; only the totals change.
+    """
+    counted: set[str] = set()
+    best: dict[tuple[str, str, str], ReportFinding] = {}
+    for f in findings:
+        if f.kind == "governance":
+            continue
+        if f.commitment:
+            counted.add(f.id)
+            continue
+        key = (f.service_name, f.region or "", f.resource_id)
+        held = best.get(key)
+        if held is None or (f.monthly_savings, f.kind == "waste") > (
+            held.monthly_savings, held.kind == "waste"
+        ):
+            best[key] = f
+    counted.update(f.id for f in best.values())
+    return counted
+
+
 def build_report(
     *,
     account_id: str,
@@ -131,14 +157,18 @@ def build_report(
         findings = _non_prod_last(findings, policy)
         governance = _non_prod_last(governance, policy)
 
+    counted = _counted_ids(findings)
+
     def total(pick: Callable[[ReportFinding], bool]) -> float:
-        return sum((f.monthly_savings for f in findings if pick(f)), 0.0)
+        return sum((f.monthly_savings for f in findings if f.id in counted and pick(f)), 0.0)
 
     waste = total(lambda f: f.kind == "waste")
     right_sizing = total(lambda f: f.kind == "right-size" and not f.commitment)
     commitment = total(lambda f: f.commitment)
-    # Graded like `waste + right_sizing`: every non-commitment, non-governance finding.
-    savings_findings = (f for f in findings if f.kind != "governance" and not f.commitment)
+    # Graded like `waste + right_sizing`: every counted non-commitment finding.
+    savings_findings = (
+        f for f in findings if f.id in counted and f.kind != "governance" and not f.commitment
+    )
     graded: dict[str, float] = {"priced": 0.0, "rate": 0.0, "share": 0.0, "ungraded": 0.0}
     for finding in savings_findings:
         graded[finding.evidence or "ungraded"] += finding.monthly_savings
@@ -623,8 +653,8 @@ def render_html(data: ReportData) -> str:
         '<p class="muted small evidence-split">'
         f"Priced {esc(money(graded.priced, c))} · Rate card {esc(money(graded.rate, c))} · "
         f"Assumed share {esc(money(graded.share, c))} · Ungraded {esc(money(graded.ungraded, c))}"
-        f" — {esc(money(data.savings.total, c))}/mo across all findings. The headline is priced"
-        " plus rate card.</p>"
+        f" — {esc(money(data.savings.total, c))}/mo across all findings, each resource counted"
+        " once at its largest saving. The headline is priced plus rate card.</p>"
     )
     by_priority = {
         p: sum(1 for f in data.findings if f.priority == p) for p in ("high", "medium", "low")

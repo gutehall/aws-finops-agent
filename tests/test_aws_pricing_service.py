@@ -15,8 +15,10 @@ from aws_finops_agent.services.aws_pricing_service import (
     PricingRequest,
     clear_price_cache,
     combined_source,
+    ec2_price_attributes,
     legacy_price,
     list_price,
+    rds_price_attributes,
 )
 
 pytestmark = pytest.mark.usefixtures("aws_env")
@@ -336,3 +338,75 @@ def test_s3_ignores_a_staging_rate_listed_under_the_same_class():
             service.quote_on_demand_price("AmazonS3", "Glacier Deep Archive", "eu-west-1")
         glacier = service.quote_on_demand_price("AmazonS3", "Amazon Glacier", "eu-west-1")
     assert glacier == PriceQuote(0.0036, "price-list")
+
+
+def test_price_attributes_replace_and_extend_the_default_filters():
+    ctx = ScanContext(region="eu-west-1")
+    pricing = AWSPricingService()
+    windows = {"operatingSystem": "Windows", "licenseModel": "No License required",
+               "tenancy": "Dedicated"}
+    sql_server = {"databaseEngine": "SQL Server", "databaseEdition": "Standard",
+                  "licenseModel": "License included"}
+    with Stubber(ctx.pricing()) as stub, scan_scope(ctx):
+        stub.add_response("get_products", {"PriceList": [product("0.1")]}, {
+            "ServiceCode": "AmazonEC2", "MaxResults": 10,
+            "Filters": _filters(instanceType="m5.large", location="EU (Ireland)",
+                                operatingSystem="Linux", tenancy="Shared",
+                                capacitystatus="Used", preInstalledSw="NA"),
+        })
+        stub.add_response("get_products", {"PriceList": [product("0.2")]}, {
+            "ServiceCode": "AmazonEC2", "MaxResults": 10,
+            "Filters": _filters(instanceType="m5.large", location="EU (Ireland)",
+                                operatingSystem="Windows", tenancy="Dedicated",
+                                capacitystatus="Used", preInstalledSw="NA",
+                                licenseModel="No License required"),
+        })
+        stub.add_response("get_products", {"PriceList": [product("0.5")]}, {
+            "ServiceCode": "AmazonRDS", "MaxResults": 10,
+            "Filters": _filters(instanceType="db.m5.large", location="EU (Ireland)",
+                                databaseEngine="SQL Server", deploymentOption="Single-AZ",
+                                licenseModel="License included", databaseEdition="Standard"),
+        })
+        linux = pricing.quote_on_demand_price("AmazonEC2", "m5.large", "eu-west-1")
+        # Each attribute set is its own cache entry; {} is the default query.
+        win = pricing.quote_on_demand_price("AmazonEC2", "m5.large", "eu-west-1", windows)
+        assert pricing.quote_on_demand_price("AmazonEC2", "m5.large", "eu-west-1", {}) == linux
+        assert pricing.quote_on_demand_price("AmazonEC2", "m5.large", "eu-west-1", windows) == win
+        sql = pricing.quote_on_demand_price("AmazonRDS", "db.m5.large", "eu-west-1", sql_server)
+        stub.assert_no_pending_responses()
+    assert (linux.price, win.price, sql.price) == (
+        pytest.approx(73), pytest.approx(146), pytest.approx(365),
+    )
+
+
+@pytest.mark.parametrize(("instance", "expected"), [
+    ({"PlatformDetails": "Linux/UNIX"}, {}),
+    ({}, {}),
+    ({"Platform": "windows"}, {"operatingSystem": "Windows",
+                                "licenseModel": "No License required"}),
+    ({"PlatformDetails": "Windows with SQL Server Enterprise"},
+     {"operatingSystem": "Windows", "preInstalledSw": "SQL Ent",
+      "licenseModel": "No License required"}),
+    ({"PlatformDetails": "Red Hat Enterprise Linux", "Placement": {"Tenancy": "dedicated"}},
+     {"operatingSystem": "RHEL", "tenancy": "Dedicated"}),
+    ({"PlatformDetails": "Linux/UNIX", "Placement": {"Tenancy": "host"}}, None),
+    ({"PlatformDetails": "Something New"}, None),
+])
+def test_ec2_price_attributes(instance, expected):
+    assert ec2_price_attributes(instance) == expected
+
+
+@pytest.mark.parametrize(("instance", "expected"), [
+    ({"Engine": "mysql", "LicenseModel": "general-public-license"}, {}),
+    ({"Engine": "postgres", "LicenseModel": "postgresql-license"},
+     {"databaseEngine": "PostgreSQL"}),
+    ({"Engine": "sqlserver-se", "LicenseModel": "license-included"},
+     {"databaseEngine": "SQL Server", "databaseEdition": "Standard",
+      "licenseModel": "License included"}),
+    ({"Engine": "oracle-ee", "LicenseModel": "bring-your-own-license"},
+     {"databaseEngine": "Oracle", "databaseEdition": "Enterprise",
+      "licenseModel": "Bring your own license"}),
+    ({"Engine": "db2-se", "LicenseModel": "marketplace-license"}, None),
+])
+def test_rds_price_attributes(instance, expected):
+    assert rds_price_attributes(instance) == expected

@@ -15,6 +15,10 @@ logger = logging.getLogger(__name__)
 
 client = regional_client("transfer")
 
+# Endpoint price per enabled protocol per hour (us-east-1 on-demand; embedded fallback table).
+PROTOCOL_HOUR = 0.30
+_MONTH_HOURS = 730
+
 
 def _get_all_servers() -> list[dict[str, Any]]:
     servers: list[dict[str, Any]] = []
@@ -37,7 +41,8 @@ def _get_all_servers() -> list[dict[str, Any]]:
     return servers
 
 
-def _get_user_count(server_id: str) -> int:
+def _get_user_count(server_id: str) -> int | None:
+    """Service-managed users of the server; None when the listing fails."""
     count = 0
     next_token: str | None = None
     try:
@@ -50,9 +55,15 @@ def _get_user_count(server_id: str) -> int:
             next_token = response.get("NextToken")
             if not next_token:
                 break
-    except Exception:
-        pass  # Best effort: ignore this failure.
+    except Exception as error:
+        logger.warning("Transfer ListUsers failed for %s: %r", server_id, error)
+        return None
     return count
+
+
+def _endpoint_monthly_cost(server: dict[str, Any]) -> float:
+    """Endpoint hours for every enabled protocol (SFTP if none is listed)."""
+    return PROTOCOL_HOUR * _MONTH_HOURS * max(1, len(server.get("Protocols") or []))
 
 
 def analyze_transfer() -> list[OptimizationRecommendation]:
@@ -74,12 +85,17 @@ def analyze_transfer() -> list[OptimizationRecommendation]:
             resource_id = srv.get("Arn") or server_id
 
             if state in ("OFFLINE", "STOP_FAILED"):
+                # A stopped (OFFLINE) server bills no endpoint hours; one that failed to stop
+                # may still be running them.
                 recs.append(
                     OptimizationRecommendation(
                         resource_id=resource_id,
                         resource_type="TRANSFER",
                         action_type="TERMINATE",
-                        estimated_monthly_savings=25,
+                        estimated_monthly_savings=(
+                            0 if state == "OFFLINE" else _endpoint_monthly_cost(srv)
+                        ),
+                        price_source=None if state == "OFFLINE" else "legacy-table",
                         confidence="MEDIUM",
                         reasoning=(
                             f"Transfer server {server_id} is {state}. Terminate if no longer "
@@ -92,14 +108,18 @@ def analyze_transfer() -> list[OptimizationRecommendation]:
                     )
                 )
 
-            user_count = _get_user_count(server_id)
-            if user_count == 0 and state == "ONLINE":
+            # Only service-managed servers list their users; a custom (Lambda, API Gateway)
+            # or directory identity provider keeps users elsewhere.
+            service_managed = srv.get("IdentityProviderType") == "SERVICE_MANAGED"
+            user_count = _get_user_count(server_id) if service_managed and state == "ONLINE" else None
+            if user_count == 0:
                 recs.append(
                     OptimizationRecommendation(
                         resource_id=resource_id,
                         resource_type="TRANSFER",
                         action_type="MODIFY",
-                        estimated_monthly_savings=25,
+                        estimated_monthly_savings=_endpoint_monthly_cost(srv),
+                        price_source="legacy-table",
                         confidence="MEDIUM",
                         reasoning=(
                             f"Transfer server {server_id} has no users. Consider stopping or "

@@ -6,7 +6,9 @@ Analyzes RDS instances for unused, under-utilized and over-utilized instance cla
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import Any
 
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
@@ -18,6 +20,7 @@ from aws_finops_agent.services.aws_pricing_service import (
     combined_source,
     get_pricing_service,
     legacy_price,
+    rds_price_attributes,
 )
 from aws_finops_agent.utils.js_number import to_fixed
 
@@ -101,14 +104,29 @@ def _legacy_monthly(instance_class: str, multiplier: int) -> PriceQuote:
     return legacy_price(0)
 
 
-def _get_rds_instance_price(instance_class: str, region: str, multi_az: bool = False) -> PriceQuote:
-    """Monthly compute price; multi-AZ doubles it."""
+_DEFAULT_PRICE_ATTRIBUTES: Mapping[str, str] = MappingProxyType({})
+
+
+def _get_rds_instance_price(
+    instance_class: str,
+    region: str,
+    multi_az: bool = False,
+    attributes: Mapping[str, str] | None = _DEFAULT_PRICE_ATTRIBUTES,
+) -> PriceQuote:
+    """Monthly compute price for the engine and license (`rds_price_attributes`); multi-AZ
+    doubles it. With `attributes` None (an engine or license the Price List mapping does
+    not know) the MySQL price is used and graded as an embedded rate.
+    """
     dynamic_enabled = get_config("ENABLE_DYNAMIC_PRICING")
     multiplier = 2 if multi_az else 1
 
     if dynamic_enabled is not None and dynamic_enabled.lower() == "true":
         try:
-            quote = get_pricing_service().quote_on_demand_price("AmazonRDS", instance_class, region)
+            quote = get_pricing_service().quote_on_demand_price(
+                "AmazonRDS", instance_class, region, attributes or None
+            )
+            if attributes is None:
+                quote = PriceQuote(quote.price, "legacy-table")  # MySQL stand-in
             logger.info(
                 "Dynamic pricing: %s in %s (multiAZ=%s) = $%s/month",
                 instance_class, region, multi_az, to_fixed(quote.price * multiplier, 2),
@@ -184,6 +202,9 @@ def _analyze_rds_instance(instance: dict[str, Any]) -> OptimizationRecommendatio
 
     cpu_metrics = _get_rds_metrics(instance_id, "CPUUtilization", start_time, end_time)
     connection_metrics = _get_rds_metrics(instance_id, "DatabaseConnections", start_time, end_time)
+    # No datapoints (new instance, stopped all week) is no evidence of low use: skip.
+    if not cpu_metrics or not connection_metrics:
+        return None
 
     multi_az = instance.get("MultiAZ")
     return _generate_rds_recommendation(
@@ -192,13 +213,14 @@ def _analyze_rds_instance(instance: dict[str, Any]) -> OptimizationRecommendatio
         instance.get("Engine") or "unknown",
         instance.get("AllocatedStorage") or 0,
         avg_cpu=_calculate_average(cpu_metrics),
-        max_cpu=max((m.get("Average") or 0 for m in cpu_metrics), default=0.0),
+        max_cpu=max((m.get("Maximum") or 0 for m in cpu_metrics), default=0.0),
         avg_connections=_calculate_average(connection_metrics),
         status=instance.get("DBInstanceStatus") or "unknown",
         multi_az=False if multi_az is None else bool(multi_az),
         tags=tags,
         storage_type=instance.get("StorageType") or "gp2",
         iops=instance.get("Iops") or 0,
+        price_attributes=rds_price_attributes(instance),
     )
 
 
@@ -237,6 +259,7 @@ def _generate_rds_recommendation(
     tags: list[dict[str, Any]],
     storage_type: str = "gp2",
     iops: int = 0,
+    price_attributes: Mapping[str, str] | None = _DEFAULT_PRICE_ATTRIBUTES,
 ) -> OptimizationRecommendation | None:
     region = scan_region()
 
@@ -288,11 +311,11 @@ def _generate_rds_recommendation(
         return None  # No recommendation needed
 
     # Multi-AZ doubles both compute and storage costs
-    current_quote = _get_rds_instance_price(current_class, region, multi_az)
+    current_quote = _get_rds_instance_price(current_class, region, multi_az, price_attributes)
     recommended_quote = (
         None
         if action_type == "TERMINATE"
-        else _get_rds_instance_price(recommended_class, region, multi_az)
+        else _get_rds_instance_price(recommended_class, region, multi_az, price_attributes)
     )
     recommended_compute_cost = recommended_quote.price if recommended_quote else 0
 

@@ -141,6 +141,35 @@ class TestBuildReport:
         assert buckets.priced + buckets.rate + buckets.share + buckets.ungraded == savings.total
         assert savings.commitment == 60
 
+    def test_counts_overlapping_findings_on_one_resource_once(self):
+        # An idle instance (waste at its full cost) that also has a Graviton recommendation:
+        # removing it saves the instance cost, not that plus the Graviton saving.
+        idle = WasteDetectionResult(
+            resource_id="i-0abc", resource_type="EC2 Instance", waste_type="idle",
+            severity="high", estimated_monthly_cost=200, description="CPU under 5%.",
+            recommendation="Stop or terminate.", auto_remediable=False, region="eu-west-1",
+            evidence="priced",
+        )
+        graviton = RESIZE.model_copy(update={
+            "recommended_configuration": "m7g.2xlarge", "estimated_monthly_savings": 40,
+        })
+        result = RESULTS[0].model_copy(update={
+            "recommendations": [graviton, RESIZE, RESERVE], "waste_detected": [idle, ORPHAN],
+        })
+        data = build_report(**make_input(results=[result]))
+        # Every finding stays on the page.
+        assert len(data.findings) == 5
+        savings = data.savings
+        assert (savings.total, savings.waste, savings.right_sizing) == (208, 208, 0)
+        assert savings.by_evidence.model_dump() == {
+            "priced": 200, "rate": 0, "share": 0, "ungraded": 8,
+        }
+        assert savings.commitment == 60
+        # The same instance id in another region is another resource.
+        moved = RESIZE.model_copy(update={"region": "eu-north-1"})
+        other = result.model_copy(update={"recommendations": [graviton, moved]})
+        assert build_report(**make_input(results=[other])).savings.total == 200 + 8 + 150
+
     def test_applies_the_savings_floor_to_the_findings_and_the_totals(self):
         data = build_report(**make_input(min_savings=10))
         assert [f.resource_type for f in data.findings] == ["EC2 Instance", "EC2 Instance"]

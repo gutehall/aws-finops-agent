@@ -23,31 +23,43 @@ _ACCESS_DENIED_CODES = frozenset({"AccessDeniedException", "AccessDenied", "Unau
 
 @dataclass(frozen=True)
 class SavingsPlanCoverage:
-    # 0-100: percent of on-demand cost covered by active Savings Plans.
-    coverage_percent: float
-    # Description of the covering plan(s); empty when uncovered.
-    covered_by: str
+    """Active Savings Plans that can apply to an instance.
+
+    DescribeSavingsPlans gives no utilization or coverage, so how much of the instance a plan
+    covers is unknown: any applicable plan means an RI could double the commitment.
+    """
+
+    # Descriptions of the plans that can apply; empty when none can.
+    plans: tuple[str, ...]
+
+    @property
+    def covered_by(self) -> str:
+        return ", ".join(self.plans)
 
 
 class SavingsPlansService:
     def __init__(self) -> None:
         # Savings Plans is a global service served from us-east-1.
         self._client = global_client("savingsplans")
-        # Loaded lazily; None means not fetched yet.
+        # Loaded lazily; None means not fetched yet, or the last fetch failed.
         self._cached_plans: list[dict[str, Any]] | None = None
+        # Set on AccessDenied: a permanent failure, not retried for every instance.
+        self._denied = False
         self._lock = threading.Lock()
 
-    def get_coverage_for_instance(self, instance_type: str, region: str) -> SavingsPlanCoverage:
-        """Coverage for an instance type in a region.
+    def get_coverage_for_instance(
+        self, instance_type: str, region: str
+    ) -> SavingsPlanCoverage | None:
+        """The active plans that can apply to an instance type in a region, or None when the
+        Savings Plans could not be read (unknown, not "no plans").
 
-        - Compute SP: covers all EC2 regardless of family or region: 100%.
-        - EC2Instance SP: covers instances of the matching family AND region: 100%.
-        - No matching plan: 0%.
-
-        A conservative estimate from plan existence; partial commitment utilisation is not
-        modelled.
+        - Compute SP: can apply to any EC2 instance (and to Fargate and Lambda).
+        - EC2Instance SP: applies to its instance family in its region.
+        - SageMaker SP: never applies to EC2.
         """
         plans = self._get_active_plans()
+        if plans is None:
+            return None
         instance_family = instance_type.split(".")[0]  # e.g. 'm5' from 'm5.xlarge'
         covering_plans: list[str] = []
 
@@ -56,25 +68,20 @@ class SavingsPlansService:
             plan_id = plan.get("savingsPlanId")
             plan_id = "unknown" if plan_id is None else plan_id
             if plan_type == "Compute":
-                # Compute SP covers all EC2 (and Fargate/Lambda) unconditionally.
                 covering_plans.append(f"Compute SP ({plan_id})")
             elif plan_type == "EC2Instance":
-                # EC2Instance SP covers one family in one region.
                 plan_family = plan.get("ec2InstanceFamily")
                 plan_family = "" if plan_family is None else plan_family
                 plan_region = plan.get("region")
                 plan_region = "" if plan_region is None else plan_region
                 if plan_family.lower() == instance_family.lower() and plan_region == region:
                     covering_plans.append(f"EC2Instance SP {plan_family} {plan_region} ({plan_id})")
-            # SageMaker SP does not cover EC2: skip.
 
-        if not covering_plans:
-            return SavingsPlanCoverage(coverage_percent=0, covered_by="")
-        return SavingsPlanCoverage(coverage_percent=100, covered_by=", ".join(covering_plans))
+        return SavingsPlanCoverage(plans=tuple(covering_plans))
 
-    def _get_active_plans(self) -> list[dict[str, Any]]:
+    def _get_active_plans(self) -> list[dict[str, Any]] | None:
         with self._lock:
-            if self._cached_plans is not None:
+            if self._cached_plans is not None or self._denied:
                 return self._cached_plans
             try:
                 plans: list[dict[str, Any]] = []
@@ -94,21 +101,15 @@ class SavingsPlansService:
                     len(self._cached_plans),
                 )
             except Exception as error:
-                # Without savingsplans:DescribeSavingsPlans the account simply shows no coverage.
-                if _is_access_denied(error):
-                    logger.info(
-                        "[SavingsPlansService] No access to Savings Plans — assuming no coverage"
-                    )
-                    self._cached_plans = []
-                    return self._cached_plans
-                # Any other failure may be transient: assume no coverage for this call only,
-                # and leave the cache empty so the next call tries again.
+                # Unknown plans are not "no plans": callers make no RI recommendation. Access
+                # denied is remembered; any other failure is retried on the next lookup.
+                self._denied = _is_access_denied(error)
                 logger.warning(
-                    "[SavingsPlansService] Could not fetch Savings Plans — assuming no "
-                    "coverage: %r",
+                    "[SavingsPlansService] Savings Plan data unavailable%s: %r",
+                    " (no access)" if _is_access_denied(error) else "",
                     error,
                 )
-                return []
+                return None
             return self._cached_plans
 
 

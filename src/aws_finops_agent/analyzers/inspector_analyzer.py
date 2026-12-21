@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers import SECURITY_TRADE_OFF
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -51,10 +52,13 @@ def analyze_inspector() -> list[OptimizationRecommendation]:
                 resource_id="Inspector-EC2-Coverage",
                 resource_type="INSPECTOR",
                 action_type="MODIFY",
+                # Per-resource guess, not the Inspector bill; narrowing scans cuts coverage.
                 estimated_monthly_savings=min(ec2_count * 0.02, 200),
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
-                    f"Inspector is scanning {ec2_count} EC2 instances. Consider limiting "
+                    f"{SECURITY_TRADE_OFF}Inspector is scanning {ec2_count} EC2 instances. "
+                    "Consider limiting "
                     "coverage to production or high-risk instances to reduce costs."
                 ),
                 auto_executable=False,
@@ -71,9 +75,11 @@ def analyze_inspector() -> list[OptimizationRecommendation]:
                 resource_type="INSPECTOR",
                 action_type="MODIFY",
                 estimated_monthly_savings=min(ecr_count * 0.05, 100),
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
-                    f"Inspector is scanning {ecr_count} ECR images. Consider scanning only "
+                    f"{SECURITY_TRADE_OFF}Inspector is scanning {ecr_count} ECR images. "
+                    "Consider scanning only "
                     "images deployed to production."
                 ),
                 auto_executable=False,
