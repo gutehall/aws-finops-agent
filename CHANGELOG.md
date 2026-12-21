@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v2.0.3
 
 ### Changed
 - A denied or failed AWS call no longer looks like a clean analyzer run. Listing failures still fail that analyzer. A failure on one resource skips that resource, invents no finding, and adds a report warning. Missing CloudWatch datapoints stay unknown use, not idle.
