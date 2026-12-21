@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -72,10 +73,8 @@ def analyze_outposts() -> list[OptimizationRecommendation]:
                         tags={},
                     )
                 )
-        except Exception:
-            logger.warning(
-                "Outposts GetOutpost failed %s", {"outpostId": outpost.get("OutpostId")}
-            )
+        except Exception as error:
+            skip_failed_resource("Outposts", outpost.get("OutpostId"), error)
 
     logger.info("Outposts analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

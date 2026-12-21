@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import to_fixed
@@ -21,7 +22,7 @@ neptune_client = regional_client("neptune")
 cloudwatch_client = regional_client("cloudwatch")
 
 
-# Metric fields are None when there were no datapoints or the query failed: unknown, not 0.
+# Metric fields are None when there were no datapoints: unknown, not 0. A failed query raises.
 @dataclass
 class AuroraMetrics:
     cpu_utilization: float | None
@@ -56,8 +57,8 @@ def _analyze_aurora_clusters() -> list[OptimizationRecommendation]:
             rec = _analyze_aurora_cluster(cluster, _get_aurora_metrics(cluster_id))
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing Aurora cluster %s", cluster_id)
+        except Exception as error:
+            skip_failed_resource("Database", cluster_id, error)
     return recommendations
 
 
@@ -73,8 +74,8 @@ def _analyze_neptune_clusters() -> list[OptimizationRecommendation]:
             rec = _analyze_neptune_cluster(cluster, _get_neptune_metrics(cluster_id))
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing Neptune cluster %s", cluster_id)
+        except Exception as error:
+            skip_failed_resource("Database", cluster_id, error)
     return recommendations
 
 
@@ -120,20 +121,16 @@ def _cluster_metric(
 def _get_aurora_metrics(cluster_id: str) -> AuroraMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
-    try:
-        cpu, connections, read_latency, write_latency = (
-            _cluster_metric("AWS/RDS", name, cluster_id, start_time, end_time)
-            for name in ("CPUUtilization", "DatabaseConnections", "ReadLatency", "WriteLatency")
-        )
-        return AuroraMetrics(
-            cpu_utilization=_average(cpu),
-            connections=_average(connections),
-            read_latency=_average(read_latency),
-            write_latency=_average(write_latency),
-        )
-    except Exception as error:
-        logger.warning("Could not fetch Aurora metrics for %s: %s", cluster_id, error)
-        return AuroraMetrics(None, None, None, None)
+    cpu, connections, read_latency, write_latency = (
+        _cluster_metric("AWS/RDS", name, cluster_id, start_time, end_time)
+        for name in ("CPUUtilization", "DatabaseConnections", "ReadLatency", "WriteLatency")
+    )
+    return AuroraMetrics(
+        cpu_utilization=_average(cpu),
+        connections=_average(connections),
+        read_latency=_average(read_latency),
+        write_latency=_average(write_latency),
+    )
 
 
 def _analyze_aurora_cluster(
@@ -222,19 +219,15 @@ def _get_all_neptune_clusters() -> list[dict[str, Any]]:
 def _get_neptune_metrics(cluster_id: str) -> NeptuneMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=14)
-    try:
-        cpu, connections, query_latency = (
-            _cluster_metric("AWS/Neptune", name, cluster_id, start_time, end_time)
-            for name in ("CPUUtilization", "DatabaseConnections", "SparqlQueryLatency")
-        )
-        return NeptuneMetrics(
-            cpu_utilization=_average(cpu),
-            connections=_average(connections),
-            query_latency=_average(query_latency),
-        )
-    except Exception as error:
-        logger.warning("Could not fetch Neptune metrics for %s: %s", cluster_id, error)
-        return NeptuneMetrics(None, None, None)
+    cpu, connections, query_latency = (
+        _cluster_metric("AWS/Neptune", name, cluster_id, start_time, end_time)
+        for name in ("CPUUtilization", "DatabaseConnections", "SparqlQueryLatency")
+    )
+    return NeptuneMetrics(
+        cpu_utilization=_average(cpu),
+        connections=_average(connections),
+        query_latency=_average(query_latency),
+    )
 
 
 def _analyze_neptune_cluster(

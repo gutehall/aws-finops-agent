@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -34,8 +35,8 @@ def _get_all_keys() -> list[dict[str, Any]]:
                     metadata = client.describe_key(KeyId=k["KeyId"]).get("KeyMetadata")
                     if metadata and metadata.get("KeyState") not in ("PendingDeletion", "Disabled"):
                         keys.append(metadata)
-                except Exception:
-                    pass  # Best effort: ignore this failure.
+                except Exception as error:
+                    skip_failed_resource("KMS", k["KeyId"], error)
             next_token = response.get("NextMarker")
             if not next_token:
                 break
@@ -77,8 +78,9 @@ def analyze_kms() -> list[OptimizationRecommendation]:
             try:
                 rot = client.get_key_rotation_status(KeyId=key["KeyId"])
                 key_rotation_enabled = bool(rot.get("KeyRotationEnabled"))
-            except Exception:
-                logger.warning("Could not fetch key rotation status for %s", key["KeyId"])
+            except Exception as error:
+                skip_failed_resource("KMS", key["KeyId"], error)
+                continue
         if key_rotation_enabled is False and key.get("KeyUsage") == "ENCRYPT_DECRYPT":
             recs.append(
                 OptimizationRecommendation(

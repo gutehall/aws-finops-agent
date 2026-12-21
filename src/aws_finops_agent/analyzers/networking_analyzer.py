@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_round, to_fixed
@@ -65,8 +66,8 @@ def _analyze_transit_gateways() -> list[OptimizationRecommendation]:
         try:
             attachments = _get_transit_gateway_attachments(gateway_id)
             recommendations.extend(_analyze_transit_gateway(gateway, attachments))
-        except Exception:
-            logger.exception("Error analyzing Transit Gateway %s", gateway_id)
+        except Exception as error:
+            skip_failed_resource("Transit Gateway", gateway_id, error)
     return recommendations
 
 
@@ -137,27 +138,19 @@ def _traffic_gb(dimensions: list[dict[str, str]], days: int) -> float | None:
 
 
 def _get_transit_gateway_data_transfer(transit_gateway_id: str, days: int = 30) -> float | None:
-    try:
-        return _traffic_gb([{"Name": "TransitGateway", "Value": transit_gateway_id}], days)
-    except Exception:
-        logger.warning("Could not get data transfer metrics for %s", transit_gateway_id)
-        return None
+    return _traffic_gb([{"Name": "TransitGateway", "Value": transit_gateway_id}], days)
 
 
 def _get_attachment_data_transfer(
     transit_gateway_id: str, attachment_id: str, days: int = 30
 ) -> float | None:
-    try:
-        return _traffic_gb(
-            [
-                {"Name": "TransitGateway", "Value": transit_gateway_id},
-                {"Name": "TransitGatewayAttachment", "Value": attachment_id},
-            ],
-            days,
-        )
-    except Exception as error:
-        logger.warning("Could not get traffic for attachment %s: %r", attachment_id, error)
-        return None
+    return _traffic_gb(
+        [
+            {"Name": "TransitGateway", "Value": transit_gateway_id},
+            {"Name": "TransitGatewayAttachment", "Value": attachment_id},
+        ],
+        days,
+    )
 
 
 # Cost calculation helper functions

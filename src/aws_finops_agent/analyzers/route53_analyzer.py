@@ -13,6 +13,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import global_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_round, js_str, to_fixed
@@ -65,8 +66,8 @@ _AWS_SERVICE_DOMAINS = (
 class _Zones:
     """The hosted zones of one run, with record sets and query counts fetched once per zone.
 
-    `records` is None for a zone whose record listing failed; `query_count` is None when
-    the count is unknown (private zone, no datapoints, or a failed query).
+    `query_count` is None when the count is unknown (private zone or no datapoints).
+    A failed record listing or query raises.
     """
 
     def __init__(self) -> None:
@@ -207,8 +208,8 @@ def _analyze_hosted_zones(cache: _Zones) -> list[OptimizationRecommendation]:
                             tags=zone_tags,
                         )
                     )
-        except Exception:
-            logger.exception("Error analyzing hosted zone %s", zone_id)
+        except Exception as error:
+            skip_failed_resource("Route 53", zone_id, error)
 
     # Check for duplicate zones
     for zone_name, duplicate_zones in zone_name_map.items():
@@ -255,7 +256,12 @@ def _analyze_health_checks(cache: _Zones) -> list[OptimizationRecommendation]:
     if not health_checks:
         return recommendations
 
-    referenced = _referenced_health_check_ids(cache, health_checks)
+    try:
+        referenced = _referenced_health_check_ids(cache, health_checks)
+    except Exception as error:
+        # A failed record or alarm listing must not drop findings from earlier zone passes.
+        skip_failed_resource("Route 53", "health-check-references", error)
+        referenced = None
     if referenced is None:
         # Orphan findings need every reference source; if one is unknown, none are made.
         logger.warning("Health check references unknown; skipping orphaned health checks")
@@ -304,8 +310,8 @@ def _analyze_health_checks(cache: _Zones) -> list[OptimizationRecommendation]:
                         tags={"healthCheckId": hc_id, "orphaned": "true"},
                     )
                 )
-        except Exception:
-            logger.exception("Error analyzing health check %s", hc_id)
+        except Exception as error:
+            skip_failed_resource("Route 53", hc_id, error)
 
     # Flag if there are too many health checks
     if len(health_checks) > OPTIMIZATION_THRESHOLDS["HIGH_HEALTH_CHECK_COUNT"]:
@@ -444,8 +450,8 @@ def _analyze_query_costs(cache: _Zones) -> list[OptimizationRecommendation]:
                         tags={"zoneId": zone_id, "zoneName": name},
                     )
                 )
-        except Exception:
-            logger.exception("Error analyzing query costs for zone %s", zone_id)
+        except Exception as error:
+            skip_failed_resource("Route 53", zone_id, error)
     return recommendations
 
 
@@ -539,8 +545,8 @@ def _analyze_record_sets(cache: _Zones) -> list[OptimizationRecommendation]:
                         },
                     )
                 )
-        except Exception:
-            logger.exception("Error analyzing record sets for zone %s", zone_id)
+        except Exception as error:
+            skip_failed_resource("Route 53", zone_id, error)
     return recommendations
 
 
@@ -581,79 +587,66 @@ def _get_all_health_checks() -> list[dict[str, Any]]:
     return health_checks
 
 
-def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]] | None:
-    """All record sets of a zone; None when the listing fails (do not assume none)."""
+def _get_record_sets_for_zone(hosted_zone_id: str) -> list[dict[str, Any]]:
+    """All record sets of a zone. A failed listing raises: unknown records are not none."""
     record_sets: list[dict[str, Any]] = []
     next_name: str | None = None
     next_type: str | None = None
     next_identifier: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"HostedZoneId": hosted_zone_id, "MaxItems": "100"}
-            if next_name:
-                params["StartRecordName"] = next_name
-            if next_type:
-                params["StartRecordType"] = next_type
-            if next_identifier:
-                params["StartRecordIdentifier"] = next_identifier
-            response = route53_client.list_resource_record_sets(**params)
-            record_sets.extend(response.get("ResourceRecordSets") or [])
-            if not response.get("IsTruncated"):
-                break
-            next_name = response.get("NextRecordName")
-            next_type = response.get("NextRecordType")
-            next_identifier = response.get("NextRecordIdentifier")
-            if not (next_name and next_type):
-                break
-    except Exception:
-        logger.warning("Could not get record sets for zone %s", hosted_zone_id)
-        return None
+    while True:
+        params: dict[str, Any] = {"HostedZoneId": hosted_zone_id, "MaxItems": "100"}
+        if next_name:
+            params["StartRecordName"] = next_name
+        if next_type:
+            params["StartRecordType"] = next_type
+        if next_identifier:
+            params["StartRecordIdentifier"] = next_identifier
+        response = route53_client.list_resource_record_sets(**params)
+        record_sets.extend(response.get("ResourceRecordSets") or [])
+        if not response.get("IsTruncated"):
+            break
+        next_name = response.get("NextRecordName")
+        next_type = response.get("NextRecordType")
+        next_identifier = response.get("NextRecordIdentifier")
+        if not (next_name and next_type):
+            break
     return record_sets
 
 
-def _get_alarmed_health_check_ids() -> set[str] | None:
-    """Health check ids used by a CloudWatch alarm in us-east-1; None when the lookup fails."""
+def _get_alarmed_health_check_ids() -> set[str]:
+    """Health check ids used by a CloudWatch alarm in us-east-1. A failed lookup raises."""
     ids: set[str] = set()
-    try:
-        for page in cloudwatch_client.get_paginator("describe_alarms").paginate():
-            for alarm in page.get("MetricAlarms") or []:
-                dimension_lists = [alarm.get("Dimensions") or []] + [
-                    ((m.get("MetricStat") or {}).get("Metric") or {}).get("Dimensions") or []
-                    for m in alarm.get("Metrics") or []
-                ]
-                for dimensions in dimension_lists:
-                    ids.update(
-                        d["Value"] for d in dimensions
-                        if d.get("Name") == "HealthCheckId" and d.get("Value")
-                    )
-    except Exception:
-        logger.warning("Could not list CloudWatch alarms for Route 53 health checks")
-        return None
+    for page in cloudwatch_client.get_paginator("describe_alarms").paginate():
+        for alarm in page.get("MetricAlarms") or []:
+            dimension_lists = [alarm.get("Dimensions") or []] + [
+                ((m.get("MetricStat") or {}).get("Metric") or {}).get("Dimensions") or []
+                for m in alarm.get("Metrics") or []
+            ]
+            for dimensions in dimension_lists:
+                ids.update(
+                    d["Value"] for d in dimensions
+                    if d.get("Name") == "HealthCheckId" and d.get("Value")
+                )
     return ids
 
 
 def _get_zone_query_count(hosted_zone_id: str, days: int) -> float | None:
     """DNSQueries sum from CloudWatch (us-east-1, public zones); None when there are no
-    datapoints or the query fails (do not assume zero)."""
-    try:
-        end_time = datetime.now(timezone.utc)
-        start_time = end_time - timedelta(days=days)
-        # Clean up hosted zone ID (remove /hostedzone/ prefix if present)
-        clean_zone_id = hosted_zone_id.replace("/hostedzone/", "", 1)
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/Route53",
-            MetricName="DNSQueries",
-            Dimensions=[{"Name": "HostedZoneId", "Value": clean_zone_id}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=86400,  # Daily
-            Statistics=["Sum"],
-        )
-        datapoints = response.get("Datapoints") or []
-        if not datapoints:
-            return None
-        return js_round(sum(dp.get("Sum") or 0 for dp in datapoints))
-    except Exception:
-        # CloudWatch metrics might not be available for all zones
-        logger.warning("Could not get query metrics for zone %s", hosted_zone_id)
+    datapoints (do not assume zero). A failed query raises."""
+    end_time = datetime.now(timezone.utc)
+    start_time = end_time - timedelta(days=days)
+    # Clean up hosted zone ID (remove /hostedzone/ prefix if present)
+    clean_zone_id = hosted_zone_id.replace("/hostedzone/", "", 1)
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="AWS/Route53",
+        MetricName="DNSQueries",
+        Dimensions=[{"Name": "HostedZoneId", "Value": clean_zone_id}],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=86400,  # Daily
+        Statistics=["Sum"],
+    )
+    datapoints = response.get("Datapoints") or []
+    if not datapoints:
         return None
+    return js_round(sum(dp.get("Sum") or 0 for dp in datapoints))

@@ -2,6 +2,8 @@ import math
 
 from aws_finops_agent.utils.js_number import (
     js_div,
+    js_number,
+    js_or_undefined,
     js_round,
     js_str,
     js_truthy,
@@ -54,3 +56,15 @@ def test_to_locale_string_groups_thousands_with_at_most_three_decimals():
         "0", "15,000", "5,500", "2,000,000", "1,234.568", "-1,234.5", "0.001"
     ]
     assert to_locale_string(math.nan) == "NaN"
+
+
+def test_js_number_matches_javascript_number_for_cli_and_llm_callers():
+    assert js_number("") == 0.0
+    assert math.isnan(js_number("", empty_as_zero=False))
+    assert js_number("0x10") == 16
+    assert js_number("0o10") == 8
+    assert js_number("0b10") == 2
+    assert js_number("Infinity") == math.inf
+    assert math.isnan(js_number("abc"))
+    assert js_or_undefined(None) == "undefined"
+    assert js_or_undefined("idle") == "idle"

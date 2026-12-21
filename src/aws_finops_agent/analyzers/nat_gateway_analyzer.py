@@ -10,6 +10,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Literal
 
+from aws_finops_agent.analyzers.partial_failures import (
+    collect_partial_warnings,
+    skip_failed_resource,
+)
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.identity import record_identity
 from aws_finops_agent.models import (
@@ -82,59 +86,69 @@ class NatGatewayAnalyzer:
 
         vpcs = self._get_all_vpcs()
 
-        for vpc in vpcs:
-            vpc_id = vpc.get("VpcId")
-            if not vpc_id:
-                continue
+        with collect_partial_warnings() as partial:
+            for vpc in vpcs:
+                vpc_id = vpc.get("VpcId")
+                if not vpc_id:
+                    continue
 
-            # Listing errors raise: the registry reports a failed result.
-            nat_gateways = self._get_nat_gateways_for_vpc(vpc_id)
-            vpc_endpoints = self._get_vpc_endpoints_for_vpc(vpc_id)
+                # Listing errors raise: the registry reports a failed result.
+                nat_gateways = self._get_nat_gateways_for_vpc(vpc_id)
+                vpc_endpoints = self._get_vpc_endpoints_for_vpc(vpc_id)
 
-            resource_count += len(nat_gateways)
+                resource_count += len(nat_gateways)
 
-            subnet_ids = [ng["SubnetId"] for ng in nat_gateways if ng.get("SubnetId")]
-            subnet_az_map = self._get_subnet_az_map(subnet_ids)
+                subnet_ids = [ng["SubnetId"] for ng in nat_gateways if ng.get("SubnetId")]
+                subnet_az_map = self._get_subnet_az_map(subnet_ids)
 
-            flagged: set[str] = set()
-            for nat in nat_gateways:
-                nat_waste, nat_recs = self._analyze_nat_gateway(nat, vpc_id)
-                waste_detected.extend(nat_waste)
-                recommendations.extend(nat_recs)
-                flagged.update(w.resource_id for w in nat_waste)
-                flagged.update(r.resource_id for r in nat_recs)
+                flagged: set[str] = set()
+                for nat in nat_gateways:
+                    try:
+                        nat_waste, nat_recs = self._analyze_nat_gateway(nat, vpc_id)
+                    except Exception as error:
+                        skip_failed_resource("NAT Gateway", nat.get("NatGatewayId"), error)
+                        continue
+                    waste_detected.extend(nat_waste)
+                    recommendations.extend(nat_recs)
+                    flagged.update(w.resource_id for w in nat_waste)
+                    flagged.update(r.resource_id for r in nat_recs)
 
-                # Estimate monthly cost for total (fixed hourly + data charges)
-                total_monthly_cost += THRESHOLDS["NAT_GATEWAY_MONTHLY_FIXED"]
+                    # Estimate monthly cost for total (fixed hourly + data charges)
+                    total_monthly_cost += THRESHOLDS["NAT_GATEWAY_MONTHLY_FIXED"]
 
-            # Consolidation saves the fixed cost of gateways that have no finding of their
-            # own; an idle or convertible gateway's cost is already counted there.
-            recommendations.extend(
-                self._analyze_multi_az_nat_gateways(
-                    vpc_id,
-                    [ng for ng in nat_gateways if ng.get("NatGatewayId") not in flagged],
-                    subnet_az_map,
+                # Consolidation saves the fixed cost of gateways that have no finding of their
+                # own; an idle or convertible gateway's cost is already counted there.
+                recommendations.extend(
+                    self._analyze_multi_az_nat_gateways(
+                        vpc_id,
+                        [ng for ng in nat_gateways if ng.get("NatGatewayId") not in flagged],
+                        subnet_az_map,
+                    )
                 )
-            )
 
-            endpoint_recs, endpoint_waste = self._analyze_vpc_endpoint_opportunities(
-                vpc_id, nat_gateways, vpc_endpoints
-            )
-            recommendations.extend(endpoint_recs)
-            waste_detected.extend(endpoint_waste)
+                try:
+                    endpoint_recs, endpoint_waste = self._analyze_vpc_endpoint_opportunities(
+                        vpc_id, nat_gateways, vpc_endpoints
+                    )
+                except Exception as error:
+                    skip_failed_resource("NAT Gateway", vpc_id, error)
+                    endpoint_recs, endpoint_waste = [], []
+                recommendations.extend(endpoint_recs)
+                waste_detected.extend(endpoint_waste)
 
-        return ServiceAnalysisResult(
-            service_name=self.service_name,
-            analyzed=True,
-            resource_count=resource_count,
-            total_monthly_cost=total_monthly_cost,
-            recommendations=recommendations,
-            waste_detected=waste_detected,
-            metrics=ServiceMetrics(
-                idle_resources=sum(1 for w in waste_detected if w.waste_type == "idle")
-            ),
-            analysis_time=(time.monotonic() - start) * 1000,
-        )
+            return ServiceAnalysisResult(
+                service_name=self.service_name,
+                analyzed=True,
+                resource_count=resource_count,
+                total_monthly_cost=total_monthly_cost,
+                recommendations=recommendations,
+                waste_detected=waste_detected,
+                metrics=ServiceMetrics(
+                    idle_resources=sum(1 for w in waste_detected if w.waste_type == "idle")
+                ),
+                analysis_time=(time.monotonic() - start) * 1000,
+                warnings=list(partial),
+            )
 
     def detect_waste(self) -> list[WasteDetectionResult]:
         return self.analyze().waste_detected
@@ -221,91 +235,88 @@ class NatGatewayAnalyzer:
         waste: list[WasteDetectionResult] = []
         recs: list[RightSizingRecommendation] = []
 
-        try:
-            nat_id = nat_gateway.get("NatGatewayId")
-            if not nat_id:
-                return waste, recs
+        nat_id = nat_gateway.get("NatGatewayId")
+        if not nat_id:
+            return waste, recs
 
-            end_time = datetime.now(timezone.utc)
-            start_time = end_time - timedelta(days=7)
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=7)
 
-            total_bytes = self._nat_bytes(nat_id, start_time, end_time)
-            if total_bytes is None:
-                return waste, recs  # no datapoints: traffic unknown, not idle
+        total_bytes = self._nat_bytes(nat_id, start_time, end_time)
+        if total_bytes is None:
+            return waste, recs  # no datapoints: traffic unknown, not idle
 
-            monthly_data_gb = (total_bytes / (1024 * 1024 * 1024)) * (30 / 7)
-            avg_daily_data_gb = monthly_data_gb / 30
+        monthly_data_gb = (total_bytes / (1024 * 1024 * 1024)) * (30 / 7)
+        avg_daily_data_gb = monthly_data_gb / 30
 
-            current_monthly_cost = (NETWORK_PRICING["NAT_GATEWAY_HOUR"] * _MONTH_HOURS) + (
-                NETWORK_PRICING["NAT_GATEWAY_DATA_GB"] * monthly_data_gb
+        current_monthly_cost = (NETWORK_PRICING["NAT_GATEWAY_HOUR"] * _MONTH_HOURS) + (
+            NETWORK_PRICING["NAT_GATEWAY_DATA_GB"] * monthly_data_gb
+        )
+
+        utilization_tier = self._get_utilization_tier(avg_daily_data_gb)
+
+        base_configuration = json_stringify(
+            {
+                "vpcId": vpc_id,
+                "state": nat_gateway.get("State"),
+                "avgDailyDataGB": to_fixed(avg_daily_data_gb, 2),
+                "currentMonthlyCost": _round2(current_monthly_cost),
+                "utilizationTier": utilization_tier,
+            }
+        )
+
+        if utilization_tier == "IDLE":
+            waste.append(
+                WasteDetectionResult(
+                    resource_id=nat_id,
+                    resource_type="NAT_GATEWAY",
+                    waste_type="idle",
+                    severity="high",
+                    estimated_monthly_cost=_round2(current_monthly_cost),
+                    description=(
+                        "NAT Gateway has no traffic over the last 7 days "
+                        f"({to_fixed(avg_daily_data_gb, 2)} GB/day)."
+                    ),
+                    recommendation="Consider terminating if no longer needed.",
+                    auto_remediable=False,
+                )
             )
+            return waste, recs
 
-            utilization_tier = self._get_utilization_tier(avg_daily_data_gb)
-
-            base_configuration = json_stringify(
-                {
-                    "vpcId": vpc_id,
-                    "state": nat_gateway.get("State"),
-                    "avgDailyDataGB": to_fixed(avg_daily_data_gb, 2),
-                    "currentMonthlyCost": _round2(current_monthly_cost),
-                    "utilizationTier": utilization_tier,
-                }
+        if utilization_tier == "LOW":
+            suggested_type = "t3.nano" if avg_daily_data_gb < 5 else "t3.micro"
+            nat_instance_base = (
+                NAT_INSTANCE_PRICING["T3_NANO_MONTHLY"]
+                if suggested_type == "t3.nano"
+                else NAT_INSTANCE_PRICING["T3_MICRO_MONTHLY"]
             )
+            nat_instance_data_cost = monthly_data_gb * NAT_INSTANCE_DATA_GB
+            nat_instance_monthly_cost = nat_instance_base + nat_instance_data_cost
+            savings = current_monthly_cost - nat_instance_monthly_cost
 
-            if utilization_tier == "IDLE":
-                waste.append(
-                    WasteDetectionResult(
+            if savings > THRESHOLDS["MIN_NAT_INSTANCE_SAVINGS"]:
+                recs.append(
+                    RightSizingRecommendation(
                         resource_id=nat_id,
                         resource_type="NAT_GATEWAY",
-                        waste_type="idle",
-                        severity="high",
-                        estimated_monthly_cost=_round2(current_monthly_cost),
-                        description=(
-                            "NAT Gateway has no traffic over the last 7 days "
-                            f"({to_fixed(avg_daily_data_gb, 2)} GB/day)."
+                        current_configuration=base_configuration,
+                        recommended_configuration=json_stringify(
+                            {
+                                "convertToNatInstance": True,
+                                "suggestedType": suggested_type,
+                                "estimatedMonthlyCost": _round2(nat_instance_monthly_cost),
+                            }
                         ),
-                        recommendation="Consider terminating if no longer needed.",
-                        auto_remediable=False,
+                        estimated_monthly_savings=_round2(savings),
+                        confidence="medium",
+                        reasoning=(
+                            f"NAT Gateway has low traffic ({to_fixed(avg_daily_data_gb, 2)} "
+                            f"GB/day). Converting to NAT Instance ({suggested_type}) could "
+                            f"save ~${to_fixed(savings, 2)}/month. Note: NAT Instance "
+                            "requires maintenance and does not scale automatically."
+                        ),
                     )
                 )
-                return waste, recs
-
-            if utilization_tier == "LOW":
-                suggested_type = "t3.nano" if avg_daily_data_gb < 5 else "t3.micro"
-                nat_instance_base = (
-                    NAT_INSTANCE_PRICING["T3_NANO_MONTHLY"]
-                    if suggested_type == "t3.nano"
-                    else NAT_INSTANCE_PRICING["T3_MICRO_MONTHLY"]
-                )
-                nat_instance_data_cost = monthly_data_gb * NAT_INSTANCE_DATA_GB
-                nat_instance_monthly_cost = nat_instance_base + nat_instance_data_cost
-                savings = current_monthly_cost - nat_instance_monthly_cost
-
-                if savings > THRESHOLDS["MIN_NAT_INSTANCE_SAVINGS"]:
-                    recs.append(
-                        RightSizingRecommendation(
-                            resource_id=nat_id,
-                            resource_type="NAT_GATEWAY",
-                            current_configuration=base_configuration,
-                            recommended_configuration=json_stringify(
-                                {
-                                    "convertToNatInstance": True,
-                                    "suggestedType": suggested_type,
-                                    "estimatedMonthlyCost": _round2(nat_instance_monthly_cost),
-                                }
-                            ),
-                            estimated_monthly_savings=_round2(savings),
-                            confidence="medium",
-                            reasoning=(
-                                f"NAT Gateway has low traffic ({to_fixed(avg_daily_data_gb, 2)} "
-                                f"GB/day). Converting to NAT Instance ({suggested_type}) could "
-                                f"save ~${to_fixed(savings, 2)}/month. Note: NAT Instance "
-                                "requires maintenance and does not scale automatically."
-                            ),
-                        )
-                    )
-        except Exception:
-            logger.exception("Error analyzing NAT Gateway %s:", nat_gateway.get("NatGatewayId"))
 
         return waste, recs
 
@@ -387,15 +398,15 @@ class NatGatewayAnalyzer:
 
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=30)
-        try:
-            total_bytes_out = 0.0
-            for nat_gateway in nat_gateways:
-                nat_id = nat_gateway.get("NatGatewayId")
-                if nat_id:
-                    total_bytes_out += self._nat_bytes(nat_id, start_time, end_time) or 0
-        except Exception:
-            logger.exception("Error getting NAT Gateway traffic for VPC %s:", vpc_id)
-            nat_gateways = []  # traffic unknown: no endpoint recommendation
+        total_bytes_out = 0.0
+        for nat_gateway in nat_gateways:
+            nat_id = nat_gateway.get("NatGatewayId")
+            if nat_id:
+                measured = self._nat_bytes(nat_id, start_time, end_time)
+                if measured is None:
+                    nat_gateways = []  # traffic unknown: no endpoint recommendation
+                    break
+                total_bytes_out += measured
         if nat_gateways:
             monthly_data_gb = total_bytes_out / (1024 * 1024 * 1024)
             # Share of NAT traffic assumed to go to AWS services (not measured).
@@ -465,45 +476,42 @@ class NatGatewayAnalyzer:
         if endpoint.get("VpcEndpointType") != "Interface" or not endpoint_id:
             return None
 
-        try:
-            end_time = datetime.now(timezone.utc)
-            start_time = end_time - timedelta(days=30)
+        end_time = datetime.now(timezone.utc)
+        start_time = end_time - timedelta(days=30)
 
-            bytes_response = cloudwatch_client.get_metric_statistics(
-                Namespace="AWS/PrivateLinkEndpoints",
-                MetricName="BytesProcessed",
-                Dimensions=[{"Name": "VpcEndpointId", "Value": endpoint_id}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,
-                Statistics=["Sum"],
+        bytes_response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/PrivateLinkEndpoints",
+            MetricName="BytesProcessed",
+            Dimensions=[{"Name": "VpcEndpointId", "Value": endpoint_id}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=["Sum"],
+        )
+        if not bytes_response.get("Datapoints"):
+            return None  # no data is unknown use, not an unused endpoint
+        total_bytes = _sum_datapoints(bytes_response)
+
+        monthly_data_gb = total_bytes / (1024 * 1024 * 1024)
+        monthly_cost = (NETWORK_PRICING["VPC_ENDPOINT_HOUR"] * _MONTH_HOURS) + (
+            NETWORK_PRICING["VPC_ENDPOINT_DATA_GB"] * monthly_data_gb
+        )
+
+        if monthly_data_gb < 1 and monthly_cost > 5:
+            return WasteDetectionResult(
+                resource_id=endpoint_id,
+                resource_type="VPC_ENDPOINT",
+                waste_type="unused",
+                severity="medium",
+                estimated_monthly_cost=monthly_cost,
+                description=(
+                    f"VPC Endpoint has minimal usage ({to_fixed(monthly_data_gb, 2)} GB/month)."
+                ),
+                recommendation=(
+                    "Consider removing if no longer needed, or use NAT Gateway instead if "
+                    "traffic is low."
+                ),
+                auto_remediable=False,
             )
-            if not bytes_response.get("Datapoints"):
-                return None  # no data is unknown use, not an unused endpoint
-            total_bytes = _sum_datapoints(bytes_response)
-
-            monthly_data_gb = total_bytes / (1024 * 1024 * 1024)
-            monthly_cost = (NETWORK_PRICING["VPC_ENDPOINT_HOUR"] * _MONTH_HOURS) + (
-                NETWORK_PRICING["VPC_ENDPOINT_DATA_GB"] * monthly_data_gb
-            )
-
-            if monthly_data_gb < 1 and monthly_cost > 5:
-                return WasteDetectionResult(
-                    resource_id=endpoint_id,
-                    resource_type="VPC_ENDPOINT",
-                    waste_type="unused",
-                    severity="medium",
-                    estimated_monthly_cost=monthly_cost,
-                    description=(
-                        f"VPC Endpoint has minimal usage ({to_fixed(monthly_data_gb, 2)} GB/month)."
-                    ),
-                    recommendation=(
-                        "Consider removing if no longer needed, or use NAT Gateway instead if "
-                        "traffic is low."
-                    ),
-                    auto_remediable=False,
-                )
-        except Exception:
-            logger.warning("No BytesProcessed metric for VPC endpoint %s", endpoint_id)
 
         return None

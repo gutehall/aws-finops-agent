@@ -90,14 +90,14 @@ Only self-hosted models are used. There is no cloud provider and no API key.
 | `OLLAMA_KEEP_ALIVE` | `10m` | How long Ollama keeps the model loaded after the last call. |
 | `LOG_LEVEL` | `warn` | `info` also prints Ollama's token counts and time for each call, and price cache hits and misses. |
 
-At most five batches of findings are sent, highest savings first. Account data goes inside data markers and is treated as data, never as instructions.
+At most five batches of findings are sent, highest savings first. When findings past that cap get no verdict, the terminal says how many were left out. Account data goes inside data markers and is treated as data, never as instructions.
 
 ### How Ollama is used
 
 - **Model choice.** Embedding models are skipped, by name and by the capabilities `/api/show` reports. Of the rest, a model trained on at least 16384 tokens of context comes first. Then these families, in order: `qwen2.5-coder`, `qwen3`, `qwen2.5`, `llama3.3` / `llama3.1`, `gemma3`, `mistral-nemo`. `/api/show` is asked once per model and run.
 - **Structured output.** Each call sends a JSON Schema as Ollama's `format`, so the reply has the expected keys and verdict values. An older Ollama that rejects a schema gets `"format": "json"` instead. The reply is still checked before it is used.
 - **One context size per review.** All calls in a review send the same `num_ctx`, so Ollama does not reload the model between calls.
-- **Short context.** A model with 8192 tokens of context or less gets smaller batches. The terminal then prints a yellow hint, and a longer-context model will review more findings.
+- **Short context.** A model with 8192 tokens of context or less gets smaller batches. The terminal then prints a yellow hint, and a longer-context model will review more findings. The same hint names any findings that got no verdict.
 
 ### Recommended models
 

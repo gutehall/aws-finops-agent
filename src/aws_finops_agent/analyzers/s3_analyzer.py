@@ -12,13 +12,16 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from aws_finops_agent.analyzers.partial_failures import (
+    collect_partial_warnings,
+    skip_failed_resource,
+)
 from aws_finops_agent.aws.scan_scope import (
     current_scan_context,
     global_client,
-    scan_region,
 )
 from aws_finops_agent.config import get_config
-from aws_finops_agent.identity import GLOBAL, record_identity
+from aws_finops_agent.identity import record_identity
 from aws_finops_agent.models import (
     RightSizingRecommendation,
     ServiceAnalysisResult,
@@ -130,10 +133,6 @@ def _legacy(storage_class: str) -> PriceQuote:
     return legacy_price(LEGACY_S3_PRICING.get(storage_class) or LEGACY_S3_PRICING["standard"])
 
 
-def _reason(error: Exception) -> str:
-    return f"{type(error).__name__}: {error}"
-
-
 class S3Analyzer:
     def __init__(self) -> None:
         self.service_name = "S3"
@@ -187,34 +186,36 @@ class S3Analyzer:
         waste_detected: list[WasteDetectionResult] = []
         total_cost = 0.0
 
-        for bucket in buckets:
-            name = bucket.get("Name")
-            if not name:
-                continue
-            try:
-                info = self._analyze_bucket(name)
-                total_cost += info.estimated_cost
-                if info.waste:
-                    waste_detected.append(info.waste)
-                if info.recommendation:
-                    recommendations.append(info.recommendation)
-                # Add data transfer recommendations
-                recommendations.extend(info.data_transfer_recommendations)
-            except Exception as error:
-                logger.warning("Skipping bucket %s (%s)", name, _reason(error))
+        with collect_partial_warnings() as partial:
+            for bucket in buckets:
+                name = bucket.get("Name")
+                if not name:
+                    continue
+                try:
+                    info = self._analyze_bucket(name)
+                    total_cost += info.estimated_cost
+                    if info.waste:
+                        waste_detected.append(info.waste)
+                    if info.recommendation:
+                        recommendations.append(info.recommendation)
+                    # Add data transfer recommendations
+                    recommendations.extend(info.data_transfer_recommendations)
+                except Exception as error:
+                    skip_failed_resource("S3", name, error)
 
-        return ServiceAnalysisResult(
-            service_name=self.service_name,
-            analyzed=True,
-            resource_count=len(buckets),
-            total_monthly_cost=total_cost,
-            recommendations=recommendations,
-            waste_detected=waste_detected,
-            metrics=ServiceMetrics(
-                idle_resources=sum(1 for w in waste_detected if w.waste_type == "unused")
-            ),
-            analysis_time=(time.monotonic() - start) * 1000,
-        )
+            return ServiceAnalysisResult(
+                service_name=self.service_name,
+                analyzed=True,
+                resource_count=len(buckets),
+                total_monthly_cost=total_cost,
+                recommendations=recommendations,
+                waste_detected=waste_detected,
+                metrics=ServiceMetrics(
+                    idle_resources=sum(1 for w in waste_detected if w.waste_type == "unused")
+                ),
+                analysis_time=(time.monotonic() - start) * 1000,
+                warnings=list(partial),
+            )
 
     def detect_waste(self) -> list[WasteDetectionResult]:
         self._distribution_origins = None
@@ -228,9 +229,7 @@ class S3Analyzer:
                 if info.waste:
                     results.append(info.waste)
             except Exception as error:
-                logger.warning(
-                    "Skipping bucket %s during waste detection (%s)", name, _reason(error)
-                )
+                skip_failed_resource("S3", name, error)
         return results
 
     def get_right_sizing_recommendations(self) -> list[RightSizingRecommendation]:
@@ -246,9 +245,7 @@ class S3Analyzer:
                     recommendations.append(info.recommendation)
                 recommendations.extend(info.data_transfer_recommendations)
             except Exception as error:
-                logger.warning(
-                    "Skipping bucket %s during recommendations (%s)", name, _reason(error)
-                )
+                skip_failed_resource("S3", name, error)
         return recommendations
 
     def _get_all_buckets(self) -> list[dict[str, Any]]:
@@ -266,16 +263,11 @@ class S3Analyzer:
 
     def _analyze_bucket(self, bucket_name: str) -> _BucketInfo:
         # Get bucket location/region
-        bucket_region = scan_region()
-        try:
-            location_response = s3_client.get_bucket_location(Bucket=bucket_name)
-            bucket_region = bucket_region_name(location_response.get("LocationConstraint"))
-            # ListBuckets carries no tags: record the bucket's region; tags come from the join
-            # fallback.
-            record_identity(id=bucket_name, region=bucket_region)
-        except Exception:
-            # Use default region if unable to determine
-            record_identity(id=bucket_name, region=GLOBAL)
+        location_response = s3_client.get_bucket_location(Bucket=bucket_name)
+        bucket_region = bucket_region_name(location_response.get("LocationConstraint"))
+        # ListBuckets carries no tags: record the bucket's region; tags come from the join
+        # fallback.
+        record_identity(id=bucket_name, region=bucket_region)
 
         # Get bucket metrics in the bucket's home region
         metrics = self._get_bucket_metrics(bucket_name, bucket_region)
@@ -295,33 +287,25 @@ class S3Analyzer:
             if _error_code(error) == "NoSuchLifecycleConfiguration":
                 has_lifecycle_policy = False
             else:
-                logger.warning("Could not read lifecycle of bucket %s: %r", bucket_name, error)
+                raise
 
         # Check for versioning
-        has_versioning = False
-        try:
-            versioning_response = s3_client.get_bucket_versioning(Bucket=bucket_name)
-            has_versioning = versioning_response.get("Status") == "Enabled"
-        except Exception:
-            pass  # Error getting versioning status
+        versioning_response = s3_client.get_bucket_versioning(Bucket=bucket_name)
+        has_versioning = versioning_response.get("Status") == "Enabled"
 
         # Data transfer analysis
-        data_transfer_recommendations: list[RightSizingRecommendation] = []
-        try:
-            transfer_metrics = self._get_data_transfer_metrics(bucket_name, bucket_region)
-            cloudfront_usage = self._check_cloudfront_usage(bucket_name)
-            replication_config = self._check_replication_config(bucket_name, bucket_region)
-            has_transfer_acceleration = self._check_transfer_acceleration(bucket_name)
-            data_transfer_recommendations = self._generate_data_transfer_recommendations(
-                bucket_name,
-                bucket_region,
-                transfer_metrics,
-                cloudfront_usage,
-                replication_config,
-                has_transfer_acceleration,
-            )
-        except Exception as error:
-            logger.warning("Error analyzing data transfer for bucket %s: %r", bucket_name, error)
+        transfer_metrics = self._get_data_transfer_metrics(bucket_name, bucket_region)
+        cloudfront_usage = self._check_cloudfront_usage(bucket_name)
+        replication_config = self._check_replication_config(bucket_name, bucket_region)
+        has_transfer_acceleration = self._check_transfer_acceleration(bucket_name)
+        data_transfer_recommendations = self._generate_data_transfer_recommendations(
+            bucket_name,
+            bucket_region,
+            transfer_metrics,
+            cloudfront_usage,
+            replication_config,
+            has_transfer_acceleration,
+        )
 
         # Detect waste
         waste: WasteDetectionResult | None = None
@@ -420,71 +404,67 @@ class S3Analyzer:
             else ctx.global_client("cloudwatch", bucket_region)
         )
 
-        try:
-            # Get bucket size
-            size_response = cw.get_metric_statistics(
-                Namespace="AWS/S3",
-                MetricName="BucketSizeBytes",
-                Dimensions=[
-                    {"Name": "BucketName", "Value": bucket_name},
-                    {"Name": "StorageType", "Value": "StandardStorage"},
-                ],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,  # 1 day
-                Statistics=["Average"],
-            )
-            size_datapoints = sorted(
-                size_response.get("Datapoints") or [],
-                key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
-            )
-            bucket_size_bytes = (
-                (size_datapoints[-1].get("Average") or 0) if size_datapoints else None
-            )
+        # Get bucket size
+        size_response = cw.get_metric_statistics(
+            Namespace="AWS/S3",
+            MetricName="BucketSizeBytes",
+            Dimensions=[
+                {"Name": "BucketName", "Value": bucket_name},
+                {"Name": "StorageType", "Value": "StandardStorage"},
+            ],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,  # 1 day
+            Statistics=["Average"],
+        )
+        size_datapoints = sorted(
+            size_response.get("Datapoints") or [],
+            key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+        )
+        bucket_size_bytes = (
+            (size_datapoints[-1].get("Average") or 0) if size_datapoints else None
+        )
 
-            # Get number of objects
-            objects_response = cw.get_metric_statistics(
-                Namespace="AWS/S3",
-                MetricName="NumberOfObjects",
-                Dimensions=[
-                    {"Name": "BucketName", "Value": bucket_name},
-                    {"Name": "StorageType", "Value": "AllStorageTypes"},
-                ],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,
-                Statistics=["Average"],
-            )
-            objects_datapoints = sorted(
-                objects_response.get("Datapoints") or [],
-                key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
-            )
-            number_of_objects = (
-                (objects_datapoints[-1].get("Average") or 0) if objects_datapoints else None
-            )
+        # Get number of objects
+        objects_response = cw.get_metric_statistics(
+            Namespace="AWS/S3",
+            MetricName="NumberOfObjects",
+            Dimensions=[
+                {"Name": "BucketName", "Value": bucket_name},
+                {"Name": "StorageType", "Value": "AllStorageTypes"},
+            ],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=["Average"],
+        )
+        objects_datapoints = sorted(
+            objects_response.get("Datapoints") or [],
+            key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+        )
+        number_of_objects = (
+            (objects_datapoints[-1].get("Average") or 0) if objects_datapoints else None
+        )
 
-            # Get request metrics
-            requests_response = cw.get_metric_statistics(
-                Namespace="AWS/S3",
-                MetricName="AllRequests",
-                Dimensions=[
-                    {"Name": "BucketName", "Value": bucket_name},
-                    {"Name": "FilterId", "Value": _REQUEST_METRICS_FILTER_ID},
-                ],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,
-                Statistics=["Sum"],
-            )
-            requests_datapoints = requests_response.get("Datapoints") or []
-            total_requests = sum(dp.get("Sum") or 0 for dp in requests_datapoints)
-            # Per day over the whole window: a day without a datapoint had no requests.
-            requests_per_day = total_requests / 7 if requests_datapoints else None
+        # Get request metrics
+        requests_response = cw.get_metric_statistics(
+            Namespace="AWS/S3",
+            MetricName="AllRequests",
+            Dimensions=[
+                {"Name": "BucketName", "Value": bucket_name},
+                {"Name": "FilterId", "Value": _REQUEST_METRICS_FILTER_ID},
+            ],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=["Sum"],
+        )
+        requests_datapoints = requests_response.get("Datapoints") or []
+        total_requests = sum(dp.get("Sum") or 0 for dp in requests_datapoints)
+        # Per day over the whole window: a day without a datapoint had no requests.
+        requests_per_day = total_requests / 7 if requests_datapoints else None
 
-            return _BucketMetrics(bucket_size_bytes, number_of_objects, requests_per_day)
-        except Exception as error:
-            logger.warning("Could not fetch metrics for bucket %s: %r", bucket_name, error)
-            return _BucketMetrics()
+        return _BucketMetrics(bucket_size_bytes, number_of_objects, requests_per_day)
 
     def _get_data_transfer_metrics(self, bucket_name: str, bucket_region: str) -> _TransferMetrics:
         """Data transfer metrics for a bucket (BytesDownloaded and BytesUploaded)."""
@@ -497,75 +477,62 @@ class S3Analyzer:
             else ctx.global_client("cloudwatch", bucket_region)
         )
 
-        try:
-            # Get BytesDownloaded (egress)
-            download_response = cw.get_metric_statistics(
-                Namespace="AWS/S3",
-                MetricName="BytesDownloaded",
-                Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,  # 1 day
-                Statistics=["Sum"],
-            )
-            download_datapoints = download_response.get("Datapoints") or []
-            bytes_downloaded_total = sum(dp.get("Sum") or 0 for dp in download_datapoints)
-            bytes_downloaded_per_day = bytes_downloaded_total / 30
+        # Get BytesDownloaded (egress)
+        download_response = cw.get_metric_statistics(
+            Namespace="AWS/S3",
+            MetricName="BytesDownloaded",
+            Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,  # 1 day
+            Statistics=["Sum"],
+        )
+        download_datapoints = download_response.get("Datapoints") or []
+        bytes_downloaded_total = sum(dp.get("Sum") or 0 for dp in download_datapoints)
+        bytes_downloaded_per_day = bytes_downloaded_total / 30
 
-            # Get BytesUploaded (ingress)
-            upload_response = cw.get_metric_statistics(
-                Namespace="AWS/S3",
-                MetricName="BytesUploaded",
-                Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,
-                Statistics=["Sum"],
-            )
-            upload_datapoints = upload_response.get("Datapoints") or []
-            bytes_uploaded_total = sum(dp.get("Sum") or 0 for dp in upload_datapoints)
-            bytes_uploaded_per_day = bytes_uploaded_total / 30
+        # Get BytesUploaded (ingress)
+        upload_response = cw.get_metric_statistics(
+            Namespace="AWS/S3",
+            MetricName="BytesUploaded",
+            Dimensions=[{"Name": "BucketName", "Value": bucket_name}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=["Sum"],
+        )
+        upload_datapoints = upload_response.get("Datapoints") or []
+        bytes_uploaded_total = sum(dp.get("Sum") or 0 for dp in upload_datapoints)
+        bytes_uploaded_per_day = bytes_uploaded_total / 30
 
-            return _TransferMetrics(
-                bytes_downloaded_total,
-                bytes_uploaded_total,
-                bytes_downloaded_per_day,
-                bytes_uploaded_per_day,
-            )
-        except Exception as error:
-            logger.warning(
-                "Could not fetch data transfer metrics for bucket %s: %r", bucket_name, error
-            )
-            return _TransferMetrics()
+        return _TransferMetrics(
+            bytes_downloaded_total,
+            bytes_uploaded_total,
+            bytes_downloaded_per_day,
+            bytes_uploaded_per_day,
+        )
 
     def _distributions(self) -> list[tuple[str, list[str]]]:
-        """Every distribution's id and origin domain names, listed once per run.
-
-        A failed listing is logged once and read as no distributions.
-        """
+        """Every distribution's id and origin domain names, listed once per run."""
         if self._distribution_origins is not None:
             return self._distribution_origins
         origins: list[tuple[str, list[str]]] = []
-        try:
-            marker: str | None = None
-            while True:
-                params: dict[str, Any] = {"MaxItems": "100"}
-                if marker:
-                    params["Marker"] = marker
-                response = cloudfront_client.list_distributions(**params)
-                dist_list = response.get("DistributionList") or {}
-                for dist in dist_list.get("Items") or []:
-                    domains = [
-                        origin.get("DomainName") or ""
-                        for origin in (dist.get("Origins") or {}).get("Items") or []
-                    ]
-                    origins.append((dist.get("Id") or "", domains))
-                marker = dist_list.get("NextMarker")
-                if not marker:
-                    break
-        except Exception as error:
-            logger.warning("Could not list CloudFront distributions: %r", error)
-            origins = []
+        marker: str | None = None
+        while True:
+            params: dict[str, Any] = {"MaxItems": "100"}
+            if marker:
+                params["Marker"] = marker
+            response = cloudfront_client.list_distributions(**params)
+            dist_list = response.get("DistributionList") or {}
+            for dist in dist_list.get("Items") or []:
+                domains = [
+                    origin.get("DomainName") or ""
+                    for origin in (dist.get("Origins") or {}).get("Items") or []
+                ]
+                origins.append((dist.get("Id") or "", domains))
+            marker = dist_list.get("NextMarker")
+            if not marker:
+                break
         self._distribution_origins = origins
         return origins
 
@@ -585,49 +552,39 @@ class S3Analyzer:
         """Check bucket replication configuration."""
         try:
             response = s3_client.get_bucket_replication(Bucket=bucket_name)
-            rules = (response.get("ReplicationConfiguration") or {}).get("Rules") or []
-            if not rules:
+        except Exception as error:
+            if _error_code(error) == "ReplicationConfigurationNotFoundError":
                 return _ReplicationConfig()
-
-            destination_regions: list[str] = []
-            is_cross_region = False
-
-            if not source_region:
-                try:
-                    loc = s3_client.get_bucket_location(Bucket=bucket_name)
-                    source_region = bucket_region_name(loc.get("LocationConstraint"))
-                except Exception:
-                    source_region = scan_region()
-
-            for rule in rules:
-                dest_bucket_arn = (rule.get("Destination") or {}).get("Bucket")
-                if rule.get("Status") == "Enabled" and dest_bucket_arn:
-                    match = _DEST_BUCKET_ARN.search(dest_bucket_arn)
-                    if match:
-                        dest_bucket_name = match.group(1)
-                        try:
-                            dest_loc = s3_client.get_bucket_location(Bucket=dest_bucket_name)
-                            dest_region = bucket_region_name(dest_loc.get("LocationConstraint"))
-                            if dest_region != source_region:
-                                destination_regions.append(dest_region)
-                                is_cross_region = True
-                        except Exception:
-                            destination_regions.append("unknown")
-                            is_cross_region = True
-
-            return _ReplicationConfig(True, is_cross_region, destination_regions)
-        except Exception:
-            # No replication configured or error
+            raise
+        rules = (response.get("ReplicationConfiguration") or {}).get("Rules") or []
+        if not rules:
             return _ReplicationConfig()
+
+        destination_regions: list[str] = []
+        is_cross_region = False
+
+        if not source_region:
+            loc = s3_client.get_bucket_location(Bucket=bucket_name)
+            source_region = bucket_region_name(loc.get("LocationConstraint"))
+
+        for rule in rules:
+            dest_bucket_arn = (rule.get("Destination") or {}).get("Bucket")
+            if rule.get("Status") == "Enabled" and dest_bucket_arn:
+                match = _DEST_BUCKET_ARN.search(dest_bucket_arn)
+                if match:
+                    dest_bucket_name = match.group(1)
+                    dest_loc = s3_client.get_bucket_location(Bucket=dest_bucket_name)
+                    dest_region = bucket_region_name(dest_loc.get("LocationConstraint"))
+                    if dest_region != source_region:
+                        destination_regions.append(dest_region)
+                        is_cross_region = True
+
+        return _ReplicationConfig(True, is_cross_region, destination_regions)
 
     def _check_transfer_acceleration(self, bucket_name: str) -> bool:
         """Check if Transfer Acceleration is enabled."""
-        try:
-            response = s3_client.get_bucket_accelerate_configuration(Bucket=bucket_name)
-            return bool(response.get("Status") == "Enabled")
-        except Exception:
-            # Not enabled or error
-            return False
+        response = s3_client.get_bucket_accelerate_configuration(Bucket=bucket_name)
+        return bool(response.get("Status") == "Enabled")
 
     def _generate_data_transfer_recommendations(
         self,

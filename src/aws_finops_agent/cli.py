@@ -23,7 +23,8 @@ from aws_finops_agent.models import ReportData, ServiceAnalysisResult
 from aws_finops_agent.policy import TagPolicy, load_policy
 from aws_finops_agent.progress import Progress
 from aws_finops_agent.report import money
-from aws_finops_agent.scan import REGION_NAME, warnings_from
+from aws_finops_agent.scan import REGION_NAME, NoSpendError, ScanRequest, run_pipeline
+from aws_finops_agent.utils.js_number import js_number, js_or_undefined
 
 DEFAULT_OUT = "aws-finops-report.html"
 TOP_ITEMS = 5
@@ -58,6 +59,10 @@ Environment:
 
 class UsageError(Exception):
     """A flag the CLI cannot use. The message is shown above the usage text."""
+
+
+class _CostExplorerFailed(Exception):
+    """Discovery failed; `_scan` already wrote the Cost Explorer error."""
 
 
 @dataclass(frozen=True)
@@ -270,39 +275,16 @@ def _positive_int(flag: str, raw: str | None, fallback: int, max_: int = _MAX_SA
     return n
 
 
-_JS_DECIMAL = re.compile(r"[+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
-_JS_RADIX = {"x": (16, "0-9a-fA-F"), "o": (8, "0-7"), "b": (2, "01")}
-
-
-def _js_number(raw: str) -> float:
-    """Number(raw) for a string, as JavaScript reads it; NaN when it is not a number."""
-    text = _trim(raw)
-    if text == "":
-        return 0.0
-    if _JS_DECIMAL.fullmatch(text):
-        return float(text.replace("Infinity", "inf"))
-    if len(text) > 2 and text[0] == "0" and text[1].lower() in _JS_RADIX:
-        base, digits = _JS_RADIX[text[1].lower()]
-        if re.fullmatch(f"[{digits}]+", text[2:]):
-            return float(int(text[2:], base))
-    return math.nan
-
-
 def _non_negative(flag: str, raw: str | None, fallback: float) -> float:
     if raw is None:
         return fallback
-    n = _js_number(raw)
+    n = js_number(_trim(raw))
     if _trim(raw) == "" or not math.isfinite(n) or n < 0:
         raise UsageError(f"{flag} must be a number of at least 0, got {raw}")
     return n
 
 
 # ---------------------------------------------------------------- summary
-
-def _js(value: str | None) -> str:
-    """A possibly missing string as a JavaScript template literal prints it."""
-    return "undefined" if value is None else value
-
 
 def format_summary(data: ReportData, html_path: str, json_path: str | None = None) -> list[str]:
     """The closing summary: account, spend, savings with its floor, top items, LLM line, and paths."""
@@ -332,9 +314,12 @@ def format_summary(data: ReportData, html_path: str, json_path: str | None = Non
         for i, f in enumerate(top, start=1):
             who = f"{f.name} ({f.resource_id})" if f.name else f.resource_id
             what = (
-                _js(f.waste_type)
+                js_or_undefined(f.waste_type)
                 if f.kind == "waste"
-                else f"{_js(f.current_configuration)} -> {_js(f.recommended_configuration)}"
+                else (
+                    f"{js_or_undefined(f.current_configuration)} -> "
+                    f"{js_or_undefined(f.recommended_configuration)}"
+                )
             )
             region = f" {f.region}" if f.region else ""
             mark = " [commitment]" if f.commitment else ""
@@ -475,6 +460,15 @@ def _error_name(error: BaseException) -> str:
     return type(error).__name__
 
 
+def _require_writable_parent(path: str, flag: str) -> None:
+    """Refuse a report path whose parent directory is missing or not writable."""
+    parent = Path(path).expanduser().resolve().parent
+    if not parent.is_dir():
+        raise UsageError(f"{flag} directory does not exist: {parent}")
+    if not os.access(parent, os.W_OK):
+        raise UsageError(f"{flag} directory is not writable: {parent}")
+
+
 def main(argv: Sequence[str]) -> int:
     """Run one scan. Returns the exit code."""
     try:
@@ -488,6 +482,13 @@ def main(argv: Sequence[str]) -> int:
     if options.version:
         sys.stdout.write(f"{__version__}\n")
         return 0
+    try:
+        _require_writable_parent(options.out, "--out")
+        if options.json:
+            _require_writable_parent(options.json, "--json")
+    except UsageError as error:
+        sys.stderr.write(f"{error}\n\n{USAGE}")
+        return 2
     configure_logging()
     return _scan(options)
 
@@ -520,48 +521,30 @@ def _scan(options: CliOptions) -> int:
                 f"Could not read the account id (sts:GetCallerIdentity): {_error_name(error)}"
             )
 
-        discovering = progress.start(f"Cost Explorer: billed services over {options.days} days")
-        try:
-            inventory = discover_services(ctx, options.days)
-        except Exception as error:
-            sys.stderr.write(f"Cost Explorer failed (ce:GetCostAndUsage): {error}\n")
-            return 1
-        finally:
-            discovering()
-        for s in inventory.services:
-            no_analyzer = "" if s.has_analyzer else " (no analyzer)"
-            progress.info(f"  {s.service_name}: {money(s.spend, inventory.currency)}{no_analyzer}")
+        def discover(scan_ctx: Any, days: int) -> Any:
+            discovering = progress.start(f"Cost Explorer: billed services over {days} days")
+            try:
+                return discover_services(scan_ctx, days)
+            except Exception as error:
+                sys.stderr.write(f"Cost Explorer failed (ce:GetCostAndUsage): {error}\n")
+                raise _CostExplorerFailed from error
+            finally:
+                discovering()
 
-        policy, policy_warnings = load_policy()
-        warnings.extend(policy_warnings)
-        if policy.checks_tags or policy.checks_environment:
-            progress.info(policy_line(policy))
+        def on_inventory(inventory: Any) -> None:
+            for s in inventory.services:
+                no_analyzer = "" if s.has_analyzer else " (no analyzer)"
+                progress.info(
+                    f"  {s.service_name}: {money(s.spend, inventory.currency)}{no_analyzer}"
+                )
 
-        to_analyze = inventory.services
-        if options.service:
-            to_analyze = [s for s in inventory.services if s.service_name == options.service]
-            if not to_analyze:
-                billed = "\n".join(f"  {s.service_name}" for s in inventory.services)
-                sys.stderr.write(
-                    f'--service: "{options.service}" has no spend in the window. '
-                    f"Billed services:\n{billed}\n"
-                )
-                return 1
-            if not to_analyze[0].has_analyzer:
-                warnings.append(
-                    f"--service: no analyzer covers {options.service}; "
-                    "it is listed under Spend only."
-                )
+        def on_policy(policy: TagPolicy) -> None:
+            if policy.checks_tags or policy.checks_environment:
+                progress.info(policy_line(policy))
 
         def on_analyzer(name: str, region: str | None) -> Callable[[], None]:
             where = f" ({region})" if region else " (global)"
             return progress.start(f"Analyzer: {name}{where}")
-
-        results = analyze_services(
-            ctx, to_analyze, regions=regions, concurrency=options.concurrency,
-            on_analyzer=on_analyzer,
-        )
-        warnings.extend(warnings_from(results))
 
         llm_client: Callable[[], Any] = _step("llm", "LLMClient")
         review_findings: Callable[..., Any] = _step("review", "review_findings")
@@ -570,23 +553,49 @@ def _scan(options: CliOptions) -> int:
         def on_call(label: str) -> None:
             if llm_step:
                 llm_step.pop()()
-            llm_step.append(progress.start(f"Ollama: {label}"))
+            llm_step.append(progress.start(f"LLM: {label}"))
 
-        # With --service, the model's notes cover that service only, like the analyzers.
-        review = review_findings(
-            llm_client(), results, to_analyze, no_llm=options.no_llm, on_call=on_call
-        )
-        if llm_step:
-            llm_step.pop()()
-        hint = getattr(review, "context_hint", None)
-        if hint:
-            progress.info(_yellow(hint))
+        def on_review(review: Any) -> None:
+            if llm_step:
+                llm_step.pop()()
+            hint = getattr(review, "context_hint", None)
+            if hint:
+                progress.info(_yellow(hint))
 
-        data = build_report(
-            account_id=account_id, profile=options.profile, regions=regions, inventory=inventory,
-            results=results, review=review, warnings=warnings, min_savings=options.min_savings,
-            policy=policy,
-        )
+        try:
+            data = run_pipeline(
+                ctx,
+                ScanRequest(
+                    profile=options.profile, regions=tuple(regions), days=options.days,
+                    service=options.service, min_savings=options.min_savings,
+                    concurrency=options.concurrency,
+                ),
+                account_id,
+                no_llm=options.no_llm,
+                warning_prefix="--service",
+                warnings_seed=warnings,
+                discover=discover,
+                analyze=analyze_services,
+                load_policy_fn=load_policy,
+                build_report_fn=build_report,
+                review_findings_fn=review_findings,
+                llm_client_fn=llm_client,
+                on_inventory=on_inventory,
+                on_policy=on_policy,
+                on_analyzer=on_analyzer,
+                on_llm_call=on_call,
+                on_review=on_review,
+            )
+        except _CostExplorerFailed:
+            return 1
+        except NoSpendError as error:
+            billed = "\n".join(f"  {name}" for name in error.billed)
+            sys.stderr.write(
+                f'--service: "{error.service}" has no spend in the window. '
+                f"Billed services:\n{billed}\n"
+            )
+            return 1
+
         html_path = str(Path(options.out).resolve())
         Path(html_path).write_text(render_html(data), encoding="utf-8")
         json_path = str(Path(options.json).resolve()) if options.json else None

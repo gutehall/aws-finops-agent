@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import parse_float, to_fixed
@@ -19,14 +20,6 @@ from aws_finops_agent.utils.js_number import parse_float, to_fixed
 logger = logging.getLogger(__name__)
 
 macie_client = regional_client("macie2")
-
-
-def _error_name(error: Exception) -> str | None:
-    response = getattr(error, "response", None)
-    if isinstance(response, dict):
-        code = (response.get("Error") or {}).get("Code")
-        return str(code) if code is not None else None
-    return None
 
 
 @dataclass
@@ -72,45 +65,32 @@ def analyze_macie() -> list[OptimizationRecommendation]:
             try:
                 job_details = _get_job_details(job.get("jobId"))
                 recommendations.extend(_analyze_classification_job(job, job_details))
-            except Exception:
-                logger.exception("Error analyzing Macie job %s", job.get("jobId"))
+            except Exception as error:
+                skip_failed_resource("Macie", job.get("jobId"), error)
 
         # Analyze S3 bucket coverage
         recommendations.extend(_analyze_s3_coverage())
 
         logger.info("Generated %d Macie recommendations", len(recommendations))
         return recommendations
-    except Exception as error:
-        # Macie might not be available in all regions or accounts
-        if _error_name(error) in ("AccessDeniedException", "Macie2Exception"):
-            logger.info("Macie is not enabled or accessible in this account/region")
-            return []
+    except Exception:
         logger.exception("Macie analysis failed")
         raise
 
 
 def _get_macie_session_status() -> MacieSessionStatus:
-    try:
-        response = macie_client.get_macie_session()
-        return MacieSessionStatus(
-            enabled=response.get("status") == "ENABLED",
-            status=response.get("status") or "UNKNOWN",
-            finding_publishing_frequency=(
-                response.get("findingPublishingFrequency") or "FIFTEEN_MINUTES"
-            ),
-        )
-    except Exception as error:
-        if _error_name(error) == "AccessDeniedException":
-            return MacieSessionStatus(False, "NOT_ENABLED", "")
-        raise
+    response = macie_client.get_macie_session()
+    return MacieSessionStatus(
+        enabled=response.get("status") == "ENABLED",
+        status=response.get("status") or "UNKNOWN",
+        finding_publishing_frequency=(
+            response.get("findingPublishingFrequency") or "FIFTEEN_MINUTES"
+        ),
+    )
 
 
 def _get_usage_totals() -> list[dict[str, Any]]:
-    try:
-        return list(macie_client.get_usage_totals().get("usageTotals") or [])
-    except Exception:
-        logger.warning("Could not get Macie usage totals")
-        return []
+    return list(macie_client.get_usage_totals().get("usageTotals") or [])
 
 
 def _get_classification_jobs() -> list[dict[str, Any]]:
@@ -128,34 +108,30 @@ def _get_classification_jobs() -> list[dict[str, Any]]:
     return jobs
 
 
-def _get_job_details(job_id: str | None) -> JobDetails | None:
-    try:
-        response = macie_client.describe_classification_job(jobId=job_id)
-        bucket_definitions = (response.get("s3JobDefinition") or {}).get("bucketDefinitions") or []
-        bucket_count = sum(len(d.get("buckets") or []) for d in bucket_definitions)
-        # A schedule member is an empty structure when set, which is truthy in JavaScript.
-        schedule = response.get("scheduleFrequency") or {}
-        if schedule.get("dailySchedule") is not None:
-            frequency = "DAILY"
-        elif schedule.get("weeklySchedule") is not None:
-            frequency = "WEEKLY"
-        elif schedule.get("monthlySchedule") is not None:
-            frequency = "MONTHLY"
-        else:
-            frequency = "ONE_TIME"
-        return JobDetails(
-            name=response.get("name") or job_id or "",
-            job_type=response.get("jobType") or "UNKNOWN",
-            job_status=response.get("jobStatus"),
-            s3_bucket_count=bucket_count,
-            sampling_percentage=response.get("samplingPercentage") or 100,
-            schedule_frequency=frequency,
-            last_run_time=response.get("lastRunTime"),
-            created_at=response.get("createdAt"),
-        )
-    except Exception:
-        logger.warning("Could not get Macie job details for %s", job_id)
-        return None
+def _get_job_details(job_id: str | None) -> JobDetails:
+    response = macie_client.describe_classification_job(jobId=job_id)
+    bucket_definitions = (response.get("s3JobDefinition") or {}).get("bucketDefinitions") or []
+    bucket_count = sum(len(d.get("buckets") or []) for d in bucket_definitions)
+    # A schedule member is an empty structure when set, which is truthy in JavaScript.
+    schedule = response.get("scheduleFrequency") or {}
+    if schedule.get("dailySchedule") is not None:
+        frequency = "DAILY"
+    elif schedule.get("weeklySchedule") is not None:
+        frequency = "WEEKLY"
+    elif schedule.get("monthlySchedule") is not None:
+        frequency = "MONTHLY"
+    else:
+        frequency = "ONE_TIME"
+    return JobDetails(
+        name=response.get("name") or job_id or "",
+        job_type=response.get("jobType") or "UNKNOWN",
+        job_status=response.get("jobStatus"),
+        s3_bucket_count=bucket_count,
+        sampling_percentage=response.get("samplingPercentage") or 100,
+        schedule_frequency=frequency,
+        last_run_time=response.get("lastRunTime"),
+        created_at=response.get("createdAt"),
+    )
 
 
 def _analyze_usage(usage_totals: list[dict[str, Any]]) -> list[OptimizationRecommendation]:
@@ -360,41 +336,38 @@ def _analyze_classification_job(
 
 def _analyze_s3_coverage() -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    try:
-        # Get list of S3 buckets being monitored by Macie
-        buckets: list[dict[str, Any]] = []
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {"maxResults": 100}
-            if next_token:
-                params["nextToken"] = next_token
-            response = macie_client.describe_buckets(**params)
-            buckets.extend(response.get("buckets") or [])
-            next_token = response.get("nextToken")
-            if not next_token:
-                break
-        bucket_count = len(buckets)
+    # Get list of S3 buckets being monitored by Macie
+    buckets: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"maxResults": 100}
+        if next_token:
+            params["nextToken"] = next_token
+        response = macie_client.describe_buckets(**params)
+        buckets.extend(response.get("buckets") or [])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
+    bucket_count = len(buckets)
 
-        # High number of buckets being monitored
-        if bucket_count > 50:
-            # Macie charges per GB scanned, more buckets = more cost
-            recommendations.append(
-                OptimizationRecommendation(
-                    resource_id="Amazon Macie - S3 Coverage",
-                    resource_type="MACIE",
-                    action_type="MODIFY",
-                    estimated_monthly_savings=bucket_count * 0.5,  # Rough estimate
-                    confidence="LOW",
-                    reasoning=(
-                        f"Macie is monitoring {bucket_count} S3 buckets. Consider reducing scope "
-                        "to buckets with sensitive data only."
-                    ),
-                    auto_executable=False,
-                    current_configuration={"monitoredBucketCount": bucket_count},
-                    recommended_configuration={"action": "Limit to sensitive data buckets"},
-                    tags={},
-                )
+    # High number of buckets being monitored
+    if bucket_count > 50:
+        # Macie charges per GB scanned, more buckets = more cost
+        recommendations.append(
+            OptimizationRecommendation(
+                resource_id="Amazon Macie - S3 Coverage",
+                resource_type="MACIE",
+                action_type="MODIFY",
+                estimated_monthly_savings=bucket_count * 0.5,  # Rough estimate
+                confidence="LOW",
+                reasoning=(
+                    f"Macie is monitoring {bucket_count} S3 buckets. Consider reducing scope "
+                    "to buckets with sensitive data only."
+                ),
+                auto_executable=False,
+                current_configuration={"monitoredBucketCount": bucket_count},
+                recommended_configuration={"action": "Limit to sensitive data buckets"},
+                tags={},
             )
-    except Exception:
-        logger.warning("Could not analyze Macie S3 coverage")
+        )
     return recommendations

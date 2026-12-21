@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded
@@ -147,8 +148,8 @@ def _analyze_sqs_queues() -> list[OptimizationRecommendation]:
             recommendation = _analyze_sqs_queue(_get_sqs_queue_metrics(queue_url))
             if recommendation:
                 recommendations.append(recommendation)
-        except Exception:
-            logger.exception("Error analyzing SQS queue %s", queue_url)
+        except Exception as error:
+            skip_failed_resource("SQS", queue_url, error)
     return recommendations
 
 

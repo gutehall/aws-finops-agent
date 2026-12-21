@@ -3,6 +3,12 @@
 ## Unreleased
 
 ### Changed
+- A denied or failed AWS call no longer looks like a clean analyzer run. Listing failures still fail that analyzer. A failure on one resource skips that resource, invents no finding, and adds a report warning. Missing CloudWatch datapoints stay unknown use, not idle.
+- If the tag lookup fails, the report warns that `CostOptimization=disabled` exclusion tags may not be applied.
+- `--out` and `--json` refuse a missing or unwritable parent directory before the scan starts.
+- Cost Explorer usage is left at 0 when a service mixes units, instead of summing unlike quantities.
+- The local model review always says how many findings got no verdict when the batch cap is reached.
+- MCP `scan_account` accepts `refresh: true` to skip the session cache. A second scan while one is running returns a scan-in-progress error.
 - Savings totals count each resource once, at its largest waste or right-size finding. Overlapping Graviton or resize savings on an idle resource no longer add on top of removing it.
 - Missing or unreadable CloudWatch metrics are treated as unknown use, not idle. Idle, unused, oversized and TERMINATE findings need datapoints that show low use.
 - EKS utilization findings need Container Insights metrics. SageMaker, Route 53, RDS, ECS/Fargate, API Gateway, EBS, Lambda and CloudWatch Logs findings use the metric and platform details documented in `docs/CONFIGURATION.md`.

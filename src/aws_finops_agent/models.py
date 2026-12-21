@@ -192,6 +192,8 @@ class ServiceAnalysisResult(Model):
     metrics: ServiceMetrics
     analysis_time: float  # milliseconds
     error: str | None = None
+    # Per-resource AWS failures skipped while the rest of the analyzer continued.
+    warnings: list[str] = []
     # Region the analyzer ran in; None for global analyzers.
     region: str | None = None
     # Cost Explorer service names this run covers (siblings sharing one analyzer included);

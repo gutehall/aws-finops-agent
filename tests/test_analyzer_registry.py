@@ -9,7 +9,7 @@ from botocore.exceptions import ClientError
 
 from aws_finops_agent.aws.context import ScanContext
 from aws_finops_agent.aws.scan_scope import current_scan_context
-from aws_finops_agent.cli import warnings_from
+from aws_finops_agent.scan import warnings_from
 from aws_finops_agent.models import (
     ActiveService,
     RightSizingRecommendation,

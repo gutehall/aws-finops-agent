@@ -167,47 +167,31 @@ def _get_support_cost_data() -> SupportCostData:
     return SupportCostData(detected_plan, monthly_support_cost, total_aws_bill, label)
 
 
-def _get_support_utilization() -> SupportUtilization | None:
-    """Check Support API to assess plan utilization.
+def _get_support_utilization() -> SupportUtilization:
+    """Check Support API to assess plan utilization. AWS errors raise."""
 
-    Returns None when the cases cannot be read (Basic plan, no permission or an outage): the
-    usage is then unknown, not zero.
-    """
-
-    severity_level_count: int | None = None
-    try:
-        severity = support_client.describe_severity_levels(language="en")
-        severity_level_count = len(severity.get("severityLevels") or [])
-    except Exception as error:
-        logger.warning("Support severity levels lookup failed: %r", error)
-    trusted_advisor_check_count: int | None = None
-    try:
-        checks = support_client.describe_trusted_advisor_checks(language="en")
-        trusted_advisor_check_count = len(checks.get("checks") or [])
-    except Exception as error:
-        logger.warning("Support Trusted Advisor checks lookup failed: %r", error)
+    severity = support_client.describe_severity_levels(language="en")
+    severity_level_count = len(severity.get("severityLevels") or [])
+    checks = support_client.describe_trusted_advisor_checks(language="en")
+    trusted_advisor_check_count = len(checks.get("checks") or [])
 
     # Fetch every case from the last 90 days
     ninety_days_ago = datetime.fromtimestamp(
         time.time() - 90 * 24 * 60 * 60, tz=timezone.utc
     ).strftime("%Y-%m-%dT%H:%M:%SZ")
     cases: list[dict[str, Any]] = []
-    try:
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {
-                "includeResolvedCases": True, "afterTime": ninety_days_ago, "maxResults": 100,
-            }
-            if next_token:
-                params["nextToken"] = next_token
-            response = support_client.describe_cases(**params)
-            cases.extend(response.get("cases") or [])
-            next_token = response.get("nextToken")
-            if not next_token:
-                break
-    except Exception as error:
-        logger.warning("Could not retrieve support cases %s", {"error": error})
-        return None
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {
+            "includeResolvedCases": True, "afterTime": ninety_days_ago, "maxResults": 100,
+        }
+        if next_token:
+            params["nextToken"] = next_token
+        response = support_client.describe_cases(**params)
+        cases.extend(response.get("cases") or [])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
 
     high_severity_codes = {"urgent", "critical"}
     high_severity_cases = len(
@@ -246,7 +230,6 @@ def _is_plan_well_utilized(utilization: SupportUtilization, plan: SupportPlan) -
 def analyze_support() -> list[OptimizationRecommendation]:
     logger.info("Starting Support plan analysis")
     cost_data = _get_support_cost_data()
-    utilization = _get_support_utilization()
 
     plan = cost_data.plan
     if plan in ("UNKNOWN", "BASIC"):
@@ -260,12 +243,9 @@ def analyze_support() -> list[OptimizationRecommendation]:
         )
         return []
 
+    utilization = _get_support_utilization()
     recommendations: list[OptimizationRecommendation] = []
 
-    if utilization is None:
-        # Paid plans always have Support API access: None is a permission error or outage.
-        logger.info("Support usage unknown — no downgrade recommendation")
-        return []
     if _is_plan_well_utilized(utilization, plan):
         logger.info("Support plan appears well-utilized — no downgrade recommendation")
         return []

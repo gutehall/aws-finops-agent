@@ -9,6 +9,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.services.data_transfer_optimization_service import (
@@ -40,46 +41,13 @@ def _analyze_vpc_peering_inefficiencies() -> list[OptimizationRecommendation]:
         conn_id = conn.get("VpcPeeringConnectionId")
         if not conn_id:
             continue
+        try:
+            status = (conn.get("Status") or {}).get("Code") or "unknown"
+            requester_vpc_id = (conn.get("RequesterVpcInfo") or {}).get("VpcId")
+            accepter_vpc_id = (conn.get("AccepterVpcInfo") or {}).get("VpcId")
 
-        status = (conn.get("Status") or {}).get("Code") or "unknown"
-        requester_vpc_id = (conn.get("RequesterVpcInfo") or {}).get("VpcId")
-        accepter_vpc_id = (conn.get("AccepterVpcInfo") or {}).get("VpcId")
-
-        # Stale: pending-acceptance indicates unaccepted request
-        if status == "pending-acceptance":
-            recommendations.append(
-                OptimizationRecommendation(
-                    resource_id=conn_id,
-                    resource_type="VPC_PEERING",
-                    current_configuration={
-                        "status": status,
-                        "requesterVpc": requester_vpc_id,
-                        "accepterVpc": accepter_vpc_id,
-                    },
-                    recommended_configuration={},
-                    estimated_monthly_savings=0,
-                    confidence="MEDIUM",
-                    action_type="TERMINATE",
-                    reasoning=(
-                        "VPC peering connection is pending acceptance. Consider accepting "
-                        "or rejecting the request to clean up."
-                    ),
-                    auto_executable=False,
-                    tags={},
-                )
-            )
-            continue
-
-        # Orphaned: active but no route tables reference it
-        if status == "active":
-            if not requester_vpc_id or not accepter_vpc_id:
-                continue
-            # Route tables are visible only for VPCs of this account in this region.
-            if not _both_sides_visible(conn):
-                continue
-            requester_has_routes = _vpc_has_peering_routes(requester_vpc_id, conn_id)
-            accepter_has_routes = _vpc_has_peering_routes(accepter_vpc_id, conn_id)
-            if not requester_has_routes and not accepter_has_routes:
+            # Stale: pending-acceptance indicates unaccepted request
+            if status == "pending-acceptance":
                 recommendations.append(
                     OptimizationRecommendation(
                         resource_id=conn_id,
@@ -91,16 +59,51 @@ def _analyze_vpc_peering_inefficiencies() -> list[OptimizationRecommendation]:
                         },
                         recommended_configuration={},
                         estimated_monthly_savings=0,
-                        confidence="HIGH",
+                        confidence="MEDIUM",
                         action_type="TERMINATE",
                         reasoning=(
-                            "VPC peering connection has no route table entries in either "
-                            "VPC. It appears orphaned and can likely be deleted."
+                            "VPC peering connection is pending acceptance. Consider accepting "
+                            "or rejecting the request to clean up."
                         ),
                         auto_executable=False,
                         tags={},
                     )
                 )
+                continue
+
+            # Orphaned: active but no route tables reference it
+            if status == "active":
+                if not requester_vpc_id or not accepter_vpc_id:
+                    continue
+                # Route tables are visible only for VPCs of this account in this region.
+                if not _both_sides_visible(conn):
+                    continue
+                requester_has_routes = _vpc_has_peering_routes(requester_vpc_id, conn_id)
+                accepter_has_routes = _vpc_has_peering_routes(accepter_vpc_id, conn_id)
+                if not requester_has_routes and not accepter_has_routes:
+                    recommendations.append(
+                        OptimizationRecommendation(
+                            resource_id=conn_id,
+                            resource_type="VPC_PEERING",
+                            current_configuration={
+                                "status": status,
+                                "requesterVpc": requester_vpc_id,
+                                "accepterVpc": accepter_vpc_id,
+                            },
+                            recommended_configuration={},
+                            estimated_monthly_savings=0,
+                            confidence="HIGH",
+                            action_type="TERMINATE",
+                            reasoning=(
+                                "VPC peering connection has no route table entries in either "
+                                "VPC. It appears orphaned and can likely be deleted."
+                            ),
+                            auto_executable=False,
+                            tags={},
+                        )
+                    )
+        except Exception as error:
+            skip_failed_resource("VPC", conn_id, error)
     return recommendations
 
 
@@ -196,8 +199,7 @@ def _analyze_vpc_data_transfer_costs() -> list[OptimizationRecommendation]:
                 )
             )
     except Exception:
-        # Best effort: ignore this failure.
-        pass
+        raise
     return recommendations
 
 
@@ -236,4 +238,4 @@ def _check_has_multi_az_vpcs() -> bool:
                 break
         return False
     except Exception:
-        return False
+        raise

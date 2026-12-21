@@ -20,6 +20,7 @@ from aws_finops_agent.models import (
     ServiceMetrics,
     WasteDetectionResult,
 )
+from aws_finops_agent.scan import warnings_from
 from aws_finops_agent.services.aws_pricing_service import clear_price_cache
 
 pytestmark = pytest.mark.usefixtures("aws_env")
@@ -270,6 +271,31 @@ class TestJoinIdentity:
             [joined] = join_identity(ctx, [result("Lambda", [waste("fn")], "eu-west-1")])
         assert [(w.resource_id, w.tags) for w in joined.waste_detected] == [("fn", None)]
         assert "GetResources failed in eu-west-1" in caplog.text
+        assert warnings_from([joined]) == [
+            "tag:GetResources failed in eu-west-1; exclusion tags may not be applied"
+        ]
+
+    def test_denied_get_resources_warns_once_per_region_not_once_per_finding(self):
+        ctx = ScanContext(region="eu-west-1")
+        west = ctx.global_client("resourcegroupstaggingapi", "eu-west-1")
+        north = ctx.global_client("resourcegroupstaggingapi", "eu-north-1")
+        with Stubber(west) as west_stub, Stubber(north) as north_stub:
+            west_stub.add_client_error("get_resources", "AccessDeniedException")
+            west_stub.add_client_error("get_resources", "AccessDeniedException")
+            north_stub.add_client_error("get_resources", "AccessDeniedException")
+            joined = join_identity(
+                ctx,
+                [
+                    result("Lambda", [waste("fn-1"), waste("fn-2")], "eu-west-1"),
+                    result("ElastiCache", [waste("c1")], "eu-west-1"),
+                    result("Lambda", [waste("fn-3")], "eu-north-1"),
+                ],
+            )
+        warnings = warnings_from(joined)
+        assert warnings == [
+            "tag:GetResources failed in eu-west-1; exclusion tags may not be applied",
+            "tag:GetResources failed in eu-north-1; exclusion tags may not be applied",
+        ]
 
 
 class TestIdentityIndexRegressions:

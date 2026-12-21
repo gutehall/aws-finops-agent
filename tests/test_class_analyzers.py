@@ -16,6 +16,7 @@ from aws_finops_agent.analyzers.s3_analyzer import S3Analyzer
 from aws_finops_agent.analyzers.sagemaker_analyzer import SageMakerAnalyzer
 from aws_finops_agent.aws.context import ScanContext
 from aws_finops_agent.aws.scan_scope import scan_scope
+from aws_finops_agent.scan import warnings_from
 from aws_finops_agent.services.analyzer_registry import BUILT_IN_ANALYZERS, assemble_findings
 from aws_finops_agent.services.aws_pricing_service import clear_price_cache, legacy_price
 
@@ -323,6 +324,26 @@ def test_s3_denied_lifecycle_is_not_a_missing_lifecycle(ctx, stubs):
 
     # A 500 GB bucket "without lifecycle policy" would get Intelligent-Tiering advice.
     assert result.recommendations == []
+    assert result.analyzed is True
+    assert result.warnings
+    assert warnings_from([result])
+
+
+def test_denied_helper_does_not_report_analyzed_true_without_a_warning(ctx, stubs):
+    """A swallowed AWS error must not look like a clean analyzed=True scan."""
+    cw = ctx.regional_client("cloudwatch")
+    _s3_single_bucket(ctx, stubs, lifecycle="AccessDenied")
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": 500 * 1024**3}]})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": 1000.0}]})
+    no_datapoints(stubs, cw, 3)
+
+    with scan_scope(ctx):
+        result = S3Analyzer().analyze()
+
+    assert result.analyzed is True
+    assert result.recommendations == []
+    assert result.warnings, "per-resource AWS error was swallowed without a warning"
+    assert any("skipped" in warning for warning in warnings_from([result]))
 
 
 def test_s3_legacy_eu_location_is_eu_west_1(ctx, stubs):
@@ -484,6 +505,23 @@ def test_cloudfront_reports_a_disabled_distribution(ctx, stubs):
     ]
 
 
+def test_cloudfront_denied_tags_are_not_a_clean_scan(ctx, stubs):
+    cf = ctx.global_client("cloudfront")
+    stubs.ok(cf, "list_distributions", {"DistributionList": {"Items": [{"Id": "D1"}]}})
+    stubs.ok(cf, "get_distribution", {"Distribution": {
+        "Id": "D1", "ARN": "arn:aws:cloudfront::1:distribution/D1",
+        "DistributionConfig": {"Enabled": False},
+    }})
+    stubs.error(cf, "list_tags_for_resource")
+
+    with scan_scope(ctx):
+        result = CloudFrontAnalyzer().analyze()
+
+    assert result.waste_detected == []
+    assert result.analyzed is True
+    assert result.warnings
+
+
 def _nat_vpc(stubs, ec2, nats=(("nat-1", "subnet-1", "eu-west-1a"),), endpoints=()):
     stubs.ok(ec2, "describe_vpcs", {"Vpcs": [{"VpcId": "vpc-1"}]})
     stubs.ok(ec2, "describe_nat_gateways", {"NatGateways": [
@@ -620,6 +658,8 @@ def test_cloudfront_denied_metrics_are_not_low_usage(ctx, stubs):
         result = CloudFrontAnalyzer().analyze()
 
     assert result.waste_detected == []
+    assert result.analyzed is True
+    assert result.warnings
 
 
 def test_opensearch_reports_an_idle_domain_at_the_embedded_family_price(ctx, stubs, monkeypatch):
@@ -814,6 +854,8 @@ def test_sagemaker_endpoint_without_datapoints_is_not_idle(ctx, stubs):
 
     assert result.waste_detected == []
     assert result.recommendations == []
+    assert result.analyzed is True
+    assert result.warnings
 
 
 def test_sagemaker_endpoint_describe_failure_assumes_no_instance(ctx, stubs):
@@ -825,6 +867,8 @@ def test_sagemaker_endpoint_describe_failure_assumes_no_instance(ctx, stubs):
         result = SageMakerAnalyzer().analyze()
 
     assert (result.waste_detected, result.recommendations, result.total_monthly_cost) == ([], [], 0)
+    assert result.analyzed is True
+    assert result.warnings
 
 
 def test_sagemaker_training_jobs_get_no_zero_dollar_advice(ctx, stubs):
@@ -899,6 +943,9 @@ def test_sagemaker_no_auto_scaling_advice_when_scaled_or_unknown(ctx, stubs, sca
 
     aas.assert_no_pending_responses()
     assert result.recommendations == []
+    if not scaled:
+        assert result.analyzed is True
+        assert result.warnings
 
 
 def _ecs_fargate_service(ctx, stubs, cpu_mem, autoscaling_ok=True, running=4):
@@ -948,12 +995,16 @@ def test_ecs_service_without_metrics_is_not_underutilized(ctx, stubs):
 
 def test_ecs_no_auto_scaling_advice_when_the_lookup_fails(ctx, stubs):
     _ecs_fargate_service(ctx, stubs, [[], []], autoscaling_ok=False)
-    assert _run_ecs(ctx).recommendations == []
+    result = _run_ecs(ctx)
+    assert result.recommendations == []
+    assert result.analyzed is True
+    assert result.warnings
+    assert any("skipped" in warning for warning in warnings_from([result]))
 
 
 def test_ecs_underused_fargate_service_offers_count_and_size_alternatives(ctx, stubs):
     low = [{"Average": 5.0, "Maximum": 10.0}]
-    _ecs_fargate_service(ctx, stubs, [low, low], autoscaling_ok=False)
+    _ecs_fargate_service(ctx, stubs, [low, low])
     result = _run_ecs(ctx)
 
     # No full-cost "oversized" waste on top of the advice; no $50 per container instance.

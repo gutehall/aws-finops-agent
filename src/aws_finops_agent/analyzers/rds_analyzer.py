@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity, tag_map
@@ -155,8 +156,8 @@ def analyze_rds_instances() -> list[OptimizationRecommendation]:
             recommendation = _analyze_rds_instance(instance)
             if recommendation:
                 recommendations.append(recommendation)
-        except Exception:
-            logger.exception("Error analyzing RDS instance %s", instance.get("DBInstanceIdentifier"))
+        except Exception as error:
+            skip_failed_resource("RDS", instance.get("DBInstanceIdentifier"), error)
     return recommendations
 
 

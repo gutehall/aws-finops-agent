@@ -15,6 +15,7 @@ import logging
 import math
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import to_fixed
@@ -138,6 +139,6 @@ def _get_all_fargate_tasks() -> list[dict[str, Any]]:
                     cluster=cluster_arn, tasks=batch, include=["TAGS"]
                 )
                 tasks.extend(described.get("tasks") or [])
-        except Exception:
-            logger.exception("Error getting tasks from cluster %s", cluster_arn)
+        except Exception as error:
+            skip_failed_resource("Fargate", cluster_arn, error)
     return tasks

@@ -9,6 +9,7 @@ import logging
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.identity import is_excluded, record_identity
 from aws_finops_agent.models import OptimizationRecommendation
@@ -29,11 +30,17 @@ ELB_PRICING: dict[str, float] = {
 
 
 def analyze_load_balancers() -> list[OptimizationRecommendation]:
-    # AWS errors (target groups, target health) raise: the registry reports a failed result.
+    # Listing raises. A failed call on one balancer skips that balancer and keeps the rest.
     recommendations: list[OptimizationRecommendation] = []
     for lb in _get_all_load_balancers():
-        if lb.get("LoadBalancerArn"):
+        if not lb.get("LoadBalancerArn"):
+            continue
+        try:
             recommendations.extend(_analyze_load_balancer(lb))
+        except Exception as error:
+            skip_failed_resource(
+                "ELB", lb.get("LoadBalancerName") or lb.get("LoadBalancerArn"), error
+            )
     return recommendations
 
 
@@ -229,8 +236,7 @@ def _get_elb_metric(
         )
         return list(response.get("Datapoints") or [])
     except Exception:
-        logger.warning("Error getting ELB metrics for %s", lb_dimension)
-        return []
+        raise
 
 
 def _calculate_average(datapoints: list[dict[str, Any]]) -> float:

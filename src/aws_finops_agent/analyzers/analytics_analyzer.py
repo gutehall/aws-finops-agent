@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.services.aws_pricing_service import combined_source, get_pricing_service
@@ -66,8 +67,8 @@ def _analyze_emr_clusters() -> list[OptimizationRecommendation]:
             rec = _analyze_emr_cluster(cluster)
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing EMR cluster %s", cluster.get("Id"))
+        except Exception as error:
+            skip_failed_resource("Analytics", cluster.get("Id"), error)
     return recommendations
 
 
@@ -87,8 +88,8 @@ def _analyze_kinesis_streams() -> list[OptimizationRecommendation]:
             rec = _analyze_kinesis_stream(stream, metrics)
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing Kinesis stream %s", name)
+        except Exception as error:
+            skip_failed_resource("Analytics", name, error)
     return recommendations
 
 
@@ -126,22 +127,18 @@ def _get_all_emr_clusters() -> list[dict[str, Any]]:
 
 def _emr_idle_hours(cluster_id: str) -> int | None:
     """Hours in the last 7 days in which the cluster was idle throughout (IsIdle minimum 1),
-    or None when any hour was busy, there are no datapoints, or the query failed.
+    or None when any hour was busy or there are no datapoints. A failed query raises.
     """
     end_time = datetime.now(timezone.utc)
-    try:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/ElasticMapReduce",
-            MetricName="IsIdle",
-            Dimensions=[{"Name": "JobFlowId", "Value": cluster_id}],
-            StartTime=end_time - timedelta(days=7),
-            EndTime=end_time,
-            Period=3600,
-            Statistics=["Minimum"],
-        )
-    except Exception as error:
-        logger.warning("Could not fetch EMR IsIdle for %s: %r", cluster_id, error)
-        return None
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="AWS/ElasticMapReduce",
+        MetricName="IsIdle",
+        Dimensions=[{"Name": "JobFlowId", "Value": cluster_id}],
+        StartTime=end_time - timedelta(days=7),
+        EndTime=end_time,
+        Period=3600,
+        Statistics=["Minimum"],
+    )
     points = response.get("Datapoints") or []
     if not points or any((dp.get("Minimum") or 0) < 1 for dp in points):
         return None
@@ -156,27 +153,27 @@ def _emr_on_demand_cost(cluster_id: str) -> tuple[float, int, Any] | None:
     quotes = []
     count = 0
     marker: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"ClusterId": cluster_id, "InstanceStates": ["RUNNING"]}
-            if marker:
-                params["Marker"] = marker
-            response = emr_client.list_instances(**params)
-            for instance in response.get("Instances") or []:
-                count += 1
-                if instance.get("Market") == "SPOT" or not instance.get("InstanceType"):
-                    continue  # spot is not priced at on-demand rates
+    while True:
+        params: dict[str, Any] = {"ClusterId": cluster_id, "InstanceStates": ["RUNNING"]}
+        if marker:
+            params["Marker"] = marker
+        response = emr_client.list_instances(**params)
+        for instance in response.get("Instances") or []:
+            count += 1
+            if instance.get("Market") == "SPOT" or not instance.get("InstanceType"):
+                continue  # spot is not priced at on-demand rates
+            try:
                 quotes.append(
                     get_pricing_service().quote_on_demand_price(
                         "AmazonEC2", instance["InstanceType"], region
                     )
                 )
-            marker = response.get("Marker")
-            if not marker:
-                break
-    except Exception as error:
-        logger.warning("Could not price EMR cluster %s: %r", cluster_id, error)
-        return None
+            except Exception as error:
+                logger.warning("Could not price EMR cluster %s: %r", cluster_id, error)
+                return None
+        marker = response.get("Marker")
+        if not marker:
+            break
     if not quotes:
         return None
     return sum(q.price for q in quotes), count, combined_source(*quotes)
@@ -254,8 +251,8 @@ def _get_all_kinesis_streams() -> list[dict[str, Any]]:
                 if description is not None:
                     description["Shards"] = all_shards
                     streams.append(description)
-            except Exception:
-                logger.warning("Could not describe Kinesis stream %s", stream_name)
+            except Exception as error:
+                skip_failed_resource("Analytics", stream_name, error)
         next_token = list_response.get("NextToken")
         if not next_token:
             break
@@ -263,7 +260,7 @@ def _get_all_kinesis_streams() -> list[dict[str, Any]]:
 
 
 def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics | None:
-    """Stream-level traffic, or None when unknown (a failed query, or no datapoints)."""
+    """Stream-level traffic, or None when unknown (no datapoints). A failed query raises."""
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)  # 7 days
     measured = False
@@ -283,15 +280,11 @@ def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics | None:
         measured = measured or bool(points)
         return [float(dp.get("Sum") or 0) for dp in points], bool(points)
 
-    try:
-        incoming_records, incoming_records_measured = hourly("IncomingRecords")
-        # Stream-level read metrics (OutgoingRecords is a shard-level metric).
-        outgoing_records, outgoing_records_measured = hourly("GetRecords.Records")
-        incoming_bytes, _ = hourly("IncomingBytes")
-        outgoing_bytes, _ = hourly("GetRecords.Bytes")
-    except Exception as error:
-        logger.warning("Could not fetch Kinesis metrics for %s: %r", stream_name, error)
-        return None
+    incoming_records, incoming_records_measured = hourly("IncomingRecords")
+    # Stream-level read metrics (OutgoingRecords is a shard-level metric).
+    outgoing_records, outgoing_records_measured = hourly("GetRecords.Records")
+    incoming_bytes, _ = hourly("IncomingBytes")
+    outgoing_bytes, _ = hourly("GetRecords.Bytes")
     if not measured:
         return None
     return KinesisMetrics(

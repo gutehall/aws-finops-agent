@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 from typing import TypedDict
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import to_fixed
@@ -132,44 +133,45 @@ def analyze_bedrock() -> list[OptimizationRecommendation]:
         return []
 
     for model_id in active_models:
-        metrics = _get_per_model_metrics(model_id)
-        pricing = _model_price(model_id)
+        try:
+            metrics = _get_per_model_metrics(model_id)
+            pricing = _model_price(model_id)
 
-        monthly_cost = (
-            ((metrics.input_tokens / 1000) * pricing["inputPer1K"])
-            + ((metrics.output_tokens / 1000) * pricing["outputPer1K"])
-            if pricing
-            else _estimate_cost_fallback(metrics.input_tokens, metrics.output_tokens)
-        )
+            monthly_cost = (
+                ((metrics.input_tokens / 1000) * pricing["inputPer1K"])
+                + ((metrics.output_tokens / 1000) * pricing["outputPer1K"])
+                if pricing
+                else _estimate_cost_fallback(metrics.input_tokens, metrics.output_tokens)
+            )
 
-        if monthly_cost < 1:
-            continue  # skip negligible
+            if monthly_cost < 1:
+                continue  # skip negligible
 
-        # 1. Model efficiency
-        efficiency_rec = _make_model_efficiency_recommendation(
-            model_id, metrics, monthly_cost, pricing
-        )
-        if efficiency_rec:
-            recommendations.append(efficiency_rec)
+            # 1. Model efficiency
+            efficiency_rec = _make_model_efficiency_recommendation(
+                model_id, metrics, monthly_cost, pricing
+            )
+            if efficiency_rec:
+                recommendations.append(efficiency_rec)
 
-        # 2. Batch inference opportunity
-        batch_rec = _make_batch_inference_recommendation(
-            model_id, metrics, monthly_cost, batch_jobs_exist
-        )
-        if batch_rec:
-            recommendations.append(batch_rec)
+            # 2. Batch inference opportunity
+            batch_rec = _make_batch_inference_recommendation(
+                model_id, metrics, monthly_cost, batch_jobs_exist
+            )
+            if batch_rec:
+                recommendations.append(batch_rec)
 
-        # 3. Prompt caching
-        cache_rec = _make_prompt_caching_recommendation(model_id, metrics, monthly_cost, pricing)
-        if cache_rec:
-            recommendations.append(cache_rec)
+            # 3. Prompt caching
+            cache_rec = _make_prompt_caching_recommendation(
+                model_id, metrics, monthly_cost, pricing
+            )
+            if cache_rec:
+                recommendations.append(cache_rec)
+        except Exception as error:
+            skip_failed_resource("Bedrock", model_id, error)
 
     # 4. Cross-region inference
-    cross_region_rec = (
-        _make_cross_region_recommendation(active_models, inference_profiles)
-        if inference_profiles is not None
-        else None
-    )
+    cross_region_rec = _make_cross_region_recommendation(active_models, inference_profiles)
     if cross_region_rec:
         recommendations.append(cross_region_rec)
 
@@ -210,19 +212,16 @@ def _get_per_model_metrics(model_id: str) -> PerModelMetrics:
     dimensions = [{"Name": "ModelId", "Value": model_id}]
 
     def fetch(metric_name: str, stat: str) -> list[dict[str, Any]]:
-        try:
-            response = cw_client.get_metric_statistics(
-                Namespace="AWS/Bedrock",
-                MetricName=metric_name,
-                Dimensions=dimensions,
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=86400,
-                Statistics=[stat],
-            )
-            return list(response.get("Datapoints") or [])
-        except Exception:
-            return []
+        response = cw_client.get_metric_statistics(
+            Namespace="AWS/Bedrock",
+            MetricName=metric_name,
+            Dimensions=dimensions,
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=86400,
+            Statistics=[stat],
+        )
+        return list(response.get("Datapoints") or [])
 
     def total(metric_name: str) -> float:
         return sum(float(dp.get("Sum") or 0) for dp in fetch(metric_name, "Sum"))
@@ -245,39 +244,31 @@ def _get_per_model_metrics(model_id: str) -> PerModelMetrics:
 # ─── Batch jobs detection ────────────────────────────────────────────────────
 
 
-def _has_batch_jobs() -> bool | None:
-    """Whether any batch job exists; None when the lookup failed (unknown)."""
-    try:
-        resp = bedrock_client.list_model_invocation_jobs(maxResults=1)
-        return len(resp.get("invocationJobSummaries") or []) > 0
-    except Exception as error:
-        logger.warning("Bedrock batch job lookup failed: %r", error)
-        return None
+def _has_batch_jobs() -> bool:
+    """Whether any batch job exists. A failed lookup raises."""
+    resp = bedrock_client.list_model_invocation_jobs(maxResults=1)
+    return len(resp.get("invocationJobSummaries") or []) > 0
 
 
 # ─── Inference profiles ───────────────────────────────────────────────────────
 
 
-def _get_inference_profiles() -> list[str] | None:
-    """Every inference profile id; None when the listing failed (unknown)."""
+def _get_inference_profiles() -> list[str]:
+    """Every inference profile id. A failed listing raises."""
     ids: list[str] = []
-    try:
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {"maxResults": 50}
-            if next_token:
-                params["nextToken"] = next_token
-            resp = bedrock_client.list_inference_profiles(**params)
-            ids.extend(
-                p.get("inferenceProfileId") or ""
-                for p in resp.get("inferenceProfileSummaries") or []
-            )
-            next_token = resp.get("nextToken")
-            if not next_token:
-                break
-    except Exception as error:
-        logger.warning("Bedrock inference profile listing failed: %r", error)
-        return None
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"maxResults": 50}
+        if next_token:
+            params["nextToken"] = next_token
+        resp = bedrock_client.list_inference_profiles(**params)
+        ids.extend(
+            p.get("inferenceProfileId") or ""
+            for p in resp.get("inferenceProfileSummaries") or []
+        )
+        next_token = resp.get("nextToken")
+        if not next_token:
+            break
     return [i for i in ids if i]
 
 

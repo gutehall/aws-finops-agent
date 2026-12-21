@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -41,23 +42,19 @@ def _get_all_servers() -> list[dict[str, Any]]:
     return servers
 
 
-def _get_user_count(server_id: str) -> int | None:
-    """Service-managed users of the server; None when the listing fails."""
+def _get_user_count(server_id: str) -> int:
+    """Service-managed users of the server. A failed listing raises."""
     count = 0
     next_token: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"ServerId": server_id, "MaxResults": 100}
-            if next_token:
-                params["NextToken"] = next_token
-            response = client.list_users(**params)
-            count += len(response.get("Users") or [])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-    except Exception as error:
-        logger.warning("Transfer ListUsers failed for %s: %r", server_id, error)
-        return None
+    while True:
+        params: dict[str, Any] = {"ServerId": server_id, "MaxResults": 100}
+        if next_token:
+            params["NextToken"] = next_token
+        response = client.list_users(**params)
+        count += len(response.get("Users") or [])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
     return count
 
 
@@ -133,8 +130,8 @@ def analyze_transfer() -> list[OptimizationRecommendation]:
                 )
 
             recommendations.extend(recs)
-        except Exception:
-            logger.warning("Transfer DescribeServer failed %s", {"serverId": server_id})
+        except Exception as error:
+            skip_failed_resource("Transfer", server_id, error)
 
     logger.info("Transfer analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

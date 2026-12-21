@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_str
@@ -43,20 +44,17 @@ def _get_all_databases() -> list[str]:
 def _get_tables_for_db(database_name: str) -> list[str]:
     tables: list[str] = []
     next_token: str | None = None
-    try:
-        while True:
-            params = {"DatabaseName": database_name}
-            if next_token:
-                params["NextToken"] = next_token
-            response = client.list_tables(**params)
-            for table in response.get("Tables") or []:
-                if table.get("TableName"):
-                    tables.append(table["TableName"])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-    except Exception as error:
-        logger.warning("Timestream ListTables failed %s", {"databaseName": database_name, "error": error})
+    while True:
+        params = {"DatabaseName": database_name}
+        if next_token:
+            params["NextToken"] = next_token
+        response = client.list_tables(**params)
+        for table in response.get("Tables") or []:
+            if table.get("TableName"):
+                tables.append(table["TableName"])
+        next_token = response.get("NextToken")
+        if not next_token:
+            break
     return tables
 
 
@@ -134,10 +132,9 @@ def analyze_timestream() -> list[OptimizationRecommendation]:
                             )
                         )
                 except Exception as error:
-                    # No table details: no finding for this table.
-                    logger.warning("Timestream DescribeTable %s failed: %r", table_name, error)
-        except Exception:
-            logger.warning("Timestream DescribeDatabase failed %s", {"databaseName": db_name})
+                    skip_failed_resource("Timestream", table_name, error)
+        except Exception as error:
+            skip_failed_resource("Timestream", db_name, error)
 
     logger.info("Timestream analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

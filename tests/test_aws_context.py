@@ -1,9 +1,11 @@
+import inspect
 import io
 import threading
 from unittest import mock
 
 import boto3
 import pytest
+from botocore.credentials import AssumeRoleProvider
 
 from aws_finops_agent.aws import context
 from aws_finops_agent.aws.context import ScanContext, default_regions, prompt_for_mfa_code
@@ -49,6 +51,26 @@ class TestCredentials:
         monkeypatch.setenv("AWS_ACCESS_KEY_ID", "env-key")
         monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "s")
         assert access_key(ScanContext(region="eu-west-1").ec2()) == "env-key"
+
+    def test_botocore_assume_role_provider_still_has_prompter(self, aws_env):
+        """Fail before ScanContext assigns, so a renamed botocore hook cannot hide."""
+        aws_env(
+            config_body=(
+                "[profile mfa]\nrole_arn = arn:aws:iam::123456789012:role/r\n"
+                "source_profile = default\nmfa_serial = arn:aws:iam::123456789012:mfa/me\n"
+            )
+        )
+        source = inspect.getsource(AssumeRoleProvider.__init__)
+        assert "self._prompter" in source, (
+            "botocore AssumeRoleProvider.__init__ no longer sets _prompter"
+        )
+        session = boto3.Session(profile_name="mfa")
+        resolver = session._session.get_component("credential_provider")
+        provider = resolver.get_provider("assume-role")
+        assert provider is not None
+        assert "_prompter" in vars(provider), (
+            "botocore assume-role provider instance has no _prompter before ScanContext assigns it"
+        )
 
     def test_assume_role_keeps_the_interactive_mfa_prompt(self, aws_env):
         aws_env(

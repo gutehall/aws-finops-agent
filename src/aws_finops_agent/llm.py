@@ -19,6 +19,7 @@ import requests
 from requests.adapters import HTTPAdapter
 
 from aws_finops_agent.models import LLMStatus
+from aws_finops_agent.utils.js_number import js_number, js_or_undefined
 
 logger = logging.getLogger(__name__)
 
@@ -87,16 +88,11 @@ class LLMResultLike(Protocol):
     def reason(self) -> str | None: ...
 
 
-def _js(value: str | None) -> str:
-    """A possibly missing string as a JavaScript template literal prints it."""
-    return "undefined" if value is None else value
-
-
 def result_line(result: LLMResultLike) -> str:
     """The one status line the terminal summary and the report print."""
     if result.status == "ok":
-        return f"LLM: {_js(result.provider)}/{_js(result.model)} responded"
-    return f"LLM: {result.status} ({_js(result.reason)})"
+        return f"LLM: {js_or_undefined(result.provider)}/{js_or_undefined(result.model)} responded"
+    return f"LLM: {result.status} ({js_or_undefined(result.reason)})"
 
 
 def aggregate_results(results: Sequence[LLMResult], allow_partial: bool = False) -> LLMResult:
@@ -114,24 +110,9 @@ def aggregate_results(results: Sequence[LLMResult], allow_partial: bool = False)
             status="partial",
             provider=ok[0].provider,
             model=ok[0].model,
-            reason=f"{len(ok)} of {len(results)} calls answered; {_js(failed[0].reason)}",
+            reason=f"{len(ok)} of {len(results)} calls answered; {js_or_undefined(failed[0].reason)}",
         )
     return replace(failed[0] if failed else results[0], text="")
-
-
-_JS_DECIMAL = re.compile(r"[+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
-_JS_RADIX = {"x": (16, "0-9a-fA-F"), "o": (8, "0-7"), "b": (2, "01")}
-
-
-def _js_number(text: str) -> float:
-    """Number(text) for a trimmed, non-empty string; NaN when it is not a number."""
-    if _JS_DECIMAL.fullmatch(text):
-        return float(text.replace("Infinity", "inf"))
-    if len(text) > 2 and text[0] == "0" and text[1].lower() in _JS_RADIX:
-        base, digits = _JS_RADIX[text[1].lower()]
-        if re.fullmatch(f"[{digits}]+", text[2:]):
-            return float(int(text[2:], base))
-    return math.nan
 
 
 def _env_of(env: Mapping[str, str] | None) -> Mapping[str, str]:
@@ -143,7 +124,7 @@ def llm_timeout_s(env: Mapping[str, str] | None = None) -> float:
     raw = _env_of(env).get("LLM_TIMEOUT_S", "").strip()
     if not raw:
         return DEFAULT_LLM_TIMEOUT_S
-    value = _js_number(raw)
+    value = js_number(raw, empty_as_zero=False)
     if math.isfinite(value) and value > 0:
         return value
     logger.warning(
@@ -182,7 +163,7 @@ def ollama_temperature(env: Mapping[str, str] | None = None) -> float:
     raw = _env_of(env).get("OLLAMA_TEMPERATURE", "").strip()
     if not raw:
         return 0.0
-    value = _js_number(raw)
+    value = js_number(raw, empty_as_zero=False)
     if math.isfinite(value) and 0 <= value <= 2:
         return value
     logger.warning(

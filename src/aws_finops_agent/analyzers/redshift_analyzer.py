@@ -10,6 +10,7 @@ import math
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
@@ -40,8 +41,8 @@ def analyze_redshift_clusters() -> list[OptimizationRecommendation]:
             continue
         try:
             recommendations.extend(_analyze_redshift_cluster(cluster))
-        except Exception:
-            logger.exception("Error analyzing Redshift cluster %s", cluster.get("ClusterIdentifier"))
+        except Exception as error:
+            skip_failed_resource("Redshift", cluster.get("ClusterIdentifier"), error)
     return recommendations
 
 
@@ -231,20 +232,16 @@ def _analyze_redshift_cluster(cluster: dict[str, Any]) -> list[OptimizationRecom
 def _get_redshift_metric(
     cluster_id: str, metric_name: str, start_time: datetime, end_time: datetime
 ) -> list[dict[str, Any]]:
-    try:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/Redshift",
-            MetricName=metric_name,
-            Dimensions=[{"Name": "ClusterIdentifier", "Value": cluster_id}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=3600,  # 1 hour
-            Statistics=["Average", "Sum"],
-        )
-        return list(response.get("Datapoints") or [])
-    except Exception as error:
-        logger.warning("Error getting Redshift metrics for %s: %s", cluster_id, error)
-        return []
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="AWS/Redshift",
+        MetricName=metric_name,
+        Dimensions=[{"Name": "ClusterIdentifier", "Value": cluster_id}],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=3600,  # 1 hour
+        Statistics=["Average", "Sum"],
+    )
+    return list(response.get("Datapoints") or [])
 
 
 def _calculate_average(datapoints: list[dict[str, Any]]) -> float:

@@ -15,6 +15,10 @@ from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
+from aws_finops_agent.analyzers.partial_failures import (
+    collect_partial_warnings,
+    skip_failed_resource,
+)
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.data.fallback_pricing import REGIONS
@@ -281,107 +285,110 @@ class EC2Analyzer:
         idle_count = 0
         oversized_count = 0
 
-        for instance in instances:
-            instance_id = instance.get("InstanceId")
-            instance_type = instance.get("InstanceType")
-            if not instance_id or not instance_type:
-                continue
-
-            instance_cost = self._quote_instance_price(
-                instance_type, _instance_region(instance), ec2_price_attributes(instance)
-            ).price
-            if _state(instance) == "running":
-                total_cost += instance_cost
-
-            # Get metrics for the configured window
-            metrics = self._get_instance_metrics(instance_id)
-            avg_cpu += metrics.avg_cpu
-
-            # Check for waste
-            waste = self._detect_instance_waste(instance, metrics)
-            if waste:
-                waste_detected.append(waste)
-                if waste.waste_type == "idle":
-                    idle_count += 1
-
-            # Spot instances have different pricing/lifecycle: skip on-demand recommendations
-            if self._is_spot_instance(instance):
-                continue
-
-            # Check for right-sizing using sophisticated algorithm
-            rec = self._get_right_sizing_recommendation(instance, metrics)
-            if rec:
-                recommendations.append(rec)
-                if rec.current_configuration != rec.recommended_configuration:
-                    oversized_count += 1
-
-            # Check for Graviton migration opportunity
-            graviton_rec = self._get_graviton_recommendation(instance)
-            if graviton_rec:
-                recommendations.append(graviton_rec)
-
-            # Check for Reserved Instance recommendations: skip if already covered by a
-            # Savings Plan
-            if _state(instance) == "running":
+        with collect_partial_warnings() as partial:
+            for instance in instances:
+                instance_id = instance.get("InstanceId")
+                instance_type = instance.get("InstanceType")
+                if not instance_id or not instance_type:
+                    continue
                 try:
-                    region = _instance_region(instance)
-                    sp_coverage = self._savings_plans_service.get_coverage_for_instance(
-                        instance_type, region
-                    )
-                    if sp_coverage is None:
-                        # Unknown Savings Plans: an RI could double an existing commitment.
-                        logger.warning(
-                            "[EC2Analyzer] Skipping RI rec for %s: Savings Plan data unavailable",
-                            instance_id,
-                        )
-                    elif sp_coverage.plans:
-                        # How much of the instance the plan covers is unknown (no utilization
-                        # data), so an RI could double the commitment.
-                        logger.info(
-                            "[EC2Analyzer] Skipping RI rec for %s: a Savings Plan may cover it "
-                            "(%s)",
-                            instance_id, sp_coverage.covered_by,
-                        )
-                    else:
-                        ri_rec = get_ri_recommendations(instance_id, instance_type, region, instance)
-                        if ri_rec:
-                            recommendations.append(
-                                RightSizingRecommendation(
-                                    resource_id=instance_id,
-                                    resource_type="EC2 Instance",
-                                    current_configuration=f"On-Demand: {instance_type}",
-                                    recommended_configuration=(
-                                        f"{ri_rec.recommended_ri_type} RI "
-                                        f"({ri_rec.recommended_term}, "
-                                        f"{ri_rec.recommended_payment_option})"
-                                    ),
-                                    estimated_monthly_savings=ri_rec.estimated_monthly_savings,
-                                    price_source=ri_rec.price_source,
-                                    commitment=True,
-                                    confidence=cast(Confidence, ri_rec.confidence.lower()),
-                                    reasoning=ri_rec.reasoning,
-                                    metrics={"avgCpu": metrics.avg_cpu, "maxCpu": metrics.max_cpu},
-                                )
-                            )
-                except Exception as error:
-                    logger.warning(
-                        "Error getting RI recommendation for %s: %r", instance_id, error
-                    )
 
-        return ServiceAnalysisResult(
-            service_name=self.service_name,
-            analyzed=True,
-            resource_count=len(instances),
-            total_monthly_cost=total_cost,
-            recommendations=recommendations,
-            waste_detected=waste_detected,
-            metrics=ServiceMetrics(
-                avg_cpu_utilization=avg_cpu / len(instances) if instances else 0,
-                idle_resources=idle_count,
-                oversized_resources=oversized_count,
-            ),
-            analysis_time=(time.monotonic() - start) * 1000,
-        )
+                    instance_cost = self._quote_instance_price(
+                        instance_type, _instance_region(instance), ec2_price_attributes(instance)
+                    ).price
+                    if _state(instance) == "running":
+                        total_cost += instance_cost
+
+                    # Get metrics for the configured window
+                    metrics = self._get_instance_metrics(instance_id)
+                    avg_cpu += metrics.avg_cpu
+
+                    # Check for waste
+                    waste = self._detect_instance_waste(instance, metrics)
+                    if waste:
+                        waste_detected.append(waste)
+                        if waste.waste_type == "idle":
+                            idle_count += 1
+
+                    # Spot instances have different pricing/lifecycle: skip on-demand recommendations
+                    if self._is_spot_instance(instance):
+                        continue
+
+                    # Check for right-sizing using sophisticated algorithm
+                    rec = self._get_right_sizing_recommendation(instance, metrics)
+                    if rec:
+                        recommendations.append(rec)
+                        if rec.current_configuration != rec.recommended_configuration:
+                            oversized_count += 1
+
+                    # Check for Graviton migration opportunity
+                    graviton_rec = self._get_graviton_recommendation(instance)
+                    if graviton_rec:
+                        recommendations.append(graviton_rec)
+
+                    # Check for Reserved Instance recommendations: skip if already covered by a
+                    # Savings Plan
+                    if _state(instance) == "running":
+                        try:
+                            region = _instance_region(instance)
+                            sp_coverage = self._savings_plans_service.get_coverage_for_instance(
+                                instance_type, region
+                            )
+                            if sp_coverage is None:
+                                # Unknown Savings Plans: an RI could double an existing commitment.
+                                logger.warning(
+                                    "[EC2Analyzer] Skipping RI rec for %s: Savings Plan data unavailable",
+                                    instance_id,
+                                )
+                            elif sp_coverage.plans:
+                                # How much of the instance the plan covers is unknown (no utilization
+                                # data), so an RI could double the commitment.
+                                logger.info(
+                                    "[EC2Analyzer] Skipping RI rec for %s: a Savings Plan may cover it "
+                                    "(%s)",
+                                    instance_id, sp_coverage.covered_by,
+                                )
+                            else:
+                                ri_rec = get_ri_recommendations(instance_id, instance_type, region, instance)
+                                if ri_rec:
+                                    recommendations.append(
+                                        RightSizingRecommendation(
+                                            resource_id=instance_id,
+                                            resource_type="EC2 Instance",
+                                            current_configuration=f"On-Demand: {instance_type}",
+                                            recommended_configuration=(
+                                                f"{ri_rec.recommended_ri_type} RI "
+                                                f"({ri_rec.recommended_term}, "
+                                                f"{ri_rec.recommended_payment_option})"
+                                            ),
+                                            estimated_monthly_savings=ri_rec.estimated_monthly_savings,
+                                            price_source=ri_rec.price_source,
+                                            commitment=True,
+                                            confidence=cast(Confidence, ri_rec.confidence.lower()),
+                                            reasoning=ri_rec.reasoning,
+                                            metrics={"avgCpu": metrics.avg_cpu, "maxCpu": metrics.max_cpu},
+                                        )
+                                    )
+                        except Exception as error:
+                            skip_failed_resource("EC2", instance_id, error)
+
+                except Exception as error:
+                    skip_failed_resource("EC2", instance_id, error)
+            return ServiceAnalysisResult(
+                service_name=self.service_name,
+                analyzed=True,
+                resource_count=len(instances),
+                total_monthly_cost=total_cost,
+                recommendations=recommendations,
+                waste_detected=waste_detected,
+                metrics=ServiceMetrics(
+                    avg_cpu_utilization=avg_cpu / len(instances) if instances else 0,
+                    idle_resources=idle_count,
+                    oversized_resources=oversized_count,
+                ),
+                analysis_time=(time.monotonic() - start) * 1000,
+                warnings=list(partial),
+            )
 
     def detect_waste(self) -> list[WasteDetectionResult]:
         results: list[WasteDetectionResult] = []
@@ -553,50 +560,46 @@ class EC2Analyzer:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=window_days)
 
-        try:
-            cpu_response = cloudwatch_client.get_metric_statistics(
-                Namespace="AWS/EC2",
-                MetricName="CPUUtilization",
-                Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=3600,
-                Statistics=["Average", "Maximum", "Minimum"],
-            )
-            memory_response = cloudwatch_client.get_metric_statistics(
-                Namespace="CWAgent",
-                MetricName="mem_used_percent",
-                Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=3600,
-                Statistics=["Average", "Maximum", "Minimum"],
-            )
-            cpu = cpu_response.get("Datapoints") or []
-            memory = memory_response.get("Datapoints") or []
+        cpu_response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/EC2",
+            MetricName="CPUUtilization",
+            Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=3600,
+            Statistics=["Average", "Maximum", "Minimum"],
+        )
+        memory_response = cloudwatch_client.get_metric_statistics(
+            Namespace="CWAgent",
+            MetricName="mem_used_percent",
+            Dimensions=[{"Name": "InstanceId", "Value": instance_id}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=3600,
+            Statistics=["Average", "Maximum", "Minimum"],
+        )
+        cpu = cpu_response.get("Datapoints") or []
+        memory = memory_response.get("Datapoints") or []
 
-            def average(points: list[dict[str, Any]]) -> float:
-                return sum(dp.get("Average") or 0 for dp in points) / len(points) if points else 0
+        def average(points: list[dict[str, Any]]) -> float:
+            return sum(dp.get("Average") or 0 for dp in points) / len(points) if points else 0
 
-            def maximum(points: list[dict[str, Any]]) -> float:
-                return max(dp.get("Maximum") or 0 for dp in points) if points else 0
+        def maximum(points: list[dict[str, Any]]) -> float:
+            return max(dp.get("Maximum") or 0 for dp in points) if points else 0
 
-            def minimum(points: list[dict[str, Any]]) -> float:
-                return min(dp.get("Minimum") or 0 for dp in points) if points else 0
+        def minimum(points: list[dict[str, Any]]) -> float:
+            return min(dp.get("Minimum") or 0 for dp in points) if points else 0
 
-            return InstanceMetrics(
-                avg_cpu=average(cpu),
-                max_cpu=maximum(cpu),
-                min_cpu=minimum(cpu),
-                avg_memory=average(memory),
-                max_memory=maximum(memory),
-                min_memory=minimum(memory),
-                sample_count=len(cpu),
-                window_days=window_days,
-            )
-        except Exception as error:
-            logger.warning("Could not fetch metrics for %s: %r", instance_id, error)
-            return InstanceMetrics(window_days=window_days)
+        return InstanceMetrics(
+            avg_cpu=average(cpu),
+            max_cpu=maximum(cpu),
+            min_cpu=minimum(cpu),
+            avg_memory=average(memory),
+            max_memory=maximum(memory),
+            min_memory=minimum(memory),
+            sample_count=len(cpu),
+            window_days=window_days,
+        )
 
     @staticmethod
     def parse_stop_timestamp(state_transition_reason: str | None) -> datetime | None:
@@ -621,28 +624,24 @@ class EC2Analyzer:
         and size, and whether the region's own embedded EBS rates priced it (else eu-west-1).
         """
         prices, regional = _ebs_price_table(region)
-        try:
-            total = 0.0
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {
-                    "Filters": [{"Name": "attachment.instance-id", "Values": [instance_id]}]
-                }
-                if next_token:
-                    params["NextToken"] = next_token
-                response = ec2_client.describe_volumes(**params)
-                for vol in response.get("Volumes") or []:
-                    volume_type = vol.get("VolumeType") or "gp3"
-                    price_per_gb = prices.get(volume_type, prices["gp3"])
-                    size = vol.get("Size")
-                    total += (size if size is not None else 0) * price_per_gb
-                next_token = response.get("NextToken")
-                if not next_token:
-                    break
-            return total, regional
-        except Exception as error:
-            logger.warning("[EC2Analyzer] Could not fetch EBS volumes for %s: %r", instance_id, error)
-            return 0, regional
+        total = 0.0
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "Filters": [{"Name": "attachment.instance-id", "Values": [instance_id]}]
+            }
+            if next_token:
+                params["NextToken"] = next_token
+            response = ec2_client.describe_volumes(**params)
+            for vol in response.get("Volumes") or []:
+                volume_type = vol.get("VolumeType") or "gp3"
+                price_per_gb = prices.get(volume_type, prices["gp3"])
+                size = vol.get("Size")
+                total += (size if size is not None else 0) * price_per_gb
+            next_token = response.get("NextToken")
+            if not next_token:
+                break
+        return total, regional
 
     def _detect_instance_waste(
         self, instance: dict[str, Any], metrics: InstanceMetrics
@@ -806,11 +805,8 @@ class EC2Analyzer:
                             reasoning=right_sizing_rec.reasoning,
                             metrics=rec_metrics,
                         )
-            except Exception as error:
-                logger.warning(
-                    "Error using sophisticated right-sizing for %s: %r", instance_id, error
-                )
-                # Fall through to basic right-sizing
+            except Exception:
+                raise
 
         # Fallback to basic right-sizing logic if sophisticated service fails
         recommended_type = current_type

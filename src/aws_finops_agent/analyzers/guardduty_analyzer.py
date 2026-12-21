@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import parse_float, to_fixed
@@ -50,8 +51,8 @@ def analyze_guardduty() -> list[OptimizationRecommendation]:
             usage = _get_usage_statistics(detector_id)
             member_count = _get_member_count(detector_id)
             recommendations.extend(_analyze_detector(detector_id, details, usage, member_count))
-        except Exception:
-            logger.exception("Error analyzing GuardDuty detector %s", detector_id)
+        except Exception as error:
+            skip_failed_resource("GuardDuty", detector_id, error)
 
     logger.info("Generated %d GuardDuty recommendations", len(recommendations))
     return recommendations
@@ -72,86 +73,74 @@ def _get_all_detectors() -> list[str]:
     return detector_ids
 
 
-def _get_detector_details(detector_id: str) -> DetectorDetails | None:
-    try:
-        response = guardduty_client.get_detector(DetectorId=detector_id)
-        features: list[dict[str, Any]] = response.get("Features") or []
+def _get_detector_details(detector_id: str) -> DetectorDetails:
+    response = guardduty_client.get_detector(DetectorId=detector_id)
+    features: list[dict[str, Any]] = response.get("Features") or []
 
-        def enabled(name: str) -> bool:
-            return any(f.get("Name") == name and f.get("Status") == "ENABLED" for f in features)
+    def enabled(name: str) -> bool:
+        return any(f.get("Name") == name and f.get("Status") == "ENABLED" for f in features)
 
-        data_sources = {
-            "s3Logs": enabled("S3_DATA_EVENTS"),
-            "kubernetes": enabled("EKS_AUDIT_LOGS"),
-            "malwareProtection": enabled("EBS_MALWARE_PROTECTION"),
-            "rdsLoginEvents": enabled("RDS_LOGIN_EVENTS"),
-            "lambdaNetworkLogs": enabled("LAMBDA_NETWORK_LOGS"),
-            "runtime": enabled("RUNTIME_MONITORING"),
-        }
-        return DetectorDetails(
-            status=response.get("Status") or "UNKNOWN",
-            finding_publishing_frequency=response.get("FindingPublishingFrequency") or "SIX_HOURS",
-            features=features,
-            data_sources=data_sources,
-        )
-    except Exception:
-        logger.warning("Could not get GuardDuty detector details for %s", detector_id)
-        return None
+    data_sources = {
+        "s3Logs": enabled("S3_DATA_EVENTS"),
+        "kubernetes": enabled("EKS_AUDIT_LOGS"),
+        "malwareProtection": enabled("EBS_MALWARE_PROTECTION"),
+        "rdsLoginEvents": enabled("RDS_LOGIN_EVENTS"),
+        "lambdaNetworkLogs": enabled("LAMBDA_NETWORK_LOGS"),
+        "runtime": enabled("RUNTIME_MONITORING"),
+    }
+    return DetectorDetails(
+        status=response.get("Status") or "UNKNOWN",
+        finding_publishing_frequency=response.get("FindingPublishingFrequency") or "SIX_HOURS",
+        features=features,
+        data_sources=data_sources,
+    )
 
 
-def _get_usage_statistics(detector_id: str) -> UsageStatistics | None:
-    try:
-        response = guardduty_client.get_usage_statistics(
-            DetectorId=detector_id,
-            UsageStatisticType="SUM_BY_DATA_SOURCE",
-            UsageCriteria={
-                "DataSources": [
-                    "FLOW_LOGS",
-                    "CLOUD_TRAIL",
-                    "DNS_LOGS",
-                    "S3_LOGS",
-                    "KUBERNETES_AUDIT_LOGS",
-                    "EC2_MALWARE_SCAN",
-                ],
-            },
-        )
-        usage_by_data_source = (response.get("UsageStatistics") or {}).get("SumByDataSource") or []
+def _get_usage_statistics(detector_id: str) -> UsageStatistics:
+    response = guardduty_client.get_usage_statistics(
+        DetectorId=detector_id,
+        UsageStatisticType="SUM_BY_DATA_SOURCE",
+        UsageCriteria={
+            "DataSources": [
+                "FLOW_LOGS",
+                "CLOUD_TRAIL",
+                "DNS_LOGS",
+                "S3_LOGS",
+                "KUBERNETES_AUDIT_LOGS",
+                "EC2_MALWARE_SCAN",
+            ],
+        },
+    )
+    usage_by_data_source = (response.get("UsageStatistics") or {}).get("SumByDataSource") or []
 
-        stats = UsageStatistics(0, 0, 0, 0, 0, 0, 0)
-        for usage in usage_by_data_source:
-            amount = (usage.get("Total") or {}).get("Amount")
-            cost = parse_float(amount) if amount else 0
-            stats.total_cost += cost
-            source = usage.get("DataSource")
-            if source == "S3_LOGS":
-                stats.s3_logs_cost = cost
-            elif source == "KUBERNETES_AUDIT_LOGS":
-                stats.kubernetes_cost = cost
-            elif source == "EC2_MALWARE_SCAN":
-                stats.malware_protection_cost = cost
-            elif source == "CLOUD_TRAIL":
-                stats.cloud_trail_cost = cost
-            elif source == "DNS_LOGS":
-                stats.dns_logs_cost = cost
-            elif source == "FLOW_LOGS":
-                stats.flow_logs_cost = cost
-        return stats
-    except Exception:
-        logger.warning("Could not get GuardDuty usage statistics for %s", detector_id)
-        return None
+    stats = UsageStatistics(0, 0, 0, 0, 0, 0, 0)
+    for usage in usage_by_data_source:
+        amount = (usage.get("Total") or {}).get("Amount")
+        cost = parse_float(amount) if amount else 0
+        stats.total_cost += cost
+        source = usage.get("DataSource")
+        if source == "S3_LOGS":
+            stats.s3_logs_cost = cost
+        elif source == "KUBERNETES_AUDIT_LOGS":
+            stats.kubernetes_cost = cost
+        elif source == "EC2_MALWARE_SCAN":
+            stats.malware_protection_cost = cost
+        elif source == "CLOUD_TRAIL":
+            stats.cloud_trail_cost = cost
+        elif source == "DNS_LOGS":
+            stats.dns_logs_cost = cost
+        elif source == "FLOW_LOGS":
+            stats.flow_logs_cost = cost
+    return stats
 
 
 def _get_member_count(detector_id: str) -> int:
-    try:
-        response = guardduty_client.list_members(
-            DetectorId=detector_id, MaxResults=1, OnlyAssociated="true"
-        )
-        # If there are members, we'd need to paginate to get full count.
-        # For cost analysis, we just need to know if there are any members.
-        return len(response.get("Members") or [])
-    except Exception:
-        logger.warning("Could not get GuardDuty members for %s", detector_id)
-        return 0
+    response = guardduty_client.list_members(
+        DetectorId=detector_id, MaxResults=1, OnlyAssociated="true"
+    )
+    # If there are members, we'd need to paginate to get full count.
+    # For cost analysis, we just need to know if there are any members.
+    return len(response.get("Members") or [])
 
 
 def _analyze_detector(

@@ -13,6 +13,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
@@ -162,8 +163,8 @@ def analyze_eks_clusters() -> list[OptimizationRecommendation]:
             recommendations.extend(cluster_recommendations)
             if analysis_data:
                 cluster_analysis_data.append(analysis_data)
-        except Exception:
-            logger.exception("Error analyzing EKS cluster %s", cluster.get("name"))
+        except Exception as error:
+            skip_failed_resource("EKS", cluster.get("name"), error)
 
     # Perform cluster consolidation analysis across all clusters
     if len(cluster_analysis_data) > 1:
@@ -186,7 +187,7 @@ def _get_all_eks_clusters() -> list[dict[str, Any]]:
                 if described.get("cluster"):
                     clusters.append(described["cluster"])
             except Exception as error:
-                logger.warning("Error describing cluster %s: %s", cluster_name, error)
+                skip_failed_resource("EKS", cluster_name, error)
         next_token = response.get("nextToken")
         if not next_token:
             break
@@ -407,10 +408,8 @@ def _analyze_eks_cluster(
                             tags=tags,
                         )
                     )
-            except Exception as error:
-                logger.warning(
-                    "Error calculating spot savings for %s: %s", detail.instance_type, error
-                )
+            except Exception:
+                raise
 
     # Analyze individual nodegroups with enhanced rightsizing (needs utilization data)
     for nodegroup in nodegroups if has_metrics else []:
@@ -442,7 +441,7 @@ def _get_all_nodegroups(cluster_name: str) -> list[dict[str, Any]]:
                 if described.get("nodegroup"):
                     nodegroups.append(described["nodegroup"])
             except Exception as error:
-                logger.warning("Error describing nodegroup %s: %s", nodegroup_name, error)
+                skip_failed_resource("EKS", nodegroup_name, error)
         next_token = response.get("nextToken")
         if not next_token:
             break
@@ -450,29 +449,23 @@ def _get_all_nodegroups(cluster_name: str) -> list[dict[str, Any]]:
 
 
 def _get_all_fargate_profiles(cluster_name: str) -> list[dict[str, Any]]:
-    """Every Fargate profile of a cluster; a failed listing keeps what was found so far."""
+    """Every Fargate profile of a cluster. A failed listing or describe raises."""
     profiles: list[dict[str, Any]] = []
     next_token: str | None = None
-    try:
-        while True:
-            params: dict[str, Any] = {"clusterName": cluster_name, "maxResults": 100}
-            if next_token:
-                params["nextToken"] = next_token
-            response = eks_client.list_fargate_profiles(**params)
-            for profile_name in response.get("fargateProfileNames") or []:
-                try:
-                    described = eks_client.describe_fargate_profile(
-                        clusterName=cluster_name, fargateProfileName=profile_name
-                    )
-                    if described.get("fargateProfile"):
-                        profiles.append(described["fargateProfile"])
-                except Exception as error:
-                    logger.warning("Error describing Fargate profile %s: %s", profile_name, error)
-            next_token = response.get("nextToken")
-            if not next_token:
-                break
-    except Exception:
-        pass  # Cluster might not have Fargate profiles enabled
+    while True:
+        params: dict[str, Any] = {"clusterName": cluster_name, "maxResults": 100}
+        if next_token:
+            params["nextToken"] = next_token
+        response = eks_client.list_fargate_profiles(**params)
+        for profile_name in response.get("fargateProfileNames") or []:
+            described = eks_client.describe_fargate_profile(
+                clusterName=cluster_name, fargateProfileName=profile_name
+            )
+            if described.get("fargateProfile"):
+                profiles.append(described["fargateProfile"])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
     return profiles
 
 
@@ -620,8 +613,8 @@ def _analyze_fargate_vs_ec2(
                         tags=cluster_tags,
                     )
                 )
-    except Exception as error:
-        logger.warning("Error analyzing Fargate vs EC2: %s", error)
+    except Exception:
+        raise
 
     return recommendations
 
@@ -1092,7 +1085,7 @@ def _analyze_nodegroup(
                 except Exception:
                     pass  # Best effort: ignore this failure.
         except Exception as error:
-            logger.warning("Error analyzing nodegroup %s: %s", nodegroup_name, error)
+            skip_failed_resource("EKS", nodegroup_name, error)
 
     return recommendations
 
@@ -1209,22 +1202,16 @@ def _generate_cluster_consolidation_recommendations(
 def _get_eks_metrics(
     cluster_name: str, metric_name: str, start_time: datetime, end_time: datetime
 ) -> list[dict[str, Any]]:
-    try:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="ContainerInsights",
-            MetricName=metric_name,
-            Dimensions=[{"Name": "ClusterName", "Value": cluster_name}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=3600,  # 1 hour
-            Statistics=["Average"],
-        )
-        return list(response.get("Datapoints") or [])
-    except Exception as error:
-        logger.warning(
-            "Error getting EKS metrics for %s, metric %s: %s", cluster_name, metric_name, error
-        )
-        return []
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="ContainerInsights",
+        MetricName=metric_name,
+        Dimensions=[{"Name": "ClusterName", "Value": cluster_name}],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=3600,  # 1 hour
+        Statistics=["Average"],
+    )
+    return list(response.get("Datapoints") or [])
 
 
 def _calculate_average(datapoints: list[dict[str, Any]]) -> float:
@@ -1281,14 +1268,5 @@ def _calculate_spot_instance_savings(instance_type: str, region: str, node_count
             avg_spot_price=avg_spot_monthly,
             price_source=on_demand_quote.source,
         )
-    except Exception as error:
-        logger.warning("Error calculating spot savings for %s: %s", instance_type, error)
-        # Return conservative estimate
-        on_demand_price = pricing.get_on_demand_price("AmazonEC2", instance_type, region)
-        return SpotSavings(
-            savings_percentage=50,
-            monthly_savings=on_demand_price * 0.5 * node_count,
-            interruption_rate=10,
-            avg_spot_price=on_demand_price * 0.5,
-            price_source="legacy-table",  # spot price estimated as 50% of on-demand
-        )
+    except Exception:
+        raise

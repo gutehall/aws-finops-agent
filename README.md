@@ -36,8 +36,8 @@ aws-finops-agent --profile prod --service "Amazon Simple Storage Service" --no-l
 | `--service` | all | Analyze one Cost Explorer service, named as in the report's Spend view. |
 | `--min-savings` | `0` | Leave out findings below this monthly amount. Tag policy governance rows are always kept. |
 | `--concurrency` | `4` | Analyzers run at once, max 32. Highest-spend services start first. |
-| `--out` | `aws-finops-report.html` | HTML report path. |
-| `--json <file>` | | Also write the result, including the model's labels, as JSON. |
+| `--out` | `aws-finops-report.html` | HTML report path. The parent directory must exist and be writable. |
+| `--json <file>` | | Also write the result, including the model's labels, as JSON. The parent directory must exist and be writable. |
 | `--open` | | Open the report when the scan finishes. |
 | `--no-llm` | | Skip the local model review. |
 | `--version`, `--help` | | Print the version or the usage, then exit. |
@@ -53,6 +53,7 @@ Each finding carries an evidence grade: **priced** (a measured quantity times a 
 - **Self-hosted models only.** The optional model review uses Ollama or an OpenAI-compatible server you run.
 - **Recommendations, not remediation.** Savings are estimates from list prices. You decide what to act on.
 - **No metric data is not idle.** A resource whose CloudWatch metrics are missing or cannot be read gets no idle, unused or oversized finding. EKS utilization findings need Container Insights on the cluster.
+- **Tag policy checks findings only.** A required-tag governance row is added only for a resource that already has a finding. The scan does not judge tags on every resource in the account.
 
 ## Permissions and what is read
 
@@ -63,7 +64,7 @@ aws iam create-policy --policy-name aws-finops-agent-read-only \
   --policy-document file://iam/read-only-policy.json
 ```
 
-The scan reads Cost Explorer spend, Price List and spot prices, each analyzed service's resources, Savings Plans coverage, tags, and the account id. A denied call turns that analyzer into a warning; the others continue. Resources tagged `CostOptimization=disabled` are left out.
+The scan reads Cost Explorer spend, Price List and spot prices, each analyzed service's resources, Savings Plans coverage, tags, and the account id. A denied listing call turns that analyzer into a warning; the others continue. A denied call on one resource skips that resource and adds a warning. Resources tagged `CostOptimization=disabled` are left out. If the tag lookup fails, the report warns that exclusion tags may not be applied.
 
 ## More
 

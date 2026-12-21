@@ -12,6 +12,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from aws_finops_agent.analyzers.partial_failures import (
+    collect_partial_warnings,
+    skip_failed_resource,
+)
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
@@ -89,19 +93,16 @@ def _get_cw_metric(
     dimensions = [{"Name": "DomainName", "Value": domain_name}]
     if resolved_client_id:
         dimensions.append({"Name": "ClientId", "Value": resolved_client_id})
-    try:
-        res = cw_client.get_metric_statistics(
-            Namespace="AWS/ES",
-            MetricName=metric_name,
-            Dimensions=dimensions,
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=3600,
-            Statistics=["Average", "Sum"],
-        )
-        return list(res.get("Datapoints") or [])
-    except Exception:
-        return []
+    res = cw_client.get_metric_statistics(
+        Namespace="AWS/ES",
+        MetricName=metric_name,
+        Dimensions=dimensions,
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=3600,
+        Statistics=["Average", "Sum"],
+    )
+    return list(res.get("Datapoints") or [])
 
 
 def _avg(dp: list[dict[str, Any]]) -> float:
@@ -128,191 +129,193 @@ class OpenSearchAnalyzer:
     def analyze(self, ctx: ScanContext | None = None) -> ServiceAnalysisResult:
         logger.info("Analyzing OpenSearch domains...")
         start = time.monotonic()
-        domains = self._get_all_domains()
         waste: list[WasteDetectionResult] = []
         recommendations: list[RightSizingRecommendation] = []
         total_cost = 0.0
 
-        for domain in domains:
-            domain_name = domain.get("DomainName")
-            if not domain_name:
-                continue
-
-            try:
-                tags_res = os_client.list_tags(ARN=domain.get("ARN"))
-                record_identity(id=domain_name, tags=tags_res.get("TagList") or [])
-                if _is_excluded(tags_res.get("TagList")):
+        with collect_partial_warnings() as partial:
+            domains = self._get_all_domains()
+            for domain in domains:
+                domain_name = domain.get("DomainName")
+                if not domain_name:
                     continue
-            except Exception:
-                pass  # proceed without exclusion
+                try:
+                    tags_res = os_client.list_tags(ARN=domain.get("ARN"))
+                    record_identity(id=domain_name, tags=tags_res.get("TagList") or [])
+                    if _is_excluded(tags_res.get("TagList")):
+                        continue
 
-            cluster_config = domain.get("ClusterConfig") or {}
-            instance_type = cluster_config.get("InstanceType") or "r6g.large.search"
-            instance_count = cluster_config.get("InstanceCount")
-            if instance_count is None:
-                instance_count = 2
-            storage_gb = (domain.get("EBSOptions") or {}).get("VolumeSize")
-            if storage_gb is None:
-                storage_gb = 0
-            region = scan_region()
-            cost_quote = _get_domain_cost(instance_type, instance_count, region)
-            cost = cost_quote.price
-            total_cost += cost
+                    cluster_config = domain.get("ClusterConfig") or {}
+                    instance_type = cluster_config.get("InstanceType") or "r6g.large.search"
+                    instance_count = cluster_config.get("InstanceCount")
+                    if instance_count is None:
+                        instance_count = 2
+                    storage_gb = (domain.get("EBSOptions") or {}).get("VolumeSize")
+                    if storage_gb is None:
+                        storage_gb = 0
+                    region = scan_region()
+                    cost_quote = _get_domain_cost(instance_type, instance_count, region)
+                    cost = cost_quote.price
+                    total_cost += cost
 
-            client_id = _account_id_from_arn(domain.get("ARN"))
-            end_time = datetime.now(timezone.utc)
-            window_start = end_time - timedelta(days=14)
+                    client_id = _account_id_from_arn(domain.get("ARN"))
+                    end_time = datetime.now(timezone.utc)
+                    window_start = end_time - timedelta(days=14)
 
-            cpu = _get_cw_metric(domain_name, "CPUUtilization", window_start, end_time, client_id)
-            jvm = _get_cw_metric(
-                domain_name, "JVMMemoryPressure", window_start, end_time, client_id
+                    cpu = _get_cw_metric(domain_name, "CPUUtilization", window_start, end_time, client_id)
+                    jvm = _get_cw_metric(
+                        domain_name, "JVMMemoryPressure", window_start, end_time, client_id
+                    )
+                    search_rate = _get_cw_metric(
+                        domain_name, "SearchRate", window_start, end_time, client_id
+                    )
+                    indexing_rate = _get_cw_metric(
+                        domain_name, "IndexingRate", window_start, end_time, client_id
+                    )
+
+                    avg_cpu = _avg(cpu)
+                    avg_jvm = _avg(jvm)
+                    avg_search = _avg(search_rate)
+                    avg_indexing = _avg(indexing_rate)
+
+                    # No datapoints (new domain, or the metric query failed) is no evidence of low
+                    # use: no idle or oversized finding.
+                    has_usage = bool(cpu) and bool(jvm)
+
+                    # 1. Idle domain
+                    if has_usage and bool(search_rate) and avg_cpu < 5 and avg_jvm < 10 and avg_search < 1:
+                        waste.append(
+                            WasteDetectionResult(
+                                resource_id=domain_name,
+                                resource_type="OpenSearch Domain",
+                                waste_type="idle",
+                                severity="high",
+                                estimated_monthly_cost=cost,
+                                price_source=cost_quote.source,
+                                description=(
+                                    f"Idle OpenSearch domain: CPU {to_fixed(avg_cpu, 1)}%, JVM "
+                                    f"{to_fixed(avg_jvm, 1)}%, SearchRate {to_fixed(avg_search, 2)}/s"
+                                ),
+                                recommendation="Delete domain if no longer needed.",
+                                auto_remediable=False,
+                            )
+                        )
+                        continue
+
+                    # 2. Oversized cluster (> 2 nodes, low utilization)
+                    if has_usage and avg_cpu < 20 and avg_jvm < 30 and instance_count > 2:
+                        reduced_count = max(2, math.floor(instance_count * 0.6))
+                        reduced_quote = _get_domain_cost(instance_type, reduced_count, region)
+                        reduced_cost = reduced_quote.price
+                        savings = cost - reduced_cost
+                        recommendations.append(
+                            RightSizingRecommendation(
+                                resource_id=domain_name,
+                                resource_type="OpenSearch Domain",
+                                current_configuration=f"{instance_count}x {instance_type}",
+                                recommended_configuration=f"{reduced_count}x {instance_type}",
+                                estimated_monthly_savings=max(0, savings),
+                                evidence="share",
+                                price_source=combined_source(cost_quote, reduced_quote),
+                                confidence="medium",
+                                reasoning=(
+                                    f"CPU {to_fixed(avg_cpu, 1)}%, JVM {to_fixed(avg_jvm, 1)}% with "
+                                    f"{instance_count} nodes. Reduce instance count to {reduced_count}."
+                                ),
+                            )
+                        )
+
+                    # 3. Instance right-sizing (2-node cluster, low util)
+                    if has_usage and avg_cpu < 20 and avg_jvm < 30 and instance_count <= 2:
+                        recommendations.append(
+                            RightSizingRecommendation(
+                                resource_id=domain_name,
+                                resource_type="OpenSearch Domain",
+                                current_configuration=instance_type,
+                                recommended_configuration="Smaller instance in same family",
+                                estimated_monthly_savings=cost * 0.4,
+                                evidence="share",
+                                price_source=cost_quote.source,
+                                confidence="medium",
+                                reasoning=(
+                                    f"CPU {to_fixed(avg_cpu, 1)}%, JVM {to_fixed(avg_jvm, 1)}% on "
+                                    f"{instance_type}. Downsize to smaller instance type."
+                                ),
+                            )
+                        )
+
+                    # 4. UltraWarm tiering
+                    if (
+                        storage_gb > ULTRAWARM_STORAGE_THRESHOLD_GB
+                        and bool(indexing_rate)  # no datapoints: indexing rate unknown, not zero
+                        and avg_indexing < ULTRAWARM_INDEXING_RATE_THRESHOLD
+                    ):
+                        storage = js_str(storage_gb)
+                        recommendations.append(
+                            RightSizingRecommendation(
+                                resource_id=domain_name,
+                                resource_type="OpenSearch Domain",
+                                current_configuration=f"{storage}GB EBS hot storage",
+                                recommended_configuration="Move older indices to UltraWarm (warm tier)",
+                                estimated_monthly_savings=(
+                                    (storage_gb * ULTRAWARM_HOT_STORAGE_PRICE_PER_GB)
+                                    * ULTRAWARM_SAVINGS_PCT
+                                ),
+                                evidence="share",  # assumes 75% of the hot storage can move
+                                price_source="legacy-table",
+                                confidence="low",
+                                reasoning=(
+                                    f"Large domain ({storage}GB) with low indexing rate "
+                                    f"({to_fixed(avg_indexing, 1)}/s). UltraWarm reduces storage cost "
+                                    "~75% for infrequently accessed indices."
+                                ),
+                            )
+                        )
+
+                    # 5. On-demand -> reserved (only for domains running > 30 days). DescribeDomain
+                    # gives no creation time (`Created` is a bool), so the age is unknown: an unknown
+                    # age is not "> 30 days", and no recommendation is made without one.
+                    created_at = domain.get("CreatedAt")
+                    domain_age_days = (
+                        (datetime.now(timezone.utc) - created_at) / timedelta(days=1)
+                        if isinstance(created_at, datetime)
+                        else None
+                    )
+                    if domain_age_days is not None and domain_age_days > 30:
+                        recommendations.append(
+                            RightSizingRecommendation(
+                                resource_id=domain_name,
+                                resource_type="OpenSearch Domain",
+                                current_configuration=f"On-demand {instance_count}x {instance_type}",
+                                recommended_configuration=(
+                                    f"1-year Reserved {instance_count}x {instance_type}"
+                                ),
+                                estimated_monthly_savings=cost * RESERVED_SAVINGS_PCT,
+                                evidence="share",
+                                price_source=cost_quote.source,
+                                commitment=True,
+                                confidence="medium",
+                                reasoning=(
+                                    "Domain has been running on-demand for > 30 days. Reserved "
+                                    "instances save ~30% for steady-state OpenSearch workloads."
+                                ),
+                            )
+                        )
+
+                except Exception as error:
+                    skip_failed_resource("OpenSearch", domain_name, error)
+
+            return ServiceAnalysisResult(
+                service_name=self.service_name,
+                analyzed=True,
+                resource_count=len(domains),
+                total_monthly_cost=total_cost,
+                recommendations=recommendations,
+                waste_detected=waste,
+                metrics=ServiceMetrics(idle_resources=len(waste)),
+                analysis_time=(time.monotonic() - start) * 1000,
+                warnings=list(partial),
             )
-            search_rate = _get_cw_metric(
-                domain_name, "SearchRate", window_start, end_time, client_id
-            )
-            indexing_rate = _get_cw_metric(
-                domain_name, "IndexingRate", window_start, end_time, client_id
-            )
-
-            avg_cpu = _avg(cpu)
-            avg_jvm = _avg(jvm)
-            avg_search = _avg(search_rate)
-            avg_indexing = _avg(indexing_rate)
-
-            # No datapoints (new domain, or the metric query failed) is no evidence of low
-            # use: no idle or oversized finding.
-            has_usage = bool(cpu) and bool(jvm)
-
-            # 1. Idle domain
-            if has_usage and bool(search_rate) and avg_cpu < 5 and avg_jvm < 10 and avg_search < 1:
-                waste.append(
-                    WasteDetectionResult(
-                        resource_id=domain_name,
-                        resource_type="OpenSearch Domain",
-                        waste_type="idle",
-                        severity="high",
-                        estimated_monthly_cost=cost,
-                        price_source=cost_quote.source,
-                        description=(
-                            f"Idle OpenSearch domain: CPU {to_fixed(avg_cpu, 1)}%, JVM "
-                            f"{to_fixed(avg_jvm, 1)}%, SearchRate {to_fixed(avg_search, 2)}/s"
-                        ),
-                        recommendation="Delete domain if no longer needed.",
-                        auto_remediable=False,
-                    )
-                )
-                continue
-
-            # 2. Oversized cluster (> 2 nodes, low utilization)
-            if has_usage and avg_cpu < 20 and avg_jvm < 30 and instance_count > 2:
-                reduced_count = max(2, math.floor(instance_count * 0.6))
-                reduced_quote = _get_domain_cost(instance_type, reduced_count, region)
-                reduced_cost = reduced_quote.price
-                savings = cost - reduced_cost
-                recommendations.append(
-                    RightSizingRecommendation(
-                        resource_id=domain_name,
-                        resource_type="OpenSearch Domain",
-                        current_configuration=f"{instance_count}x {instance_type}",
-                        recommended_configuration=f"{reduced_count}x {instance_type}",
-                        estimated_monthly_savings=max(0, savings),
-                        evidence="share",
-                        price_source=combined_source(cost_quote, reduced_quote),
-                        confidence="medium",
-                        reasoning=(
-                            f"CPU {to_fixed(avg_cpu, 1)}%, JVM {to_fixed(avg_jvm, 1)}% with "
-                            f"{instance_count} nodes. Reduce instance count to {reduced_count}."
-                        ),
-                    )
-                )
-
-            # 3. Instance right-sizing (2-node cluster, low util)
-            if has_usage and avg_cpu < 20 and avg_jvm < 30 and instance_count <= 2:
-                recommendations.append(
-                    RightSizingRecommendation(
-                        resource_id=domain_name,
-                        resource_type="OpenSearch Domain",
-                        current_configuration=instance_type,
-                        recommended_configuration="Smaller instance in same family",
-                        estimated_monthly_savings=cost * 0.4,
-                        evidence="share",
-                        price_source=cost_quote.source,
-                        confidence="medium",
-                        reasoning=(
-                            f"CPU {to_fixed(avg_cpu, 1)}%, JVM {to_fixed(avg_jvm, 1)}% on "
-                            f"{instance_type}. Downsize to smaller instance type."
-                        ),
-                    )
-                )
-
-            # 4. UltraWarm tiering
-            if (
-                storage_gb > ULTRAWARM_STORAGE_THRESHOLD_GB
-                and bool(indexing_rate)  # no datapoints: indexing rate unknown, not zero
-                and avg_indexing < ULTRAWARM_INDEXING_RATE_THRESHOLD
-            ):
-                storage = js_str(storage_gb)
-                recommendations.append(
-                    RightSizingRecommendation(
-                        resource_id=domain_name,
-                        resource_type="OpenSearch Domain",
-                        current_configuration=f"{storage}GB EBS hot storage",
-                        recommended_configuration="Move older indices to UltraWarm (warm tier)",
-                        estimated_monthly_savings=(
-                            (storage_gb * ULTRAWARM_HOT_STORAGE_PRICE_PER_GB)
-                            * ULTRAWARM_SAVINGS_PCT
-                        ),
-                        evidence="share",  # assumes 75% of the hot storage can move
-                        price_source="legacy-table",
-                        confidence="low",
-                        reasoning=(
-                            f"Large domain ({storage}GB) with low indexing rate "
-                            f"({to_fixed(avg_indexing, 1)}/s). UltraWarm reduces storage cost "
-                            "~75% for infrequently accessed indices."
-                        ),
-                    )
-                )
-
-            # 5. On-demand -> reserved (only for domains running > 30 days). DescribeDomain
-            # gives no creation time (`Created` is a bool), so the age is unknown: an unknown
-            # age is not "> 30 days", and no recommendation is made without one.
-            created_at = domain.get("CreatedAt")
-            domain_age_days = (
-                (datetime.now(timezone.utc) - created_at) / timedelta(days=1)
-                if isinstance(created_at, datetime)
-                else None
-            )
-            if domain_age_days is not None and domain_age_days > 30:
-                recommendations.append(
-                    RightSizingRecommendation(
-                        resource_id=domain_name,
-                        resource_type="OpenSearch Domain",
-                        current_configuration=f"On-demand {instance_count}x {instance_type}",
-                        recommended_configuration=(
-                            f"1-year Reserved {instance_count}x {instance_type}"
-                        ),
-                        estimated_monthly_savings=cost * RESERVED_SAVINGS_PCT,
-                        evidence="share",
-                        price_source=cost_quote.source,
-                        commitment=True,
-                        confidence="medium",
-                        reasoning=(
-                            "Domain has been running on-demand for > 30 days. Reserved "
-                            "instances save ~30% for steady-state OpenSearch workloads."
-                        ),
-                    )
-                )
-
-        return ServiceAnalysisResult(
-            service_name=self.service_name,
-            analyzed=True,
-            resource_count=len(domains),
-            total_monthly_cost=total_cost,
-            recommendations=recommendations,
-            waste_detected=waste,
-            metrics=ServiceMetrics(idle_resources=len(waste)),
-            analysis_time=(time.monotonic() - start) * 1000,
-        )
 
     def detect_waste(self) -> list[WasteDetectionResult]:
         return self.analyze().waste_detected
@@ -333,5 +336,5 @@ class OpenSearchAnalyzer:
                 if res.get("DomainStatus"):
                     domains.append(res["DomainStatus"])
             except Exception as error:
-                logger.warning("Failed to describe OpenSearch domain %s: %r", name, error)
+                skip_failed_resource("OpenSearch", name, error)
         return domains

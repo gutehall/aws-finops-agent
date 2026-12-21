@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationConfidence, OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_str, to_fixed
@@ -106,8 +107,8 @@ def _analyze_cloudwatch_logs() -> list[OptimizationRecommendation]:
             rec = _analyze_log_group(log_group, metrics)
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing log group %s", name)
+        except Exception as error:
+            skip_failed_resource("CloudWatch", name, error)
     return recommendations
 
 
@@ -171,24 +172,20 @@ def _get_all_log_groups() -> list[dict[str, Any]]:
 
 
 def _get_log_group_metrics(log_group_name: str) -> LogGroupMetrics | None:
-    """Ingestion over 7 days, or None when unknown (no datapoints or a failed query).
+    """Ingestion over 7 days, or None when unknown (no datapoints). A failed query raises.
     Stored bytes come from DescribeLogGroups: AWS/Logs has no stored-bytes metric.
     """
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)  # 7 days
-    try:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/Logs",
-            MetricName="IncomingBytes",
-            Dimensions=[{"Name": "LogGroupName", "Value": log_group_name}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=86400,
-            Statistics=["Sum"],
-        )
-    except Exception as error:
-        logger.warning("Could not fetch CloudWatch Logs metrics for %s: %r", log_group_name, error)
-        return None
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="AWS/Logs",
+        MetricName="IncomingBytes",
+        Dimensions=[{"Name": "LogGroupName", "Value": log_group_name}],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=86400,
+        Statistics=["Sum"],
+    )
     ingested = response.get("Datapoints") or []
     if not ingested:
         return None

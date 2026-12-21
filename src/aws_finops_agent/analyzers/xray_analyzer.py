@@ -90,9 +90,8 @@ def analyze_xray() -> list[OptimizationRecommendation]:
                     tags={},
                 )
             )
-    except Exception as error:
-        # No statistics: no volume-based finding.
-        logger.warning("X-Ray sampling statistics unavailable: %r", error)
+    except Exception:
+        raise
 
     logger.info("X-Ray analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

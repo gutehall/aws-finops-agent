@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.identity import is_excluded
 from aws_finops_agent.models import OptimizationRecommendation
@@ -106,8 +107,8 @@ def _analyze_step_functions() -> list[OptimizationRecommendation]:
             recommendation = _analyze_step_function(_get_step_function_metrics(state_machine))
             if recommendation:
                 recommendations.append(recommendation)
-        except Exception:
-            logger.exception("Error analyzing Step Function %s", state_machine.get("name"))
+        except Exception as error:
+            skip_failed_resource("Workflow", state_machine.get("name"), error)
     return recommendations
 
 
@@ -123,8 +124,8 @@ def _analyze_event_bridge_rules() -> list[OptimizationRecommendation]:
             recommendation = _analyze_event_bridge_rule(_get_event_bridge_metrics(rule))
             if recommendation:
                 recommendations.append(recommendation)
-        except Exception:
-            logger.exception("Error analyzing EventBridge rule %s", rule.get("Name"))
+        except Exception as error:
+            skip_failed_resource("Workflow", rule.get("Name"), error)
     return recommendations
 
 

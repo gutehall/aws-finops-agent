@@ -446,17 +446,11 @@ def test_route53_does_not_flag_unavailable_metrics_as_low_usage(env):
     }
     stubs.ok(r53, "list_hosted_zones", zones_page)
     stubs.ok(r53, "list_resource_record_sets", records_page)
-    # Unavailable -> unknown; zones, records and queries are fetched once per run.
+    # A failed metric call is an AWS error, not unknown/low usage.
     stubs.error(cw_global, "get_metric_statistics")
-    stubs.ok(r53, "list_health_checks", {
-        "HealthChecks": [], "Marker": "", "IsTruncated": False, "MaxItems": "100",
-    })
 
-    with scan_scope(ctx):
-        recs = analyze_route53()
-
-    stubs.assert_done()
-    assert recs == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_route53()
 
 
 # ---------------------------------------------------------------- Analyzer Cost Math

@@ -230,7 +230,7 @@ def test_eks_reports_an_idle_static_cluster(ctx, stubs):
         "nodegroupName": "ng", "instanceTypes": ["m5.large"],
         "scalingConfig": {"minSize": 2, "maxSize": 2, "desiredSize": 2},
     }})
-    stubs.error(eks, "list_fargate_profiles")  # swallowed: no profiles
+    stubs.ok(eks, "list_fargate_profiles", {"fargateProfileNames": []})
     stubs.error(pricing, "get_products")  # m5.large -> embedded table
     datapoints(stubs, cw, 0.0)  # node_cpu_utilization
     datapoints(stubs, cw, 0.0)  # node_memory_utilization
@@ -285,7 +285,7 @@ def test_eks_without_container_insights_data_reports_no_idle_or_oversized_cluste
         "nodegroupName": "ng", "instanceTypes": ["m5.large"], "capacityType": "SPOT",
         "scalingConfig": {"minSize": 1, "maxSize": 4, "desiredSize": 2},
     }})
-    stubs.error(eks, "list_fargate_profiles")
+    stubs.ok(eks, "list_fargate_profiles", {"fargateProfileNames": []})
     stubs.error(pricing, "get_products")
     for _ in range(3):
         datapoints(stubs, cw)
@@ -411,10 +411,10 @@ def test_database_without_datapoints_reports_nothing(ctx, stubs):
     for _ in range(4):
         datapoints(stubs, cw)
     stubs.ok(neptune, "describe_db_clusters", {"DBClusters": [{"DBClusterIdentifier": "nep"}]})
-    stubs.error(cw, "get_metric_statistics")  # failed query: unknown, not zero
+    stubs.error(cw, "get_metric_statistics")  # failed query is an AWS error, not zero
 
-    with scan_scope(ctx):
-        assert analyze_database_services() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_database_services()
 
 
 def test_database_raises_when_clusters_cannot_be_listed(ctx, stubs):
