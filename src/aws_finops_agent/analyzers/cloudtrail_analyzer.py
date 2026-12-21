@@ -9,7 +9,8 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from aws_finops_agent.aws.scan_scope import regional_client
+from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
+from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.models import OptimizationRecommendation
 
 logger = logging.getLogger(__name__)
@@ -26,6 +27,11 @@ def analyze_cloudtrail() -> list[OptimizationRecommendation]:
     for trail in trails:
         trail_arn = trail.get("TrailARN")
         if not trail_arn:
+            continue
+        # list_trails returns a multi-region trail in every region: analyze it only in its
+        # home region, so each trail is reported once and duplicates compare like with like.
+        home = trail.get("HomeRegion")
+        if home and home != scan_region():
             continue
         try:
             details = _get_trail_details(trail_arn)
@@ -115,7 +121,7 @@ def _analyze_cloudtrail_trail(
                 estimated_monthly_savings=0,
                 confidence="LOW",
                 reasoning=(
-                    "CloudTrail trail has custom event selectors enabled (e.g., S3/Lambda data "
+                    f"{TRADE_OFF}CloudTrail trail has custom event selectors enabled (e.g., S3/Lambda data "
                     "events billed at $0.10 per 100,000 events). Review selectors to ensure only "
                     "required buckets/functions are logged."
                 ),
@@ -136,7 +142,7 @@ def _analyze_cloudtrail_trail(
                 estimated_monthly_savings=0,
                 confidence="LOW",
                 reasoning=(
-                    "CloudTrail trail forwards events to CloudWatch Logs. Ensure a log retention "
+                    f"{TRADE_OFF}CloudTrail trail forwards events to CloudWatch Logs. Ensure a log retention "
                     "policy is set and verify CloudWatch forwarding is required alongside S3."
                 ),
                 auto_executable=False,

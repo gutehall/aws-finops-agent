@@ -179,8 +179,12 @@ class OpenSearchAnalyzer:
             avg_search = _avg(search_rate)
             avg_indexing = _avg(indexing_rate)
 
+            # No datapoints (new domain, or the metric query failed) is no evidence of low
+            # use: no idle or oversized finding.
+            has_usage = bool(cpu) and bool(jvm)
+
             # 1. Idle domain
-            if avg_cpu < 5 and avg_jvm < 10 and avg_search < 1:
+            if has_usage and bool(search_rate) and avg_cpu < 5 and avg_jvm < 10 and avg_search < 1:
                 waste.append(
                     WasteDetectionResult(
                         resource_id=domain_name,
@@ -200,7 +204,7 @@ class OpenSearchAnalyzer:
                 continue
 
             # 2. Oversized cluster (> 2 nodes, low utilization)
-            if avg_cpu < 20 and avg_jvm < 30 and instance_count > 2:
+            if has_usage and avg_cpu < 20 and avg_jvm < 30 and instance_count > 2:
                 reduced_count = max(2, math.floor(instance_count * 0.6))
                 reduced_quote = _get_domain_cost(instance_type, reduced_count, region)
                 reduced_cost = reduced_quote.price
@@ -223,7 +227,7 @@ class OpenSearchAnalyzer:
                 )
 
             # 3. Instance right-sizing (2-node cluster, low util)
-            if avg_cpu < 20 and avg_jvm < 30 and instance_count <= 2:
+            if has_usage and avg_cpu < 20 and avg_jvm < 30 and instance_count <= 2:
                 recommendations.append(
                     RightSizingRecommendation(
                         resource_id=domain_name,
@@ -244,6 +248,7 @@ class OpenSearchAnalyzer:
             # 4. UltraWarm tiering
             if (
                 storage_gb > ULTRAWARM_STORAGE_THRESHOLD_GB
+                and bool(indexing_rate)  # no datapoints: indexing rate unknown, not zero
                 and avg_indexing < ULTRAWARM_INDEXING_RATE_THRESHOLD
             ):
                 storage = js_str(storage_gb)
@@ -257,6 +262,7 @@ class OpenSearchAnalyzer:
                             (storage_gb * ULTRAWARM_HOT_STORAGE_PRICE_PER_GB)
                             * ULTRAWARM_SAVINGS_PCT
                         ),
+                        evidence="share",  # assumes 75% of the hot storage can move
                         price_source="legacy-table",
                         confidence="low",
                         reasoning=(
@@ -267,14 +273,16 @@ class OpenSearchAnalyzer:
                     )
                 )
 
-            # 5. On-demand -> reserved (only for domains running > 30 days)
+            # 5. On-demand -> reserved (only for domains running > 30 days). DescribeDomain
+            # gives no creation time (`Created` is a bool), so the age is unknown: an unknown
+            # age is not "> 30 days", and no recommendation is made without one.
             created_at = domain.get("CreatedAt")
             domain_age_days = (
                 (datetime.now(timezone.utc) - created_at) / timedelta(days=1)
-                if created_at
-                else 999
+                if isinstance(created_at, datetime)
+                else None
             )
-            if domain_age_days > 30:
+            if domain_age_days is not None and domain_age_days > 30:
                 recommendations.append(
                     RightSizingRecommendation(
                         resource_id=domain_name,

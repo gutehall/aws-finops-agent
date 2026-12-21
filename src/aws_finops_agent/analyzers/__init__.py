@@ -78,3 +78,9 @@ class ServiceAnalyzer(Protocol):
 
 
 AnalyzerFunction = Callable[[], "list[OptimizationRecommendation]"]
+
+SECURITY_TRADE_OFF = "Security trade-off: this saving lowers security coverage. "
+"""Reasoning prefix for a saving that switches off or narrows a security control.
+
+Such findings are graded "share", so they stay out of the actionable headline.
+"""

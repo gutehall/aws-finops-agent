@@ -9,6 +9,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import parse_float, to_fixed
@@ -84,7 +85,6 @@ def _get_detector_details(detector_id: str) -> DetectorDetails | None:
             "kubernetes": enabled("EKS_AUDIT_LOGS"),
             "malwareProtection": enabled("EBS_MALWARE_PROTECTION"),
             "rdsLoginEvents": enabled("RDS_LOGIN_EVENTS"),
-            "ebs": enabled("EBS_MALWARE_PROTECTION"),
             "lambdaNetworkLogs": enabled("LAMBDA_NETWORK_LOGS"),
             "runtime": enabled("RUNTIME_MONITORING"),
         }
@@ -197,7 +197,8 @@ def _analyze_detector(
                 evidence="share",
                 confidence="LOW",
                 reasoning=(
-                    f"GuardDuty S3 protection is costing ${to_fixed(usage.s3_logs_cost, 2)}/month. "
+                    f"{TRADE_OFF}GuardDuty S3 protection is costing "
+                    f"${to_fixed(usage.s3_logs_cost, 2)}/month. "
                     "Consider disabling for non-critical buckets or using S3 bucket policies for "
                     "specific buckets."
                 ),
@@ -222,7 +223,7 @@ def _analyze_detector(
                 evidence="share",
                 confidence="LOW",
                 reasoning=(
-                    "GuardDuty Kubernetes protection is costing "
+                    f"{TRADE_OFF}GuardDuty Kubernetes protection is costing "
                     f"${to_fixed(usage.kubernetes_cost, 2)}/month. Review if all EKS clusters "
                     "need protection."
                 ),
@@ -247,7 +248,7 @@ def _analyze_detector(
                 evidence="share",
                 confidence="LOW",
                 reasoning=(
-                    "GuardDuty Malware Protection is costing "
+                    f"{TRADE_OFF}GuardDuty Malware Protection is costing "
                     f"${to_fixed(usage.malware_protection_cost, 2)}/month. Review scan scope and "
                     "frequency."
                 ),
@@ -272,7 +273,7 @@ def _analyze_detector(
                 evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
-                    f"GuardDuty total cost is ${to_fixed(usage.total_cost, 2)}/month. Review "
+                    f"{TRADE_OFF}GuardDuty total cost is ${to_fixed(usage.total_cost, 2)}/month. Review "
                     "enabled features and data sources to optimize costs."
                 ),
                 auto_executable=False,
@@ -288,26 +289,6 @@ def _analyze_detector(
                     },
                 },
                 recommended_configuration={"action": "Review all enabled features"},
-                tags={},
-            )
-        )
-
-    # Check for frequent finding publishing (more frequent = higher API costs)
-    if details.finding_publishing_frequency == "FIFTEEN_MINUTES":
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=detector_id,
-                resource_type="GUARDDUTY",
-                action_type="MODIFY",
-                estimated_monthly_savings=5,  # Small savings
-                confidence="LOW",
-                reasoning=(
-                    "GuardDuty is publishing findings every 15 minutes. Consider changing to "
-                    "1 hour or 6 hours if real-time alerts aren't required."
-                ),
-                auto_executable=False,
-                current_configuration={"findingPublishingFrequency": "FIFTEEN_MINUTES"},
-                recommended_configuration={"findingPublishingFrequency": "ONE_HOUR"},
                 tags={},
             )
         )

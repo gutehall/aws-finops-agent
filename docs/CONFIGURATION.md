@@ -57,7 +57,18 @@ Environment variables override the file, field by field, when they are set and n
 - **`EC2 - Other`:** Cost Explorer bills EBS volumes and snapshots, NAT gateways, Elastic IPs and data transfer on this line. The NAT gateway and EBS analyzers both run for it, and the Spend row shows `ran` only when both did.
 - **Bedrock Marketplace models:** Cost Explorer names such as `Claude Sonnet 4.5 (Amazon Bedrock Edition)` are covered by the Bedrock analyzer. Inference profile ids (`eu.anthropic.claude-...`) are priced as their base model.
 - **Security Hub:** an older version of a standard enabled next to a newer one (CIS 1.2.0 next to CIS 3.0.0) is flagged for disabling. Its savings count the active control findings no other enabled standard shares, at one $0.001 security check per finding per day, so they are graded as an estimate. Member accounts that are `Removed`, `Resigned`, `Deleted` or `AccountSuspended` are listed for cleanup at $0. A region where Security Hub is not enabled is skipped.
+- **No data is not zero use:** an idle, unused, oversized or TERMINATE finding needs metric datapoints that show low use. A metric that returns no datapoints or fails to load gives no such finding for that resource.
+- **EKS:** CPU, memory and pod counts come from Container Insights (`node_cpu_utilization`, `node_memory_utilization`, `node_number_of_running_pods`). Without Container Insights on a cluster there are no idle, oversized, consolidation or node-type findings for it. Nodegroups that already run on Spot get no Spot recommendation.
+- **ECS and Fargate:** tasks run by an ECS service belong to the ECS analyzer. Its count, task-size and auto-scaling alternatives share the id `cluster/service`, so the totals count only the largest. The Fargate analyzer covers standalone tasks, which have no per-task metrics.
+- **SageMaker endpoints:** invocations come from `AWS/SageMaker` and CPU from `/aws/sagemaker/Endpoints`, both per `EndpointName` and `VariantName`. Instance types come from the endpoint config.
+- **Route 53:** query counts use `DNSQueries` in us-east-1, for public hosted zones only.
+- **Prices by platform:** EC2 quotes use the instance's operating system, pre-installed SQL Server and tenancy; RDS quotes use the engine, edition and license model. A platform or engine the scan cannot map is priced as Linux or MySQL and graded rate card.
+- **Reserved Instances and Savings Plans:** an instance qualifies for a Reserved Instance when it ran at least 90% of the last 30 days, whatever its CPU. When any Savings Plan may cover it, or the Savings Plan lookup fails, no Reserved Instance is recommended.
 - **S3 Standard-IA:** this recommendation needs the bucket's request rate, from the CloudWatch `AllRequests` metric of a request-metrics configuration with the id `EntireBucket` (the id the S3 console gives a whole-bucket filter). Without it the rate is unknown and no Standard-IA recommendation is made.
+- **API Gateway:** REST APIs are checked for HTTP API migration, cache hit ratio and unused stages. HTTP and WebSocket APIs are checked for unused stages only. A migration finding needs the REST configuration to be readable; a failed compatibility check gives no finding.
+- **EBS:** Cold HDD (`sc1`) is recommended only for a large gp2/gp3 volume with measured low IOPS. `io1`/`io2` volumes are recommended to gp3 only when provisioned and measured IOPS fit gp3.
+- **Lambda:** a dead-function finding needs measured zero invocations. Memory reduction from duration alone is graded assumed share.
+- **CloudWatch Logs:** Standard log groups with high measured ingest can be flagged for Infrequent Access. The saving is an assumed share, because query frequency is unknown.
 
 ## Local model review
 

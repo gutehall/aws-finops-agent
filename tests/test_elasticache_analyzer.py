@@ -48,6 +48,8 @@ def stub_account(stack: ExitStack, ctx: ScanContext, cluster: dict, price=None, 
 
 IDLE_REDIS = {"CacheClusterId": "c1", "CacheNodeType": "cache.r6g.large", "NumCacheNodes": 1,
               "Engine": "redis", "EngineVersion": "6.2"}
+# Measured zero use: one datapoint of 0 for every metric.
+IDLE = {name: [{"Average": 0.0, "Sum": 0.0}] for name in METRICS}
 
 
 def scan(ctx: ScanContext):
@@ -67,7 +69,7 @@ class TestPricingSource:
         )
         ctx = ScanContext(region="eu-west-1")
         with ExitStack() as stack:
-            stub_account(stack, ctx, IDLE_REDIS, price=price)
+            stub_account(stack, ctx, IDLE_REDIS, price=price, datapoints=IDLE)
             result = scan(ctx)
         assert [(w.resource_id, w.estimated_monthly_cost, w.price_source)
                 for w in result.waste_detected] == [("c1", 0.2 * 730, "price-list")]
@@ -75,7 +77,7 @@ class TestPricingSource:
     def test_falls_back_to_the_embedded_table_as_legacy_table_when_the_price_list_fails(self):
         ctx = ScanContext(region="eu-west-1")
         with ExitStack() as stack:
-            stub_account(stack, ctx, IDLE_REDIS)
+            stub_account(stack, ctx, IDLE_REDIS, datapoints=IDLE)
             result = scan(ctx)
         assert [(w.resource_id, w.estimated_monthly_cost, w.price_source)
                 for w in result.waste_detected] == [("c1", 72, "legacy-table")]
@@ -99,6 +101,26 @@ class TestFindings:
             ("Valkey cache.r6g.large (same spec, ~20% lower cost)", pytest.approx(72 * 0.20), None),
             ("1-year Reserved Node cache.r6g.large", 72 * 0.30, True),
         ]
+        # The Valkey saving is a fraction of the Redis price, not a Valkey quote.
+        assert [r.evidence for r in result.recommendations] == ["share", "share"]
+
+    def test_no_datapoints_is_not_idle(self):
+        ctx = ScanContext(region="eu-west-1")
+        with ExitStack() as stack:
+            stub_account(stack, ctx, IDLE_REDIS)
+            with scan_scope(ctx):
+                result = ElastiCacheAnalyzer().analyze()
+        assert result.waste_detected == []
+        assert result.recommendations == []
+
+    def test_missing_network_bytes_is_not_idle(self):
+        ctx = ScanContext(region="eu-west-1")
+        datapoints = {**IDLE, "NetworkBytesIn": []}
+        with ExitStack() as stack:
+            stub_account(stack, ctx, IDLE_REDIS, datapoints=datapoints)
+            with scan_scope(ctx):
+                result = ElastiCacheAnalyzer().analyze()
+        assert result.waste_detected == []
 
     def test_a_denied_describe_call_raises_for_the_registry(self):
         ctx = ScanContext(region="eu-west-1")

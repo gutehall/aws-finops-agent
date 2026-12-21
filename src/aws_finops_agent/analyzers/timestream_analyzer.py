@@ -93,7 +93,9 @@ def analyze_timestream() -> list[OptimizationRecommendation]:
                                 resource_id=resource_id,
                                 resource_type="TIMESTREAM",
                                 action_type="MODIFY",
+                                # Guess from the retention days, not the stored data
                                 estimated_monthly_savings=min(magnetic * 0.01, 50),
+                                evidence="share",
                                 confidence="MEDIUM",
                                 reasoning=(
                                     f"Timestream table {table_name} has magnetic store "
@@ -116,7 +118,8 @@ def analyze_timestream() -> list[OptimizationRecommendation]:
                                 resource_id=resource_id,
                                 resource_type="TIMESTREAM",
                                 action_type="MODIFY",
-                                estimated_monthly_savings=10,
+                                estimated_monthly_savings=10,  # fixed guess
+                                evidence="share",
                                 confidence="LOW",
                                 reasoning=(
                                     f"Timestream table {table_name} has memory store "
@@ -130,8 +133,9 @@ def analyze_timestream() -> list[OptimizationRecommendation]:
                                 tags={},
                             )
                         )
-                except Exception:
-                    pass  # Best effort: ignore this failure.
+                except Exception as error:
+                    # No table details: no finding for this table.
+                    logger.warning("Timestream DescribeTable %s failed: %r", table_name, error)
         except Exception:
             logger.warning("Timestream DescribeDatabase failed %s", {"databaseName": db_name})
 

@@ -68,6 +68,85 @@ def priority_of(monthly_savings: float) -> Priority:
 # ---------------------------------------------------------------- build
 
 
+def _resource_group(resource_id: str, ids: set[str]) -> str:
+    """Shortest id that is this resource or a parent (`cluster` owns `cluster/nodegroup`)."""
+    parents = [item for item in ids if resource_id == item or resource_id.startswith(item + "/")]
+    return min(parents, key=len) if parents else resource_id
+
+
+def _consolidation_clusters(finding: ReportFinding) -> set[str]:
+    if not finding.resource_id.startswith("consolidation/"):
+        return set()
+    raw = finding.current_configuration or ""
+    try:
+        config = json.loads(raw) if raw.startswith("{") else {}
+    except json.JSONDecodeError:
+        return set()
+    names = config.get("clusterNames") or ""
+    if not isinstance(names, str):
+        return set()
+    return {part.strip() for part in names.split(",") if part.strip()}
+
+
+def _counted_ids(findings: Sequence[ReportFinding]) -> set[str]:
+    """Ids of the findings the savings totals add up.
+
+    Waste and right-size findings on one resource (service, region, resource id) are
+    alternatives: an idle instance is removed, so its Graviton or resize saving never comes on
+    top. A parent id also owns child ids (`cluster` and `cluster/nodegroup`). Only the largest
+    one counts, waste first on a tie. An EKS consolidation finding is an alternative to the
+    named clusters' own findings: the larger of those two totals counts. Commitments are kept
+    apart and always count. Every finding stays on the page; only the totals change.
+    """
+    counted: set[str] = set()
+    candidates: list[ReportFinding] = []
+    ids_by_scope: dict[tuple[str, str], set[str]] = {}
+    for f in findings:
+        if f.kind == "governance":
+            continue
+        if f.commitment:
+            counted.add(f.id)
+            continue
+        candidates.append(f)
+        ids_by_scope.setdefault((f.service_name, f.region or ""), set()).add(f.resource_id)
+    best: dict[tuple[str, str, str], ReportFinding] = {}
+    for f in candidates:
+        scope = (f.service_name, f.region or "")
+        key = (*scope, _resource_group(f.resource_id, ids_by_scope[scope]))
+        held = best.get(key)
+        if held is None or (f.monthly_savings, f.kind == "waste") > (
+            held.monthly_savings, held.kind == "waste"
+        ):
+            best[key] = f
+    counted.update(f.id for f in best.values())
+
+    by_id = {f.id: f for f in findings}
+    for cons in [f for f in best.values() if f.resource_id.startswith("consolidation/")]:
+        names = _consolidation_clusters(cons)
+        if not names:
+            continue
+        overlapping = [
+            by_id[fid]
+            for fid in counted
+            if fid != cons.id
+            and fid in by_id
+            and not by_id[fid].commitment
+            and by_id[fid].kind != "governance"
+            and by_id[fid].service_name == cons.service_name
+            and (by_id[fid].region or "") == (cons.region or "")
+            and any(
+                by_id[fid].resource_id == name or by_id[fid].resource_id.startswith(name + "/")
+                for name in names
+            )
+        ]
+        overlap_total = sum(f.monthly_savings for f in overlapping)
+        if cons.monthly_savings >= overlap_total:
+            counted.difference_update(f.id for f in overlapping)
+        else:
+            counted.discard(cons.id)
+    return counted
+
+
 def build_report(
     *,
     account_id: str,
@@ -131,14 +210,18 @@ def build_report(
         findings = _non_prod_last(findings, policy)
         governance = _non_prod_last(governance, policy)
 
+    counted = _counted_ids(findings)
+
     def total(pick: Callable[[ReportFinding], bool]) -> float:
-        return sum((f.monthly_savings for f in findings if pick(f)), 0.0)
+        return sum((f.monthly_savings for f in findings if f.id in counted and pick(f)), 0.0)
 
     waste = total(lambda f: f.kind == "waste")
     right_sizing = total(lambda f: f.kind == "right-size" and not f.commitment)
     commitment = total(lambda f: f.commitment)
-    # Graded like `waste + right_sizing`: every non-commitment, non-governance finding.
-    savings_findings = (f for f in findings if f.kind != "governance" and not f.commitment)
+    # Graded like `waste + right_sizing`: every counted non-commitment finding.
+    savings_findings = (
+        f for f in findings if f.id in counted and f.kind != "governance" and not f.commitment
+    )
     graded: dict[str, float] = {"priced": 0.0, "rate": 0.0, "share": 0.0, "ungraded": 0.0}
     for finding in savings_findings:
         graded[finding.evidence or "ungraded"] += finding.monthly_savings
@@ -623,8 +706,8 @@ def render_html(data: ReportData) -> str:
         '<p class="muted small evidence-split">'
         f"Priced {esc(money(graded.priced, c))} · Rate card {esc(money(graded.rate, c))} · "
         f"Assumed share {esc(money(graded.share, c))} · Ungraded {esc(money(graded.ungraded, c))}"
-        f" — {esc(money(data.savings.total, c))}/mo across all findings. The headline is priced"
-        " plus rate card.</p>"
+        f" — {esc(money(data.savings.total, c))}/mo across all findings, each resource counted"
+        " once at its largest saving. The headline is priced plus rate card.</p>"
     )
     by_priority = {
         p: sum(1 for f in data.findings if f.priority == p) for p in ("high", "medium", "low")

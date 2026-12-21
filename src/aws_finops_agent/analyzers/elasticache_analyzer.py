@@ -163,9 +163,16 @@ class ElastiCacheAnalyzer:
             total_evictions = _sum(evictions)
             avg_net_in = _avg(network_in)
 
-            # 1. Idle detection
+            # No datapoints (new cluster, a failed query, or a memcached cluster without the
+            # memory metric) is no evidence of low use: no idle or downsize finding.
+            has_usage = bool(cpu) and bool(memory)
+
+            # 1. Idle detection. Missing NetworkBytesIn is unknown traffic, not zero.
             if (
-                avg_cpu < 5
+                has_usage
+                and bool(connections)
+                and bool(network_in)
+                and avg_cpu < 5
                 and avg_mem < 5
                 and avg_conn < 1
                 and avg_net_in < IDLE_NETWORK_BYTES_THRESHOLD
@@ -189,7 +196,7 @@ class ElastiCacheAnalyzer:
                 continue  # no point right-sizing an idle cluster
 
             # 2. Right-size down
-            if avg_cpu < 20 and avg_mem < 30:
+            if has_usage and avg_cpu < 20 and avg_mem < 30:
                 node_family = _node_family(node_type)
                 recommendations.append(
                     RightSizingRecommendation(
@@ -198,6 +205,7 @@ class ElastiCacheAnalyzer:
                         current_configuration=node_type,
                         recommended_configuration=f"Smaller node in {node_family} family",
                         estimated_monthly_savings=cost * DOWNSIZE_SAVINGS_ESTIMATE,
+                        evidence="share",  # assumed fraction: the smaller node is not priced
                         price_source=cost_quote.source,
                         confidence="medium",
                         reasoning=(
@@ -238,6 +246,7 @@ class ElastiCacheAnalyzer:
                             f"Valkey {node_type} (same spec, ~20% lower cost)"
                         ),
                         estimated_monthly_savings=cost * REDIS_TO_VALKEY_SAVINGS_PCT,
+                        evidence="share",  # a fraction of the Redis price, not a Valkey quote
                         price_source=cost_quote.source,
                         confidence="medium",
                         reasoning=(

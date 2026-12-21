@@ -21,19 +21,20 @@ neptune_client = regional_client("neptune")
 cloudwatch_client = regional_client("cloudwatch")
 
 
+# Metric fields are None when there were no datapoints or the query failed: unknown, not 0.
 @dataclass
 class AuroraMetrics:
-    cpu_utilization: float
-    connections: float
-    read_latency: float
-    write_latency: float
+    cpu_utilization: float | None
+    connections: float | None
+    read_latency: float | None
+    write_latency: float | None
 
 
 @dataclass
 class NeptuneMetrics:
-    cpu_utilization: float
-    connections: float
-    query_latency: float
+    cpu_utilization: float | None
+    connections: float | None
+    query_latency: float | None
 
 
 def analyze_database_services() -> list[OptimizationRecommendation]:
@@ -94,10 +95,10 @@ def _get_all_aurora_clusters() -> list[dict[str, Any]]:
     return clusters
 
 
-def _average(response: dict[str, Any]) -> float:
+def _average(response: dict[str, Any]) -> float | None:
     datapoints = response.get("Datapoints") or []
     if not datapoints:
-        return 0
+        return None
     return sum(dp.get("Average") or 0 for dp in datapoints) / len(datapoints)
 
 
@@ -132,27 +133,29 @@ def _get_aurora_metrics(cluster_id: str) -> AuroraMetrics:
         )
     except Exception as error:
         logger.warning("Could not fetch Aurora metrics for %s: %s", cluster_id, error)
-        return AuroraMetrics(0, 0, 0, 0)
+        return AuroraMetrics(None, None, None, None)
 
 
 def _analyze_aurora_cluster(
     cluster: dict[str, Any], metrics: AuroraMetrics
 ) -> OptimizationRecommendation | None:
     cluster_id = cluster.get("DBClusterIdentifier")
-    if not cluster_id:
-        return None
+    cpu, connections = metrics.cpu_utilization, metrics.connections
+    if not cluster_id or cpu is None:
+        return None  # CPU unknown: no usage-based finding
 
-    # Check for idle Aurora cluster
-    if metrics.cpu_utilization < 5 and metrics.connections < 1:
+    # Check for idle Aurora cluster (fixed dollar amounts below are guesses: graded share)
+    if connections is not None and cpu < 5 and connections < 1:
         return OptimizationRecommendation(
             resource_id=cluster_id,
             resource_type="AURORA",
             action_type="TERMINATE",
             estimated_monthly_savings=100,  # Approximate minimum Aurora cost
+            evidence="share",
             confidence="HIGH",
             reasoning=(
-                f"Aurora cluster appears idle (CPU: {to_fixed(metrics.cpu_utilization, 1)}%, "
-                f"Connections: {to_fixed(metrics.connections, 0)})"
+                f"Aurora cluster appears idle (CPU: {to_fixed(cpu, 1)}%, "
+                f"Connections: {to_fixed(connections, 0)})"
             ),
             auto_executable=False,
             current_configuration={},
@@ -161,30 +164,32 @@ def _analyze_aurora_cluster(
         )
 
     # Check for right-sizing opportunity
-    if metrics.cpu_utilization < 20:
+    if cpu < 20:
         return OptimizationRecommendation(
             resource_id=cluster_id,
             resource_type="AURORA",
             action_type="RESIZE",
             estimated_monthly_savings=50,  # Approximate savings from downsizing
+            evidence="share",
             confidence="MEDIUM",
             reasoning=(
                 "Aurora cluster has low CPU utilization "
-                f"({to_fixed(metrics.cpu_utilization, 1)}%). Consider downsizing instance class."
+                f"({to_fixed(cpu, 1)}%). Consider downsizing instance class."
             ),
             auto_executable=False,
-            current_configuration={"cpuUtilization": metrics.cpu_utilization},
+            current_configuration={"cpuUtilization": cpu},
             recommended_configuration={"downsizeInstanceClass": True},
             tags={},
         )
 
     # Check for serverless v2 recommendation
-    if cluster.get("EngineMode") == "provisioned" and metrics.cpu_utilization < 30:
+    if cluster.get("EngineMode") == "provisioned" and cpu < 30:
         return OptimizationRecommendation(
             resource_id=cluster_id,
             resource_type="AURORA",
             action_type="MODIFY",
             estimated_monthly_savings=30,  # Approximate savings from serverless v2
+            evidence="share",
             confidence="LOW",
             reasoning=(
                 "Aurora cluster with low utilization. Consider migrating to Aurora Serverless v2 "
@@ -229,27 +234,29 @@ def _get_neptune_metrics(cluster_id: str) -> NeptuneMetrics:
         )
     except Exception as error:
         logger.warning("Could not fetch Neptune metrics for %s: %s", cluster_id, error)
-        return NeptuneMetrics(0, 0, 0)
+        return NeptuneMetrics(None, None, None)
 
 
 def _analyze_neptune_cluster(
     cluster: dict[str, Any], metrics: NeptuneMetrics
 ) -> OptimizationRecommendation | None:
     cluster_id = cluster.get("DBClusterIdentifier")
-    if not cluster_id:
-        return None
+    cpu, connections = metrics.cpu_utilization, metrics.connections
+    if not cluster_id or cpu is None:
+        return None  # CPU unknown: no usage-based finding
 
-    # Check for idle Neptune cluster
-    if metrics.cpu_utilization < 5 and metrics.connections < 1:
+    # Check for idle Neptune cluster (fixed dollar amounts below are guesses: graded share)
+    if connections is not None and cpu < 5 and connections < 1:
         return OptimizationRecommendation(
             resource_id=cluster_id,
             resource_type="NEPTUNE",
             action_type="TERMINATE",
             estimated_monthly_savings=200,  # Approximate minimum Neptune cost
+            evidence="share",
             confidence="HIGH",
             reasoning=(
-                f"Neptune cluster appears idle (CPU: {to_fixed(metrics.cpu_utilization, 1)}%, "
-                f"Connections: {to_fixed(metrics.connections, 0)})"
+                f"Neptune cluster appears idle (CPU: {to_fixed(cpu, 1)}%, "
+                f"Connections: {to_fixed(connections, 0)})"
             ),
             auto_executable=False,
             current_configuration={},
@@ -258,19 +265,20 @@ def _analyze_neptune_cluster(
         )
 
     # Check for right-sizing opportunity
-    if metrics.cpu_utilization < 20:
+    if cpu < 20:
         return OptimizationRecommendation(
             resource_id=cluster_id,
             resource_type="NEPTUNE",
             action_type="RESIZE",
             estimated_monthly_savings=100,  # Approximate savings from downsizing
+            evidence="share",
             confidence="MEDIUM",
             reasoning=(
                 "Neptune cluster has low CPU utilization "
-                f"({to_fixed(metrics.cpu_utilization, 1)}%). Consider downsizing instance class."
+                f"({to_fixed(cpu, 1)}%). Consider downsizing instance class."
             ),
             auto_executable=False,
-            current_configuration={"cpuUtilization": metrics.cpu_utilization},
+            current_configuration={"cpuUtilization": cpu},
             recommended_configuration={"downsizeInstanceClass": True},
             tags={},
         )

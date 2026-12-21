@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from aws_finops_agent.analyzers.fargate_analyzer import recommend_fargate_size
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.identity import record_identity
 from aws_finops_agent.models import (
@@ -69,6 +70,8 @@ class ServiceMetricsData:
     max_cpu_utilization: float = 0
     avg_memory_utilization: float = 0
     max_memory_utilization: float = 0
+    # False when CPU or memory had no datapoints: the zeros above are then unknown, not idle.
+    measured: bool = False
 
 
 @dataclass
@@ -114,10 +117,18 @@ class ServiceAnalysis:
     task_definition: str
     load_balancers: list[Any]
     metrics: ServiceMetricsData
-    auto_scaling: AutoScalingConfig
+    auto_scaling: AutoScalingConfig | None  # None when the lookup failed
     monthly_cost: float
     price_source: PriceSource
     recommendations: list[str]
+    # Fargate task size from the task definition: (cpu units, memory MB, architecture).
+    fargate_size: tuple[str, str, Literal["x86_64", "arm64"]] | None = None
+
+    @property
+    def resource_id(self) -> str:
+        """`cluster/service`: service names are unique only within a cluster. Every finding
+        on one service uses this id, so the report counts only the largest of them."""
+        return f"{self.cluster_name}/{self.service_name}"
 
 
 @dataclass
@@ -220,12 +231,14 @@ class ECSComprehensiveAnalyzer:
                 result.services.append(service_analysis)
                 result.total_monthly_cost += service_analysis.monthly_cost
 
-                total_cpu += service_analysis.metrics.avg_cpu_utilization
-                total_memory += service_analysis.metrics.avg_memory_utilization
-                metric_count += 1
+                if service_analysis.metrics.measured:
+                    total_cpu += service_analysis.metrics.avg_cpu_utilization
+                    total_memory += service_analysis.metrics.avg_memory_utilization
+                    metric_count += 1
 
                 if (
-                    service_analysis.metrics.avg_cpu_utilization < 30
+                    service_analysis.metrics.measured
+                    and service_analysis.metrics.avg_cpu_utilization < 30
                     and service_analysis.metrics.avg_memory_utilization < 30
                 ):
                     summary.underutilized_services += 1
@@ -249,11 +262,7 @@ class ECSComprehensiveAnalyzer:
 
                 task_analysis = self._analyze_task(task, cluster_name)
                 result.tasks.append(task_analysis)
-
-                # Task-level recommendations
-                task_recs = self._generate_task_recommendations(task_analysis)
-                result.recommendations.extend(task_recs)
-                result.potential_savings += sum(r.estimated_monthly_savings for r in task_recs)
+                # No task-level findings: AWS/ECS has no per-task utilization metric.
 
         logger.info("ECS analysis completed in %dms", (time.monotonic() - start) * 1000)
 
@@ -299,12 +308,9 @@ class ECSComprehensiveAnalyzer:
         # Get metrics for last 7 days
         metrics = self._get_cluster_metrics(cluster_name)
 
-        # Calculate cluster cost (for EC2-based clusters, estimate based on instances)
+        # Container instances are EC2 instances: their cost belongs to the EC2 analyzer.
         monthly_cost = 0.0
         registered = cluster.get("registeredContainerInstancesCount")
-        if registered and registered > 0:
-            for instance in self._get_container_instances(cluster_arn):
-                monthly_cost += self._estimate_ec2_instance_cost(instance)
 
         running_tasks = cluster.get("runningTasksCount")
         capacity_providers = cluster.get("capacityProviders")
@@ -368,10 +374,7 @@ class ECSComprehensiveAnalyzer:
                 describe_response = ecs_client.describe_services(
                     cluster=cluster_arn, services=batch, include=["TAGS"]
                 )
-                batch_services = describe_response.get("services") or []
-                for service in batch_services:
-                    record_identity(id=service.get("serviceName"), tags=service.get("tags") or [])
-                services.extend(batch_services)
+                services.extend(describe_response.get("services") or [])
             return services
         except Exception:
             logger.exception("Failed to get services for cluster %s", cluster_arn)
@@ -383,6 +386,10 @@ class ECSComprehensiveAnalyzer:
         launch_type: str = service.get("launchType") or "EC2"
         running = service.get("runningCount")
 
+        record_identity(
+            id=f"{cluster_name}/{service_name}", name=service_name, tags=service.get("tags") or []
+        )
+
         # Get service metrics
         metrics = self._get_service_metrics(cluster_name, service_name)
 
@@ -390,7 +397,8 @@ class ECSComprehensiveAnalyzer:
         auto_scaling = self._get_service_auto_scaling(service_arn)
 
         # Calculate service cost
-        cost_quote = self._estimate_service_cost(service)
+        fargate_size = self._fargate_size(service)
+        cost_quote = self._estimate_service_cost(service, fargate_size)
 
         # Generate recommendations
         recommendations: list[str] = []
@@ -399,7 +407,8 @@ class ECSComprehensiveAnalyzer:
                 "Service has 0 desired count - consider deletion if no longer needed"
             )
         if (
-            metrics.avg_cpu_utilization < 20
+            metrics.measured
+            and metrics.avg_cpu_utilization < 20
             and metrics.avg_memory_utilization < 20
             and running is not None
             and running > 1
@@ -408,7 +417,12 @@ class ECSComprehensiveAnalyzer:
                 "Service is underutilized - consider reducing task count from "
                 f"{running} to {math.ceil(running / 2)}"
             )
-        if not auto_scaling.enabled and running is not None and running > 3:
+        if (
+            auto_scaling is not None
+            and not auto_scaling.enabled
+            and running is not None
+            and running > 3
+        ):
             recommendations.append(
                 "Service has multiple tasks without auto-scaling - consider enabling "
                 "auto-scaling for cost optimization"
@@ -439,6 +453,7 @@ class ECSComprehensiveAnalyzer:
             monthly_cost=cost_quote.price,
             price_source=cost_quote.source,
             recommendations=recommendations,
+            fargate_size=fargate_size,
         )
 
     def _get_cluster_tasks(
@@ -505,7 +520,7 @@ class ECSComprehensiveAnalyzer:
             for c in task_def.get("containerDefinitions") or []
         ]
 
-        # Get task metrics (if available)
+        # AWS/ECS has no per-task utilization metric; these stay unknown (0).
         metrics = TaskMetrics()
 
         # Calculate task cost
@@ -513,14 +528,6 @@ class ECSComprehensiveAnalyzer:
 
         # Generate recommendations
         recommendations: list[str] = []
-        if _parse_int(cpu) > 2048 and metrics.avg_cpu_utilization < 30:
-            recommendations.append(
-                "Task has high CPU allocation but low utilization - consider reducing CPU units"
-            )
-        if _parse_int(memory) > 4096 and metrics.avg_memory_utilization < 30:
-            recommendations.append(
-                "Task has high memory allocation but low utilization - consider reducing memory"
-            )
         if any(not c.essential and c.cpu and c.cpu > 1024 for c in containers):
             recommendations.append(
                 "Non-essential containers consuming significant CPU - review necessity"
@@ -581,6 +588,7 @@ class ECSComprehensiveAnalyzer:
                 max_cpu_utilization=_js_max(_maxima(cpu_util)),
                 avg_memory_utilization=_calculate_average(mem_util),
                 max_memory_utilization=_js_max(_maxima(mem_util)),
+                measured=bool(cpu_util) and bool(mem_util),
             )
         except Exception as error:
             logger.warning("Failed to get metrics for service %s: %r", service_name, error)
@@ -613,7 +621,7 @@ class ECSComprehensiveAnalyzer:
             logger.warning("No metrics available for %s: %r", metric_name, error)
             return []
 
-    def _get_service_auto_scaling(self, service_arn: str) -> AutoScalingConfig:
+    def _get_service_auto_scaling(self, service_arn: str) -> AutoScalingConfig | None:
         try:
             resource_id = self._extract_resource_id_from_arn(service_arn)
             response = auto_scaling_client.describe_scalable_targets(
@@ -656,8 +664,10 @@ class ECSComprehensiveAnalyzer:
                 target_cpu=tracking(cpu_policy).get("TargetValue") if cpu_policy else None,
                 target_memory=tracking(memory_policy).get("TargetValue") if memory_policy else None,
             )
-        except Exception:
-            return AutoScalingConfig(enabled=False)
+        except Exception as error:
+            # Unknown is not "disabled": no auto-scaling advice for this service.
+            logger.warning("Failed to get auto-scaling for service %s: %r", service_arn, error)
+            return None
 
     @staticmethod
     def _extract_resource_id_from_arn(service_arn: str) -> str:
@@ -665,35 +675,6 @@ class ECSComprehensiveAnalyzer:
         # arn:aws:ecs:region:account-id:service/cluster-name/service-name
         # -> service/cluster-name/service-name
         return service_arn.split(":")[-1]
-
-    def _get_container_instances(self, cluster_arn: str) -> list[dict[str, Any]]:
-        try:
-            instance_arns: list[str] = []
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": 100}
-                if next_token:
-                    params["nextToken"] = next_token
-                list_response = ecs_client.list_container_instances(**params)
-                instance_arns.extend(list_response.get("containerInstanceArns") or [])
-                next_token = list_response.get("nextToken")
-                if not next_token:
-                    break
-            if not instance_arns:
-                return []
-
-            instances: list[dict[str, Any]] = []
-            for i in range(0, len(instance_arns), 100):
-                describe_response = ecs_client.describe_container_instances(
-                    cluster=cluster_arn, containerInstances=instance_arns[i : i + 100]
-                )
-                instances.extend(describe_response.get("containerInstances") or [])
-            return instances
-        except Exception as error:
-            logger.warning(
-                "Failed to get container instances for cluster %s: %r", cluster_arn, error
-            )
-            return []
 
     def _get_task_definition(self, task_definition_arn: str) -> dict[str, Any] | None:
         try:
@@ -703,34 +684,36 @@ class ECSComprehensiveAnalyzer:
             logger.warning("Failed to get task definition %s: %r", task_definition_arn, error)
             return None
 
-    @staticmethod
-    def _estimate_ec2_instance_cost(instance: dict[str, Any]) -> float:
-        # Estimate EC2 instance cost based on instance type
-        # This is a simplified calculation
-        return 50  # Default $50/month per instance
+    def _fargate_size(
+        self, service: dict[str, Any]
+    ) -> tuple[str, str, Literal["x86_64", "arm64"]] | None:
+        """(cpu units, memory MB, architecture) of a Fargate service's task definition."""
+        task_definition = service.get("taskDefinition")
+        if (service.get("launchType") or "EC2") != "FARGATE" or not task_definition:
+            return None
+        task_def = self._get_task_definition(task_definition)
+        if not task_def:
+            return None
+        cpu = _parse_int(task_def.get("cpu") or "256")
+        memory_mb = _parse_int(task_def.get("memory") or "512")
+        runtime_platform = task_def.get("runtimePlatform") or {}
+        arch: Literal["x86_64", "arm64"] = (
+            "arm64" if runtime_platform.get("cpuArchitecture") == "ARM64" else "x86_64"
+        )
+        return js_str(cpu), js_str(memory_mb), arch
 
-    def _estimate_service_cost(self, service: dict[str, Any]) -> PriceQuote:
+    def _estimate_service_cost(
+        self,
+        service: dict[str, Any],
+        fargate_size: tuple[str, str, Literal["x86_64", "arm64"]] | None,
+    ) -> PriceQuote:
         launch_type = service.get("launchType") or "EC2"
         task_count = service.get("runningCount") or 0
 
         if launch_type == "FARGATE":
-            # Get task definition to calculate Fargate cost
-            task_definition = service.get("taskDefinition")
-            if task_definition:
-                task_def = self._get_task_definition(task_definition)
-                if task_def:
-                    cpu = _parse_int(task_def.get("cpu") or "256")
-                    memory_mb = _parse_int(task_def.get("memory") or "512")
-                    runtime_platform = task_def.get("runtimePlatform") or {}
-                    arch: Literal["x86_64", "arm64"] = (
-                        "arm64"
-                        if runtime_platform.get("cpuArchitecture") == "ARM64"
-                        else "x86_64"
-                    )
-                    task_quote = self._estimate_task_cost(
-                        "FARGATE", js_str(cpu), js_str(memory_mb), arch
-                    )
-                    return PriceQuote(task_quote.price * task_count, task_quote.source)
+            if fargate_size:
+                task_quote = self._estimate_task_cost("FARGATE", *fargate_size)
+                return PriceQuote(task_quote.price * task_count, task_quote.source)
             return legacy_price(task_count * 30)  # Fallback estimate
         # EC2 launch type - cost is attributed to cluster
         return legacy_price(0)
@@ -774,7 +757,7 @@ class ECSComprehensiveAnalyzer:
         running = service.running_count
 
         # Underutilized service
-        if m.avg_cpu_utilization < 20 and m.avg_memory_utilization < 20 and running > 1:
+        if m.measured and m.avg_cpu_utilization < 20 and m.avg_memory_utilization < 20 and running > 1:
             recommended_count = max(1, math.ceil(running / 2))
             savings = (service.monthly_cost * (running - recommended_count)) / running
             cpu_text = to_fixed(m.avg_cpu_utilization, 1)
@@ -782,7 +765,7 @@ class ECSComprehensiveAnalyzer:
 
             recommendations.append(
                 RightSizingRecommendation(
-                    resource_id=service.service_name,
+                    resource_id=service.resource_id,
                     resource_type="ECS Service",
                     current_configuration=(
                         f"{running} tasks ({cpu_text}% CPU, {mem_text}% Memory)"
@@ -791,6 +774,7 @@ class ECSComprehensiveAnalyzer:
                         f"{recommended_count} tasks - Reduce due to low utilization"
                     ),
                     estimated_monthly_savings=savings,
+                    evidence="share",  # halving the task count is assumed, not measured
                     price_source=service.price_source,
                     confidence="high",
                     reasoning=(
@@ -809,39 +793,56 @@ class ECSComprehensiveAnalyzer:
                 )
             )
 
-        # Idle service (0 tasks)
-        if service.desired_count == 0 and running == 0:
+        # Smaller Fargate task size (an alternative to fewer tasks on the same cost)
+        size = service.fargate_size
+        sized = (
+            recommend_fargate_size(
+                _parse_int(size[0]),
+                _parse_int(size[1]) / 1024,
+                avg_cpu=m.avg_cpu_utilization,
+                max_cpu=m.max_cpu_utilization,
+                avg_memory=m.avg_memory_utilization,
+                max_memory=m.max_memory_utilization,
+            )
+            if m.measured and size and running > 0
+            else None
+        )
+        if size and sized:
+            new_cpu, new_memory_gb, size_reason = sized
+            new_size = (js_str(new_cpu), js_str(new_memory_gb * 1024), size[2])
+            new_quote = self._estimate_task_cost("FARGATE", *new_size)
+            old_quote = self._estimate_task_cost("FARGATE", *size)
             recommendations.append(
                 RightSizingRecommendation(
-                    resource_id=service.service_name,
-                    resource_type="ECS",
+                    resource_id=service.resource_id,
+                    resource_type="ECS Service",
                     current_configuration=(
-                        f"Service: {service.service_name}, desiredCount: 0, "
-                        f"status: {service.status}"
+                        f"{running} Fargate tasks of {size[0]} CPU / {size[1]} MB"
                     ),
-                    recommended_configuration="Delete unused service",
-                    estimated_monthly_savings=10,
-                    price_source="legacy-table",
-                    confidence="high",
+                    recommended_configuration=(
+                        f"{new_size[0]} CPU / {new_size[1]} MB per task"
+                    ),
+                    estimated_monthly_savings=(old_quote.price - new_quote.price) * running,
+                    price_source=combined_source(old_quote, new_quote),
+                    confidence="medium",
                     reasoning=(
-                        "Service has 0 desired count and is not running any tasks. Consider "
-                        "deletion if no longer needed."
+                        f"Service {service.service_name} (service-level average across its "
+                        f"tasks): {size_reason}."
                     ),
                     metrics={
-                        "cpuUtilization": 0,
-                        "memoryUtilization": 0,
-                        "networkUtilization": 0,
-                        "storageUtilization": 0,
+                        "cpuUtilization": m.avg_cpu_utilization,
+                        "memoryUtilization": m.avg_memory_utilization,
+                        "peakUtilization": max(m.max_cpu_utilization, m.max_memory_utilization),
                     },
                 )
             )
 
         # Auto-scaling recommendation
-        if not service.auto_scaling.enabled and running > 3:
+        if service.auto_scaling is not None and not service.auto_scaling.enabled and running > 3:
             recommended_min = max(1, math.floor(running / 2))
             recommendations.append(
                 RightSizingRecommendation(
-                    resource_id=service.service_name,
+                    resource_id=service.resource_id,
                     resource_type="ECS",
                     current_configuration=(
                         f"Service: {service.service_name}, taskCount: {running}, "
@@ -871,59 +872,19 @@ class ECSComprehensiveAnalyzer:
 
         return recommendations
 
-    def _generate_task_recommendations(
-        self, task: TaskAnalysis
-    ) -> list[RightSizingRecommendation]:
-        recommendations: list[RightSizingRecommendation] = []
-        task_cpu = _parse_int(task.cpu)
-
-        # Over-provisioned CPU
-        if task_cpu > 2048 and task.metrics.avg_cpu_utilization < 30:
-            recommended_cpu = max(256, math.floor(task_cpu / 2))
-            savings = (task.monthly_cost * (task_cpu - recommended_cpu)) / task_cpu
-
-            recommendations.append(
-                RightSizingRecommendation(
-                    resource_id=task.task_arn,
-                    resource_type="ECS",
-                    current_configuration=(
-                        f"CPU: {task.cpu}, Memory: {task.memory}, LaunchType: {task.launch_type}"
-                    ),
-                    recommended_configuration=(
-                        f"CPU: {recommended_cpu} - Reduce CPU allocation due to low utilization"
-                    ),
-                    estimated_monthly_savings=savings,
-                    price_source=task.price_source,
-                    confidence="medium",
-                    reasoning=(
-                        f"Task has {task.cpu} CPU units but avg "
-                        f"{to_fixed(task.metrics.avg_cpu_utilization, 1)}% utilization. Can "
-                        f"reduce to {recommended_cpu} units."
-                    ),
-                    metrics={
-                        "cpuUtilization": task.metrics.avg_cpu_utilization,
-                        "memoryUtilization": task.metrics.avg_memory_utilization,
-                        "averageUtilization": task.metrics.avg_cpu_utilization,
-                        "peakUtilization": task.metrics.avg_cpu_utilization * 1.5,
-                    },
-                )
-            )
-
-        return recommendations
-
     @staticmethod
     def _detect_service_waste(service: ServiceAnalysis) -> WasteDetectionResult | None:
-        m = service.metrics
-
+        # An underutilized service is advice (see the right-sizing recommendation), not
+        # waste at its full cost.
         # Idle service
         if service.desired_count == 0 and service.running_count == 0:
             return WasteDetectionResult(
-                resource_id=service.service_name,
+                resource_id=service.resource_id,
                 resource_type="ECS_SERVICE",
                 waste_type="idle",
                 severity="medium",
-                estimated_monthly_cost=10,
-                price_source="legacy-table",
+                # No running tasks: nothing billed for the service itself.
+                estimated_monthly_cost=0,
                 description=(
                     f'ECS service "{service.service_name}" has 0 desired count and no running '
                     "tasks"
@@ -931,31 +892,6 @@ class ECSComprehensiveAnalyzer:
                 recommendation=(
                     "Delete the service if no longer needed, or update service if it was scaled "
                     "down temporarily"
-                ),
-                auto_remediable=False,
-            )
-
-        # Underutilized service
-        if (
-            m.avg_cpu_utilization < 15
-            and m.avg_memory_utilization < 15
-            and service.running_count > 0
-        ):
-            return WasteDetectionResult(
-                resource_id=service.service_name,
-                resource_type="ECS_SERVICE",
-                waste_type="oversized",
-                severity="medium",
-                estimated_monthly_cost=service.monthly_cost,
-                price_source=service.price_source,
-                description=(
-                    f'ECS service "{service.service_name}" is significantly underutilized '
-                    f"(CPU: {to_fixed(m.avg_cpu_utilization, 1)}%, "
-                    f"Memory: {to_fixed(m.avg_memory_utilization, 1)}%)"
-                ),
-                recommendation=(
-                    "Reduce task count, rightsize task definition (CPU/memory), or consider "
-                    "consolidating with other services"
                 ),
                 auto_remediable=False,
             )

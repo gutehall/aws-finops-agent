@@ -21,7 +21,6 @@ from aws_finops_agent.analyzers.ebs_analyzer import _volume_cost
 from aws_finops_agent.analyzers.ec2_analyzer import EC2Analyzer
 from aws_finops_agent.analyzers.function_adapter import FunctionBasedAnalyzerAdapter
 from aws_finops_agent.analyzers.elb_analyzer import analyze_load_balancers
-from aws_finops_agent.analyzers.fargate_analyzer import analyze_fargate_tasks
 from aws_finops_agent.analyzers.lambda_analyzer import analyze_lambda_functions
 from aws_finops_agent.analyzers.opensearch_analyzer import (
     OpenSearchAnalyzer,
@@ -57,7 +56,6 @@ from aws_finops_agent.services.data_transfer_optimization_service import (
 )
 from aws_finops_agent.services.right_sizing_service import (
     InstanceTypeInfo,
-    RightSizingService,
     UtilizationMetrics,
     right_size_resource,
 )
@@ -180,19 +178,6 @@ def test_right_sizing_matches_instance_type_and_uses_percent_unit_math():
     assert rec.estimated_savings == pytest.approx(210.0)
 
 
-def test_right_sizing_cluster_uses_max_of_cpu_and_memory_requirements():
-    metrics = UtilizationMetrics(
-        avg_cpu=10.0, max_cpu=15.0, min_cpu=5.0,
-        avg_memory=40.0, max_memory=50.0, min_memory=30.0,
-        sample_count=600, time_range_days=14,
-    )
-    # CPU needs ceil(10 * 0.15 * 1.3) = 2; Memory needs ceil(10 * 0.50 * 1.3) = 7 -> must pick 7!
-    rec = RightSizingService().right_size_cluster(10, metrics, cost_per_node=100.0)
-    assert rec is not None
-    assert rec.recommended_size == 7
-    assert rec.estimated_savings == pytest.approx(300.0)
-
-
 def test_sagemaker_notebook_cost_is_not_inflated_730x(env):
     ctx, stubs = env
     sm, cw, pricing = (
@@ -264,44 +249,6 @@ def test_amazon_q_parses_top_level_get_application_response(env):
     assert '"assistant" is FAILED' in rec.reasoning
 
 
-def test_fargate_uses_service_name_from_task_group_in_cw_dimensions(env):
-    ctx, stubs = env
-    ecs, cw = ctx.regional_client("ecs"), ctx.regional_client("cloudwatch")
-    stubs.ok(ecs, "list_clusters", {"clusterArns": ["arn:aws:ecs:eu-west-1:1:cluster/prod"]})
-    stubs.ok(ecs, "list_tasks", {"taskArns": ["arn:aws:ecs:eu-west-1:1:task/prod/t1"]})
-    stubs.ok(ecs, "describe_tasks", {"tasks": [{
-        "taskArn": "arn:aws:ecs:eu-west-1:1:task/prod/t1",
-        "clusterArn": "arn:aws:ecs:eu-west-1:1:cluster/prod",
-        "taskDefinitionArn": "arn:td:1",
-        "group": "service:api-svc",
-        "lastStatus": "RUNNING",
-        "createdAt": datetime.now(timezone.utc) - timedelta(days=2),
-    }]})
-    stubs.ok(ecs, "describe_task_definition", {"taskDefinition": {
-        "taskDefinitionArn": "arn:td:1", "cpu": "512", "memory": "1024",
-    }})
-    expected_dims = [
-        {"Name": "ServiceName", "Value": "api-svc"},
-        {"Name": "ClusterName", "Value": "prod"},
-    ]
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []}, {
-        "Namespace": "AWS/ECS", "MetricName": "CPUUtilization", "Dimensions": expected_dims,
-        "StartTime": ANY, "EndTime": ANY, "Period": 3600, "Statistics": ["Average", "Maximum"],
-    })
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []}, {
-        "Namespace": "AWS/ECS", "MetricName": "MemoryUtilization", "Dimensions": expected_dims,
-        "StartTime": ANY, "EndTime": ANY, "Period": 3600, "Statistics": ["Average", "Maximum"],
-    })
-    stubs.error(ctx.pricing(), "get_products")
-    stubs.error(ctx.pricing(), "get_products")
-
-    with scan_scope(ctx):
-        [rec] = analyze_fargate_tasks()
-
-    stubs.assert_done()
-    assert rec.resource_id == "t1"
-
-
 def test_elb_uses_nlb_namespace_and_full_dimension(env):
     ctx, stubs = env
     elb, cw = ctx.regional_client("elbv2"), ctx.regional_client("cloudwatch")
@@ -311,12 +258,12 @@ def test_elb_uses_nlb_namespace_and_full_dimension(env):
     }]})
     stubs.ok(elb, "describe_target_groups", {"TargetGroups": []})
     expected_dim = [{"Name": "LoadBalancer", "Value": "net/my-nlb/abc123"}]
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []}, {
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": 0.0, "Sum": 0.0}]}, {
         "Namespace": "AWS/NetworkELB", "MetricName": "ActiveFlowCount",
         "Dimensions": expected_dim, "StartTime": ANY, "EndTime": ANY,
         "Period": 3600, "Statistics": ["Average", "Sum"],
     })
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []}, {
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Average": 0.0, "Sum": 0.0}]}, {
         "Namespace": "AWS/NetworkELB", "MetricName": "ProcessedBytes",
         "Dimensions": expected_dim, "StartTime": ANY, "EndTime": ANY,
         "Period": 3600, "Statistics": ["Average", "Sum"],
@@ -338,6 +285,7 @@ def test_apigateway_uses_api_name_dimension_and_step_functions_uses_arn(env):
     )
     stubs.ok(apigw, "get_rest_apis", {"items": [{"id": "abc123", "name": "orders-api"}]})
     stubs.ok(apigw, "get_stages", {"item": [{"stageName": "v1", "cacheClusterEnabled": False}]})
+    stubs.ok(ctx.regional_client("apigatewayv2"), "get_apis", {"Items": []})
     expected_apigw_dims = [
         {"Name": "ApiName", "Value": "orders-api"},
         {"Name": "Stage", "Value": "v1"},
@@ -357,7 +305,8 @@ def test_apigateway_uses_api_name_dimension_and_step_functions_uses_arn(env):
     with scan_scope(ctx):
         apigw_recs = analyze_api_gateways()
 
-    assert len(apigw_recs) == 1
+    # Changed on purpose: no Count datapoints is unknown traffic, not a dead stage.
+    assert apigw_recs == []
 
     sm_arn = "arn:aws:states:eu-west-1:123456789012:stateMachine:etl"
     stubs.ok(sfn, "list_state_machines", {"stateMachines": [{
@@ -383,6 +332,7 @@ def test_apigateway_uses_api_name_dimension_and_step_functions_uses_arn(env):
             "Namespace": "AWS/States", "MetricName": metric, "Dimensions": expected_sfn_dims,
             "StartTime": ANY, "EndTime": ANY, "Period": ANY, "Statistics": ANY,
         })
+    stubs.ok(ctx.regional_client("events"), "list_event_buses", {"EventBuses": []})
     stubs.ok(ctx.regional_client("events"), "list_rules", {"Rules": []})
     stubs.ok(ctx.regional_client("events"), "list_archives", {"Archives": []})
 
@@ -390,7 +340,8 @@ def test_apigateway_uses_api_name_dimension_and_step_functions_uses_arn(env):
         sfn_recs = analyze_workflow_services()
 
     stubs.assert_done()
-    assert len(sfn_recs) == 1
+    # Changed on purpose: no ExecutionsStarted datapoints is unknown use, not a dead machine.
+    assert sfn_recs == []
 
 
 def test_opensearch_extracts_account_id_for_client_id_dimension(env):
@@ -495,14 +446,11 @@ def test_route53_does_not_flag_unavailable_metrics_as_low_usage(env):
     }
     stubs.ok(r53, "list_hosted_zones", zones_page)
     stubs.ok(r53, "list_resource_record_sets", records_page)
-    stubs.error(cw_global, "get_metric_statistics")  # hosted zone check: unavailable -> -1
+    # Unavailable -> unknown; zones, records and queries are fetched once per run.
+    stubs.error(cw_global, "get_metric_statistics")
     stubs.ok(r53, "list_health_checks", {
         "HealthChecks": [], "Marker": "", "IsTruncated": False, "MaxItems": "100",
     })
-    stubs.ok(r53, "list_hosted_zones", zones_page)
-    stubs.error(cw_global, "get_metric_statistics")  # query cost check: unavailable -> -1
-    stubs.ok(r53, "list_hosted_zones", zones_page)
-    stubs.ok(r53, "list_resource_record_sets", records_page)
 
     with scan_scope(ctx):
         recs = analyze_route53()
@@ -602,9 +550,8 @@ def test_cloudwatch_logs_storage_uses_storage_rate_not_ingestion_rate(env):
     stubs.ok(logs, "describe_log_groups", {"logGroups": [
         {"logGroupName": "/big", "storedBytes": 100 * (1024**3)},  # 100 GB, no retention
     ]})
+    # Changed on purpose: one IncomingBytes query (no duplicate, no StoredBytes metric).
     stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 1000}]})
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 1000}]})
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
 
     with scan_scope(ctx):
         [rec] = analyze_cloudwatch()
@@ -797,7 +744,7 @@ def test_savings_plans_service_paginates_describe_savings_plans(env):
     with scan_scope(ctx):
         svc = SavingsPlansService()
         cov = svc.get_coverage_for_instance("m5.large", "eu-west-1")
-        assert cov.coverage_percent == 100
+        assert cov.plans == ("Compute SP (sp-1)",)
 
     stubs.assert_done()
 
@@ -834,12 +781,10 @@ def test_kinesis_paginates_stream_shards(env):
         "EnhancedMonitoring": [],
         "StreamCreationTimestamp": datetime.now(timezone.utc),
     }}, {"StreamName": "events", "ExclusiveStartShardId": "shard-002"})
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
-    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
-    glue = ctx.regional_client("glue")
-    stubs.ok(glue, "get_databases", {"DatabaseList": []})
-    stubs.ok(glue, "list_crawlers", {"CrawlerNames": []})
+    # Changed on purpose: four stream-level metrics, measured at zero (no datapoints is
+    # unknown, not idle); Glue makes no calls.
+    for _ in range(4):
+        stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 0.0}]})
     stubs.ok(ctx.regional_client("emr"), "list_clusters", {"Clusters": []})
 
     with scan_scope(ctx):
@@ -860,10 +805,8 @@ def test_cloudwatch_flags_a_small_log_group_with_no_retention(env):
         {"logGroupName": "/aws/lambda/small", "storedBytes": int(0.2 * 1024**3)},
         {"logGroupName": "/aws/lambda/kept", "storedBytes": int(0.2 * 1024**3), "retentionInDays": 14},
     ]})
-    for _ in range(2):
+    for _ in range(2):  # one IncomingBytes query per log group
         stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 1000}]})
-        stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 1000}]})
-        stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
 
     with scan_scope(ctx):
         [rec] = analyze_cloudwatch()

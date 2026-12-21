@@ -1,8 +1,12 @@
 """ECR Analyzer.
 
 Analyzes Amazon ECR repositories for cost optimization opportunities:
-- Unused repositories (no images or very old images)
-- Repositories with stale images that should be cleaned up
+- Unused repositories (no images, or no push and no pull within the stale window)
+- Repositories without a lifecycle policy that hold stale images
+
+Sizes come from `imageSizeInBytes` in DescribeImages, and pulls from `lastRecordedPullTime`.
+Images that share layers are stored once, so a summed size is an upper bound: those savings
+are graded share.
 """
 
 from __future__ import annotations
@@ -10,7 +14,7 @@ from __future__ import annotations
 import logging
 import math
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Any
 
 from aws_finops_agent.aws.scan_scope import regional_client
@@ -21,10 +25,11 @@ from aws_finops_agent.utils.js_number import to_fixed
 logger = logging.getLogger(__name__)
 
 ecr_client = regional_client("ecr")
-cloudwatch_client = regional_client("cloudwatch")
 
 _INT_PREFIX = re.compile(r"[+-]?\d+")
 _DAY_SECONDS = 60 * 60 * 24
+_GB = 1024 * 1024 * 1024
+STORAGE_PER_GB_MONTH = 0.10  # ECR list price per GB-month
 
 
 def _stale_days() -> int:
@@ -90,6 +95,29 @@ def _days_ago(now: datetime, then: datetime) -> int:
     return math.floor((now - then).total_seconds() / _DAY_SECONDS)
 
 
+def _has_lifecycle_policy(repository_name: str) -> bool | None:
+    """Whether the repository has a lifecycle policy; None when the lookup failed."""
+    try:
+        ecr_client.get_lifecycle_policy(repositoryName=repository_name)
+        return True
+    except Exception as error:
+        code = (getattr(error, "response", None) or {}).get("Error", {}).get("Code")
+        if code == "LifecyclePolicyNotFoundException":
+            return False
+        logger.warning("Could not read the ECR lifecycle policy of %s: %r", repository_name, error)
+        return None
+
+
+def _last_used(image: dict[str, Any]) -> datetime | None:
+    """The image's latest push or recorded pull."""
+    times = [t for t in (image.get("imagePushedAt"), image.get("lastRecordedPullTime")) if t]
+    return max(times) if times else None
+
+
+def _size_gb(images: list[dict[str, Any]]) -> float:
+    return sum(img.get("imageSizeInBytes") or 0 for img in images) / _GB
+
+
 def _analyze_repository(
     repo: dict[str, Any], images: list[dict[str, Any]], stale_days: int
 ) -> list[OptimizationRecommendation]:
@@ -126,96 +154,85 @@ def _analyze_repository(
     now = datetime.now(timezone.utc)
     diff_days_newest = _days_ago(now, max(push_dates))
     diff_days_oldest = _days_ago(now, min(push_dates))
+    used = [t for t in (_last_used(img) for img in images) if t]
+    last_used_days = _days_ago(now, max(used))
+    pulls = [img["lastRecordedPullTime"] for img in images if img.get("lastRecordedPullTime")]
+    last_pull_days = _days_ago(now, max(pulls)) if pulls else None
 
-    # Estimate storage size from CloudWatch metrics (optional, best-effort)
-    size_gb = _get_estimated_repository_size(repository_name) / (1024 * 1024 * 1024)
-    size_config = float(to_fixed(size_gb, 2)) if math.isfinite(size_gb) else None
+    size_gb = _size_gb(images)
 
-    # Unused / very stale repository
-    if diff_days_newest >= stale_days:
+    def configuration(size: float) -> dict[str, Any]:
+        return {
+            "repositoryName": repository_name,
+            "imageCount": len(images),
+            "lastImagePushedDaysAgo": diff_days_newest,
+            "oldestImagePushedDaysAgo": diff_days_oldest,
+            "lastImagePulledDaysAgo": last_pull_days,
+            "sizeGB": float(to_fixed(size, 2)),
+        }
+
+    # Unused repository: no push and no recorded pull within the stale window
+    if last_used_days >= stale_days:
+        pull_text = (
+            f"last pulled {last_pull_days} days ago" if last_pull_days is not None
+            else "no recorded pulls"
+        )
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=resource_id,
                 resource_type="ECR",
-                current_configuration={
-                    "repositoryName": repository_name,
-                    "imageCount": len(images),
-                    "lastImagePushedDaysAgo": diff_days_newest,
-                    "oldestImagePushedDaysAgo": diff_days_oldest,
-                    "sizeGB": size_config,
-                },
+                current_configuration=configuration(size_gb),
                 recommended_configuration={
                     "action": "Delete repository or prune all images",
                     "targetRetentionDays": stale_days,
                 },
-                estimated_monthly_savings=size_gb * 0.10,  # ~$0.10/GB-month ballpark
+                estimated_monthly_savings=size_gb * STORAGE_PER_GB_MONTH,
+                evidence="share",  # summed image sizes: shared layers are counted twice
                 confidence="MEDIUM",
                 action_type="TERMINATE",
                 reasoning=(
                     f'ECR repository "{repository_name}" has no new images in {diff_days_newest} '
-                    f"days and {len(images)} total images. Consider deleting or cleaning up to "
-                    "reduce storage and scanning costs."
+                    f"days ({pull_text}) and {len(images)} total images. Consider deleting or "
+                    "cleaning up to reduce storage and scanning costs."
                 ),
                 auto_executable=False,
                 tags={},
             )
         )
-    elif diff_days_oldest >= stale_days:
-        # Repository is active, but contains very old images: suggest lifecycle policy
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=resource_id,
-                resource_type="ECR",
-                current_configuration={
-                    "repositoryName": repository_name,
-                    "imageCount": len(images),
-                    "lastImagePushedDaysAgo": diff_days_newest,
-                    "oldestImagePushedDaysAgo": diff_days_oldest,
-                    "sizeGB": size_config,
-                },
-                recommended_configuration={
-                    "action": "Enable ECR lifecycle policy",
-                    "policyExample": (
-                        f"Expire images older than {stale_days} days or keep last N images per tag"
-                    ),
-                },
-                estimated_monthly_savings=size_gb * 0.10,  # ~$0.10/GB-month ballpark
-                confidence="MEDIUM",
-                action_type="MODIFY",
-                reasoning=(
-                    f'ECR repository "{repository_name}" has images older than {stale_days} '
-                    "days. Configure an ECR lifecycle policy to automatically clean up stale "
-                    "images and reduce storage costs."
-                ),
-                auto_executable=False,
-                tags={},
-            )
-        )
+        return recommendations
 
+    # Active repository with images neither pushed nor pulled in the window
+    stale = [
+        img for img in images
+        if (t := _last_used(img)) is not None and _days_ago(now, t) >= stale_days
+    ]
+    if not stale or _has_lifecycle_policy(repository_name) is not False:
+        return recommendations  # nothing stale, a policy exists, or the policy is unknown
+    stale_gb = _size_gb(stale)
+    recommendations.append(
+        OptimizationRecommendation(
+            resource_id=resource_id,
+            resource_type="ECR",
+            current_configuration={**configuration(size_gb), "staleImageCount": len(stale)},
+            recommended_configuration={
+                "action": "Enable ECR lifecycle policy",
+                "policyExample": (
+                    f"Expire images older than {stale_days} days or keep last N images per tag"
+                ),
+                "staleSizeGB": float(to_fixed(stale_gb, 2)),
+            },
+            estimated_monthly_savings=stale_gb * STORAGE_PER_GB_MONTH,
+            evidence="share",  # summed image sizes: shared layers are counted twice
+            confidence="MEDIUM",
+            action_type="MODIFY",
+            reasoning=(
+                f'ECR repository "{repository_name}" has no lifecycle policy and {len(stale)} '
+                f"image(s) neither pushed nor pulled in {stale_days} days. Configure an ECR "
+                "lifecycle policy to automatically clean up stale images and reduce storage "
+                "costs."
+            ),
+            auto_executable=False,
+            tags={},
+        )
+    )
     return recommendations
-
-
-def _get_estimated_repository_size(repository_name: str) -> float:
-    try:
-        end_time = datetime.now(timezone.utc)
-        start_time = end_time - timedelta(days=7)
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/ECR",
-            MetricName="StorageSizeBytes",
-            Dimensions=[{"Name": "RepositoryName", "Value": repository_name}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=86400,
-            Statistics=["Average"],
-        )
-        datapoints = sorted(
-            response.get("Datapoints") or [],
-            key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
-        )
-        if not datapoints:
-            return 0
-        # Use the newest datapoint as the current size
-        return float(datapoints[-1].get("Average") or 0)
-    except Exception:
-        logger.warning("Could not fetch ECR StorageSizeBytes metrics for %s", repository_name)
-        return 0

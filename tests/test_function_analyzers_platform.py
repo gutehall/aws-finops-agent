@@ -7,7 +7,7 @@ import pytest
 from botocore.exceptions import ClientError
 from botocore.stub import ANY, Stubber
 
-from aws_finops_agent.analyzers import support_analyzer
+from aws_finops_agent.analyzers import SECURITY_TRADE_OFF, support_analyzer
 from aws_finops_agent.analyzers.amazon_q_analyzer import analyze_amazon_q
 from aws_finops_agent.analyzers.analytics_analyzer import analyze_analytics_services
 from aws_finops_agent.analyzers.bedrock_analyzer import analyze_bedrock
@@ -112,35 +112,122 @@ def sums(stubs, cloudwatch, *values):
 # ---------------------------------------------------------------- Analytics
 
 
-def test_analytics_reports_a_waiting_emr_cluster_and_an_unused_kinesis_stream(ctx, stubs):
-    emr, glue = ctx.regional_client("emr"), ctx.regional_client("glue")
+EMR_STATES = ["STARTING", "BOOTSTRAPPING", "RUNNING", "WAITING"]
+
+
+def _idle_hours(stubs, cw, cluster_id, *minimums):
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Minimum": m} for m in minimums]}, {
+        "Namespace": "AWS/ElasticMapReduce", "MetricName": "IsIdle", "StartTime": ANY,
+        "EndTime": ANY, "Period": 3600, "Statistics": ["Minimum"],
+        "Dimensions": [{"Name": "JobFlowId", "Value": cluster_id}],
+    })
+
+
+def test_analytics_reports_an_idle_waiting_emr_cluster_and_an_unused_kinesis_stream(ctx, stubs):
+    emr = ctx.regional_client("emr")
     kinesis, cw = ctx.regional_client("kinesis"), ctx.regional_client("cloudwatch")
     stubs.ok(emr, "list_clusters", {"Clusters": [
         {"Id": "j-1", "Status": {"State": "WAITING"}},
-        {"Id": "j-2", "Status": {"State": "TERMINATED"}},
-    ]})
-    stubs.ok(glue, "get_databases", {"DatabaseList": [{"Name": "db"}]})
-    stubs.ok(glue, "list_crawlers", {"CrawlerNames": ["c1"]})
-    stubs.ok(glue, "get_crawler", {"Crawler": {"Name": "c1"}}, {"Name": "c1"})
+        {"Id": "j-2", "Status": {"State": "WAITING"}},  # busy in one hour
+        {"Id": "j-3", "Status": {"State": "RUNNING"}},  # executing a step: never flagged
+    ]}, {"ClusterStates": EMR_STATES})
+    _idle_hours(stubs, cw, "j-1", *([1.0] * 24))
+    stubs.ok(emr, "list_instances", {"Instances": [
+        {"InstanceType": "m5.large", "Market": "ON_DEMAND"},
+        {"InstanceType": "m5.large", "Market": "ON_DEMAND"},
+        {"InstanceType": "m5.large", "Market": "SPOT"},
+    ]}, {"ClusterId": "j-1", "InstanceStates": ["RUNNING"]})
+    stubs.error(ctx.pricing(), "get_products")  # embedded EC2 price
+    _idle_hours(stubs, cw, "j-2", *([1.0] * 30), 0.0)
     stubs.ok(kinesis, "list_streams", {"StreamNames": ["s1"], "HasMoreStreams": False})
     stubs.ok(kinesis, "describe_stream", {"StreamDescription": {
-        "StreamName": "s1", "Shards": [{"ShardId": "a"}, {"ShardId": "b"}],
+        "StreamName": "s1", "Shards": [
+            {"ShardId": "a"}, {"ShardId": "b"},
+            {"ShardId": "old", "SequenceNumberRange": {  # closed: not billed
+                "StartingSequenceNumber": "1", "EndingSequenceNumber": "2"}},
+        ],
     }}, {"StreamName": "s1"})
-    for _ in range(3):
-        sums(stubs, cw)
+    for _ in range(4):
+        sums(stubs, cw, 0)
 
     with scan_scope(ctx):
         emr_rec, kinesis_rec = analyze_analytics_services()
 
     stubs.assert_done()
-    assert (emr_rec.resource_id, emr_rec.resource_type, emr_rec.action_type) == ("j-1", "EMR", "TERMINATE")
-    assert emr_rec.estimated_monthly_savings == 100
+    # Changed on purpose: the cost of the running on-demand instances (EC2 only), not $100,
+    # and only after 24 measured idle hours; MEDIUM.
+    assert (emr_rec.resource_id, emr_rec.action_type, emr_rec.confidence) == (
+        "j-1", "TERMINATE", "MEDIUM",
+    )
+    assert emr_rec.estimated_monthly_savings == pytest.approx(2 * 75.19)
+    assert emr_rec.price_source == "legacy-table"
+    assert emr_rec.current_configuration == {"instanceCount": 3, "idleHours": 24}
+    # Changed on purpose: open shards only; measured zero traffic; MEDIUM (was HIGH).
     assert (kinesis_rec.resource_id, kinesis_rec.action_type) == ("s1", "TERMINATE")
+    assert kinesis_rec.confidence == "MEDIUM"
     assert kinesis_rec.estimated_monthly_savings == pytest.approx(2 * 0.015 * 730)
     assert kinesis_rec.reasoning == (
         "Kinesis stream has no incoming or outgoing records. Stream with 2 shard(s) is "
         "incurring costs."
     )
+
+
+def test_kinesis_missing_record_metrics_is_not_unused(ctx, stubs):
+    emr = ctx.regional_client("emr")
+    kinesis, cw = ctx.regional_client("kinesis"), ctx.regional_client("cloudwatch")
+    stubs.ok(emr, "list_clusters", {"Clusters": []})
+    stubs.ok(kinesis, "list_streams", {"StreamNames": ["s1"], "HasMoreStreams": False})
+    stubs.ok(kinesis, "describe_stream", {"StreamDescription": {
+        "StreamName": "s1", "Shards": [{"ShardId": "a"}, {"ShardId": "b"}],
+        "StreamModeDetails": {"StreamMode": "PROVISIONED"},
+    }}, {"StreamName": "s1"})
+    sums(stubs, cw)  # IncomingRecords: no datapoints
+    sums(stubs, cw)  # GetRecords.Records: no datapoints
+    sums(stubs, cw, 0)  # IncomingBytes: measured zero
+    sums(stubs, cw, 0)  # GetRecords.Bytes: measured zero
+
+    with scan_scope(ctx):
+        assert analyze_analytics_services() == []
+    stubs.assert_done()
+
+
+def test_analytics_skips_unknown_traffic_and_on_demand_streams(ctx, stubs):
+    emr = ctx.regional_client("emr")
+    kinesis, cw = ctx.regional_client("kinesis"), ctx.regional_client("cloudwatch")
+    stubs.ok(emr, "list_clusters", {"Clusters": [{"Id": "j-1", "Status": {"State": "WAITING"}}]})
+    _idle_hours(stubs, cw, "j-1")  # no IsIdle datapoints: unknown
+    stubs.ok(kinesis, "list_streams", {"StreamNames": ["s1", "s2", "s3"], "HasMoreStreams": False})
+    for name, mode in (("s1", "PROVISIONED"), ("s2", "PROVISIONED"), ("s3", "ON_DEMAND")):
+        stubs.ok(kinesis, "describe_stream", {"StreamDescription": {
+            "StreamName": name, "Shards": [{"ShardId": "a"}, {"ShardId": "b"}],
+            "StreamModeDetails": {"StreamMode": mode},
+        }}, {"StreamName": name})
+    stubs.error(cw, "get_metric_statistics")  # s1: query failed
+    for _ in range(4):
+        sums(stubs, cw)  # s2: no datapoints
+    for _ in range(4):
+        sums(stubs, cw, 0)  # s3: measured zero, but on-demand has no shard cost
+
+    with scan_scope(ctx):
+        assert analyze_analytics_services() == []
+    stubs.assert_done()
+
+
+def test_kinesis_right_size_keeps_capacity_for_the_busiest_hour():
+    from aws_finops_agent.analyzers.analytics_analyzer import (
+        KinesisMetrics,
+        _analyze_kinesis_stream,
+    )
+
+    stream = {"StreamName": "s", "Shards": [{"ShardId": str(i)} for i in range(8)]}
+    mb = 1024 * 1024
+    quiet = KinesisMetrics(1000, 1000, mb, 100, mb, mb)
+    [rec] = [_analyze_kinesis_stream(stream, quiet)]
+    assert rec.recommended_configuration == {"shardCount": 4}  # at most halving
+    assert rec.evidence == "share"
+    # Busiest hour writes 3 GB: 3 GB/3600 s is ~0.85 MB/s, so 2 shards at 50% headroom.
+    burst = KinesisMetrics(1000, 1000, 3 * 1024 * mb, 100, 3 * 1024 * mb, mb)
+    assert _analyze_kinesis_stream({**stream, "Shards": stream["Shards"][:2]}, burst) is None
 
 
 # ---------------------------------------------------------------- CloudWatch
@@ -153,8 +240,8 @@ def test_cloudwatch_reports_custom_metrics_and_an_unused_log_group(ctx, stubs):
     ]})
     stubs.ok(cw, "describe_alarms", {"MetricAlarms": []}, {"MaxRecords": 100})
     stubs.ok(logs, "describe_log_groups", {"logGroups": [{"logGroupName": "/app"}]}, {"limit": 50})
-    for _ in range(3):
-        sums(stubs, cw)
+    # Changed on purpose: one IncomingBytes query, measured zero (no datapoints is unknown).
+    sums(stubs, cw, 0)
 
     with scan_scope(ctx):
         metrics, log_group = analyze_cloudwatch()
@@ -162,8 +249,52 @@ def test_cloudwatch_reports_custom_metrics_and_an_unused_log_group(ctx, stubs):
     stubs.assert_done()
     assert metrics.resource_id == "CloudWatch Custom Metrics"
     assert metrics.estimated_monthly_savings == pytest.approx(0.5)
+    assert metrics.evidence == "share"  # assumes every metric above 10,000 can go
     assert metrics.reasoning.startswith("High number of custom metrics (10005).")
     assert (log_group.resource_id, log_group.action_type) == ("/app", "TERMINATE")
+
+
+def test_cloudwatch_pages_all_metrics_and_skips_unmeasured_log_groups(ctx, stubs):
+    cw, logs = ctx.regional_client("cloudwatch"), ctx.regional_client("logs")
+    # More than 10,000 metrics over two pages: the count is no longer capped at 10,000.
+    stubs.ok(cw, "list_metrics", {"Metrics": [{"Namespace": "App/a"}] * 10_000,
+                                  "NextToken": "p2"})
+    stubs.ok(cw, "list_metrics", {"Metrics": [{"Namespace": "App/b"}] * 20}, {"NextToken": "p2"})
+    stubs.ok(cw, "describe_alarms", {"MetricAlarms": [
+        {"AlarmName": f"ok-{i}", "StateValue": "OK"} for i in range(60)
+    ]}, {"MaxRecords": 100})
+    stubs.ok(logs, "describe_log_groups", {"logGroups": [
+        {"logGroupName": "/quiet", "retentionInDays": 7},
+    ]}, {"limit": 50})
+    sums(stubs, cw)  # IncomingBytes: no datapoints, ingestion unknown
+
+    with scan_scope(ctx):
+        [metrics] = analyze_cloudwatch()  # OK alarms are not inactive; /quiet is unknown
+
+    stubs.assert_done()
+    assert metrics.current_configuration == {"customMetricsCount": 10_020}
+    assert metrics.estimated_monthly_savings == pytest.approx(20 * 0.10)
+
+
+def test_cloudwatch_flags_high_standard_ingest_for_infrequent_access(ctx, stubs):
+    cw, logs = ctx.regional_client("cloudwatch"), ctx.regional_client("logs")
+    stubs.ok(cw, "list_metrics", {"Metrics": []})
+    stubs.ok(cw, "describe_alarms", {"MetricAlarms": []}, {"MaxRecords": 100})
+    stubs.ok(logs, "describe_log_groups", {"logGroups": [
+        {"logGroupName": "/busy", "retentionInDays": 14, "storedBytes": 1024, "logGroupClass": "STANDARD"},
+    ]}, {"limit": 50})
+    ingested = 20 * (1024**3)  # 20 GB in 7 days
+    sums(stubs, cw, ingested)
+
+    with scan_scope(ctx):
+        [rec] = analyze_cloudwatch()
+
+    stubs.assert_done()
+    monthly = 20 * 0.50 * (30 / 7)
+    assert rec.resource_id == "/busy"
+    assert rec.evidence == "share"
+    assert rec.estimated_monthly_savings == pytest.approx(monthly * 0.5)
+    assert rec.recommended_configuration == {"logGroupClass": "INFREQUENT_ACCESS"}
 
 
 # ---------------------------------------------------------------- CloudTrail
@@ -188,12 +319,25 @@ def test_cloudtrail_reports_data_events_logs_volume_and_a_non_org_trail(ctx, stu
     assert (logs.estimated_monthly_savings, logs.confidence) == (0, "LOW")
     assert "CloudWatch Logs" in logs.reasoning
     assert (org.estimated_monthly_savings, org.confidence) == (0, "LOW")
+    assert data.reasoning.startswith("Security trade-off: ")
+
+
+def test_cloudtrail_reports_a_multi_region_trail_only_in_its_home_region(ctx, stubs):
+    trail_api = ctx.regional_client("cloudtrail")
+    stubs.ok(trail_api, "list_trails", {"Trails": [{
+        "TrailARN": "arn:aws:cloudtrail:us-east-1:1:trail/org", "Name": "org",
+        "HomeRegion": "us-east-1",
+    }]})
+
+    with scan_scope(ctx):
+        assert analyze_cloudtrail() == []
+    stubs.assert_done()  # no get_trail call outside the home region
 
 
 # ---------------------------------------------------------------- GuardDuty
 
 
-def test_guardduty_reports_s3_protection_cost_and_fast_publishing(ctx, stubs):
+def test_guardduty_reports_s3_protection_cost_as_a_security_trade_off(ctx, stubs):
     gd = ctx.regional_client("guardduty")
     stubs.ok(gd, "list_detectors", {"DetectorIds": ["d1"]}, {"MaxResults": 50})
     stubs.ok(gd, "get_detector", {
@@ -206,16 +350,17 @@ def test_guardduty_reports_s3_protection_cost_and_fast_publishing(ctx, stubs):
     stubs.ok(gd, "list_members", {"Members": []})
 
     with scan_scope(ctx):
-        s3, frequency = analyze_guardduty()
+        # Publishing frequency does not change GuardDuty's bill: no finding for it.
+        [s3] = analyze_guardduty()
 
     stubs.assert_done()
     assert s3.estimated_monthly_savings == pytest.approx(200.5 * 0.3)
     assert s3.evidence == "share"
-    assert s3.reasoning.startswith("GuardDuty S3 protection is costing $200.50/month.")
-    assert s3.current_configuration == {"s3ProtectionEnabled": True, "s3LogsCost": 200.5}
-    assert (frequency.estimated_monthly_savings, frequency.recommended_configuration) == (
-        5, {"findingPublishingFrequency": "ONE_HOUR"},
+    assert s3.reasoning.startswith(
+        "Security trade-off: this saving lowers security coverage. "
+        "GuardDuty S3 protection is costing $200.50/month."
     )
+    assert s3.current_configuration == {"s3ProtectionEnabled": True, "s3LogsCost": 200.5}
 
 
 # ---------------------------------------------------------------- Macie
@@ -259,7 +404,9 @@ def test_macie_not_enabled_gives_no_findings(ctx, stubs):
 # ---------------------------------------------------------------- Config
 
 
-def test_config_reports_global_recording_insufficient_data_and_a_non_active_rule(ctx, stubs):
+def test_config_grades_global_recording_as_share_and_skips_per_rule_dollars(ctx, stubs):
+    # Config bills per rule evaluation, so a rule with insufficient data or one being deleted
+    # has no per-rule saving: no findings for r1.
     config = ctx.regional_client("config")
     stubs.ok(config, "describe_configuration_recorders", {"ConfigurationRecorders": [{
         "name": "default",
@@ -272,24 +419,34 @@ def test_config_reports_global_recording_insufficient_data_and_a_non_active_rule
         "ConfigRuleName": "r1", "ConfigRuleArn": "arn:rule", "ConfigRuleState": "DELETING",
         "Source": {"Owner": "CUSTOM_LAMBDA"},
     }]})
-    stubs.ok(config, "describe_compliance_by_config_rule", {"ComplianceByConfigRules": [
-        {"ConfigRuleName": "r1", "Compliance": {"ComplianceType": "INSUFFICIENT_DATA"}},
-    ]})
 
     with scan_scope(ctx):
-        global_rec, insufficient, inactive = analyze_config()
+        [global_rec] = analyze_config()
 
     stubs.assert_done()
-    assert global_rec.estimated_monthly_savings == 5
+    assert (global_rec.estimated_monthly_savings, global_rec.evidence, global_rec.confidence) == (
+        5, "share", "LOW"
+    )
     assert global_rec.current_configuration == {
         "includeGlobalResourceTypes": True, "region": "eu-west-1",
     }
     assert "recording global resources in eu-west-1." in global_rec.reasoning
-    assert (insufficient.estimated_monthly_savings, insufficient.action_type) == (2, "MODIFY")
-    assert (inactive.action_type, inactive.estimated_monthly_savings) == ("TERMINATE", 1)
-    assert inactive.reasoning == (
-        'Config rule "r1" is not in ACTIVE state (DELETING). Remove if no longer needed.'
-    )
+
+
+def test_config_rule_consolidation_is_a_security_trade_off(ctx, stubs):
+    config = ctx.regional_client("config")
+    stubs.ok(config, "describe_configuration_recorders", {"ConfigurationRecorders": []})
+    stubs.ok(config, "describe_configuration_recorder_status", {"ConfigurationRecordersStatus": []})
+    stubs.ok(config, "describe_config_rules", {"ConfigRules": [
+        {"ConfigRuleName": f"r{n}", "ConfigRuleArn": f"arn:r{n}", "ConfigRuleState": "ACTIVE"}
+        for n in range(51)
+    ]})
+
+    with scan_scope(ctx):
+        [rec] = analyze_config()
+
+    assert rec.evidence == "share"
+    assert rec.reasoning.startswith("Security trade-off: ")
 
 
 # ---------------------------------------------------------------- Inspector
@@ -311,7 +468,9 @@ def test_inspector_reports_wide_ec2_coverage(ctx, stubs):
     stubs.assert_done()
     assert rec.resource_id == "Inspector-EC2-Coverage"
     assert rec.estimated_monthly_savings == pytest.approx(10.02)
-    assert rec.reasoning.startswith("Inspector is scanning 501 EC2 instances.")
+    # Changed on purpose: narrowing scans is a security trade-off with a guessed amount.
+    assert rec.reasoning.startswith(SECURITY_TRADE_OFF + "Inspector is scanning 501 EC2")
+    assert rec.evidence == "share"
 
 
 # ---------------------------------------------------------------- KMS
@@ -360,7 +519,10 @@ def test_waf_reports_no_blocks_and_many_rules(ctx, stubs):
     }}, {"Id": "a1", "Name": "web", "Scope": "REGIONAL"})
     stubs.ok(cw, "get_metric_statistics", {"Datapoints": [{"Sum": 5000}]}, {
         "Namespace": "AWS/WAFV2", "MetricName": "AllowedRequests",
-        "Dimensions": [{"Name": "WebACL", "Value": "web"}, {"Name": "Region", "Value": "eu-west-1"}],
+        "Dimensions": [
+            {"Name": "WebACL", "Value": "web"}, {"Name": "Rule", "Value": "ALL"},
+            {"Name": "Region", "Value": "eu-west-1"},
+        ],
         "StartTime": ANY, "EndTime": ANY, "Period": 86400, "Statistics": ["Sum"],
     })
     sums(stubs, cw)
@@ -375,6 +537,24 @@ def test_waf_reports_no_blocks_and_many_rules(ctx, stubs):
     }
     assert rules.estimated_monthly_savings == pytest.approx(0.6)
     assert '"web" has 12 rules ($12/month for rules).' in rules.reasoning
+    assert rules.reasoning.startswith("Security trade-off: ")
+
+
+def test_waf_without_datapoints_is_not_unused(ctx, stubs):
+    waf, cw = ctx.regional_client("wafv2"), ctx.regional_client("cloudwatch")
+    stubs.ok(waf, "list_web_acls", {"WebACLs": [{"Id": "a1", "Name": "web", "ARN": ACL_ARN}]},
+             {"Scope": "REGIONAL", "Limit": 100})
+    stubs.ok(ctx.global_client("wafv2"), "list_web_acls", {"WebACLs": []},
+             {"Scope": "CLOUDFRONT", "Limit": 100})
+    stubs.ok(waf, "get_web_acl", {"WebACL": {"Id": "a1", "Name": "web", "ARN": ACL_ARN,
+                                             "Rules": []}},
+             {"Id": "a1", "Name": "web", "Scope": "REGIONAL"})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
+    stubs.ok(cw, "get_metric_statistics", {"Datapoints": []})
+
+    with scan_scope(ctx):
+        assert analyze_waf() == []
+    stubs.assert_done()
 
 
 # ---------------------------------------------------------------- X-Ray
@@ -400,6 +580,7 @@ def test_xray_reports_a_high_rate_rule_and_heavy_sampling(ctx, stubs):
         "cost savings."
     )
     assert sampling.reasoning.startswith("X-Ray is sampling ~75.0% of 2.0M requests.")
+    assert (rule.evidence, sampling.evidence) == ("share", "share")  # fixed $20 / $50
 
 
 # ---------------------------------------------------------------- Bedrock
@@ -435,6 +616,8 @@ def test_bedrock_prices_an_expensive_model_and_suggests_all_four_changes(ctx, st
     assert batch.recommended_configuration["estimatedBatchCostUsd"] == "112.50"
     assert cache.estimated_monthly_savings == pytest.approx(3000 * (0.015 - 0.0015))
     assert cache.current_configuration["cacheMissRatePct"] == "100.0"
+    # Assumed fractions (all calls batchable, 30% cacheable, equal quality) are share.
+    assert (efficiency.evidence, batch.evidence, cache.evidence) == ("share", "share", "share")
     assert cross_region.resource_id == "bedrock-cross-region-inference"
     assert cross_region.current_configuration == {"activeModels": [opus], "crossRegionProfiles": 0}
 
@@ -466,6 +649,32 @@ def test_bedrock_prices_a_claude_4_5_inference_profile_as_its_model(ctx, stubs):
     ]
     assert batch.estimated_monthly_savings == pytest.approx(45)
     assert cache.estimated_monthly_savings == pytest.approx(6000 * (0.003 - 0.0003))
+
+
+def test_bedrock_unknown_batch_jobs_and_profiles_give_no_batch_or_cross_region_advice(
+    ctx, stubs
+):
+    cw, bedrock = ctx.regional_client("cloudwatch"), ctx.regional_client("bedrock")
+    opus = "anthropic.claude-3-opus-20240229-v1:0"
+    stubs.ok(cw, "list_metrics", {"Metrics": [
+        {"Namespace": "AWS/Bedrock", "Dimensions": [{"Name": "ModelId", "Value": opus}]},
+    ]}, {"Namespace": "AWS/Bedrock", "MetricName": "Invocations"})
+    stubs.error(bedrock, "list_model_invocation_jobs")
+    stubs.ok(bedrock, "list_inference_profiles", {"inferenceProfileSummaries": [],
+             "nextToken": "p2"}, {"maxResults": 50})
+    stubs.error(bedrock, "list_inference_profiles")  # second page fails: unknown
+    sums(stubs, cw, 10_000_000)  # InputTokens
+    sums(stubs, cw, 1_000_000)  # OutputTokens
+    sums(stubs, cw, 5000)  # Invocations
+    sums(stubs, cw)  # CacheReadInputTokenCount
+    sums(stubs, cw)  # CacheWriteInputTokenCount
+    sums(stubs, cw)  # InvocationLatency
+
+    with scan_scope(ctx):
+        recs = analyze_bedrock()
+
+    stubs.assert_done()
+    assert [r.resource_id for r in recs] == [f"bedrock-model-{opus}", f"bedrock-cache-{opus}"]
 
 
 # ---------------------------------------------------------------- Security Hub
@@ -581,6 +790,7 @@ def test_codebuild_reports_large_compute_and_a_stale_project(ctx, stubs):
 
     stubs.assert_done()
     assert (resize.action_type, resize.estimated_monthly_savings) == ("RESIZE", 15)
+    assert resize.evidence == "share"  # fixed $15, not build minutes
     assert resize.reasoning.startswith('CodeBuild project "p1" uses large compute (BUILD_GENERAL1_LARGE).')
     assert stale.current_configuration == {"lastModified": "2020-01-02T03:04:05.678Z"}
 
@@ -630,6 +840,38 @@ def test_workspaces_reports_a_stopped_workspace(ctx, stubs):
         "runningMode": "ALWAYS_ON",
         "computeType": "PERFORMANCE",
     }
+    assert always_on.evidence == "share"  # fixed $20, not the bundle price
+
+
+def test_workspaces_idle_check_reads_the_last_connection(ctx, stubs):
+    workspaces = ctx.regional_client("workspaces")
+    stubs.ok(workspaces, "describe_workspaces", {"Workspaces": [
+        {"WorkspaceId": f"ws-{n}", "DirectoryId": "d-12345678", "State": "AVAILABLE"}
+        for n in (1, 2, 3)
+    ]})
+    stubs.ok(workspaces, "describe_workspaces_connection_status", {"WorkspacesConnectionStatus": [
+        {"WorkspaceId": "ws-1", "LastKnownUserConnectionTimestamp": NOW - timedelta(days=45)},
+        {"WorkspaceId": "ws-2", "LastKnownUserConnectionTimestamp": NOW - timedelta(days=2)},
+        {"WorkspaceId": "ws-3"},  # never connected: unknown, not idle
+    ]}, {"WorkspaceIds": ["ws-1", "ws-2", "ws-3"]})
+
+    with scan_scope(ctx):
+        [idle] = analyze_workspaces()
+
+    stubs.assert_done()
+    assert (idle.resource_id, idle.estimated_monthly_savings, idle.evidence) == ("ws-1", 30, "share")
+    assert idle.reasoning.startswith("WorkSpace ws-1 has no user activity for 45 days.")
+
+
+def test_workspaces_connection_status_failure_is_not_idle(ctx, stubs):
+    workspaces = ctx.regional_client("workspaces")
+    stubs.ok(workspaces, "describe_workspaces", {"Workspaces": [
+        {"WorkspaceId": "ws-1", "DirectoryId": "d-12345678", "State": "AVAILABLE"},
+    ]})
+    stubs.error(workspaces, "describe_workspaces_connection_status")
+
+    with scan_scope(ctx):
+        assert analyze_workspaces() == []
 
 
 # ---------------------------------------------------------------- Transfer
@@ -641,6 +883,7 @@ def test_transfer_reports_an_online_server_without_users(ctx, stubs):
              {"MaxResults": 100})
     stubs.ok(transfer, "describe_server", {"Server": {
         "ServerId": SERVER_ID, "Arn": SERVER_ARN, "State": "ONLINE",
+        "IdentityProviderType": "SERVICE_MANAGED", "Protocols": ["SFTP", "FTPS"],
     }}, {"ServerId": SERVER_ID})
     stubs.ok(transfer, "list_users", {"ServerId": SERVER_ID, "Users": []},
              {"ServerId": SERVER_ID, "MaxResults": 100})
@@ -649,10 +892,45 @@ def test_transfer_reports_an_online_server_without_users(ctx, stubs):
         [rec] = analyze_transfer()
 
     stubs.assert_done()
+    # Changed on purpose: priced from the endpoint hours of 2 protocols, not a fixed $25.
     assert (rec.resource_id, rec.action_type, rec.estimated_monthly_savings) == (
-        SERVER_ARN, "MODIFY", 25,
+        SERVER_ARN, "MODIFY", pytest.approx(0.30 * 730 * 2),
     )
+    assert rec.price_source == "legacy-table"
     assert rec.current_configuration == {"userCount": 0, "state": "ONLINE"}
+
+
+@pytest.mark.parametrize("server", [
+    {"State": "ONLINE", "IdentityProviderType": "AWS_LAMBDA"},  # users live in the provider
+    {"State": "ONLINE", "IdentityProviderType": "SERVICE_MANAGED", "list_users": "error"},
+])
+def test_transfer_no_users_finding_needs_a_known_service_managed_user_list(ctx, stubs, server):
+    transfer = ctx.regional_client("transfer")
+    stubs.ok(transfer, "list_servers", {"Servers": [{"ServerId": SERVER_ID, "Arn": SERVER_ARN}]})
+    fields = {k: v for k, v in server.items() if k != "list_users"}
+    stubs.ok(transfer, "describe_server", {"Server": {
+        "ServerId": SERVER_ID, "Arn": SERVER_ARN, **fields,
+    }})
+    if server.get("list_users") == "error":
+        stubs.error(transfer, "list_users")
+
+    with scan_scope(ctx):
+        assert analyze_transfer() == []
+    stubs.assert_done()
+
+
+def test_transfer_offline_server_saves_no_endpoint_hours(ctx, stubs):
+    transfer = ctx.regional_client("transfer")
+    stubs.ok(transfer, "list_servers", {"Servers": [{"ServerId": SERVER_ID, "Arn": SERVER_ARN}]})
+    stubs.ok(transfer, "describe_server", {"Server": {
+        "ServerId": SERVER_ID, "Arn": SERVER_ARN, "State": "OFFLINE",
+        "IdentityProviderType": "SERVICE_MANAGED", "Protocols": ["SFTP"],
+    }})
+
+    with scan_scope(ctx):
+        [rec] = analyze_transfer()
+
+    assert (rec.action_type, rec.estimated_monthly_savings) == ("TERMINATE", 0)
 
 
 # ---------------------------------------------------------------- Outposts
@@ -712,8 +990,11 @@ def test_support_suggests_a_business_to_developer_downgrade_with_global_clients(
     })
     stubs.ok(support, "describe_severity_levels", {"severityLevels": [{"code": "low"}]})
     stubs.error(support, "describe_trusted_advisor_checks")
-    stubs.ok(support, "describe_cases", {"cases": [{"severityCode": "normal"}]}, {
+    stubs.ok(support, "describe_cases", {"cases": [{"severityCode": "normal"}], "nextToken": "p2"}, {
         "includeResolvedCases": True, "afterTime": ANY, "maxResults": 100,
+    })
+    stubs.ok(support, "describe_cases", {"cases": [{"severityCode": "low"}]}, {
+        "includeResolvedCases": True, "afterTime": ANY, "maxResults": 100, "nextToken": "p2",
     })
 
     with scan_scope(ctx):
@@ -723,18 +1004,36 @@ def test_support_suggests_a_business_to_developer_downgrade_with_global_clients(
     assert (rec.resource_id, rec.resource_type, rec.confidence) == (
         "AWS-Support-Plan", "SUPPORT", "LOW",
     )
-    assert rec.estimated_monthly_savings == pytest.approx(500 - 75)
+    # Changed on purpose: Developer is 3% of the bill without the $500 support line (was 3%
+    # of $2500); the failed Trusted Advisor lookup is "unknown", not 0; cases are paged.
+    assert rec.estimated_monthly_savings == pytest.approx(500 - 60)
     assert rec.reasoning == (
-        f"Business Support is costing ~$500/month (period: {label}, AWS bill: $2500). "
-        "Developer Support would cost ~$75/month — saving ~$425/month. "
-        "Utilization: 1 cases in last 90 days, 0 high-severity, 0 Trusted Advisor checks "
-        "accessible. Consider Developer if you have no production workloads requiring 24/7 "
+        f"Business Support is costing ~$500/month (period: {label}, AWS bill without support: "
+        "$2000). Developer Support would cost ~$60/month — saving ~$440/month. "
+        "Utilization: 2 cases in last 90 days, 0 high-severity, Trusted Advisor checks "
+        "unknown. Consider Developer if you have no production workloads requiring 24/7 "
         "support or full Trusted Advisor access."
     )
     assert rec.current_configuration == {
         "plan": "Business", "monthlyCost": "500.00", "totalAWSBill": "2500.00", "period": label,
-        "casesLast90Days": 1, "trustedAdvisorChecks": 0,
+        "casesLast90Days": 2, "trustedAdvisorChecks": "unknown",
     }
+
+
+def test_support_without_case_data_recommends_no_downgrade(ctx, stubs):
+    ce, support = ctx.global_client("ce"), ctx.global_client("support")
+    stubs.ok(ce, "get_cost_and_usage", {"ResultsByTime": [{"Groups": [
+        {"Keys": ["AWS Support (Enterprise)"], "Metrics": {"UnblendedCost": {"Amount": "15000"}}},
+        {"Keys": ["Amazon Elastic Compute Cloud - Compute"],
+         "Metrics": {"UnblendedCost": {"Amount": "20000"}}},
+    ]}]})
+    stubs.ok(support, "describe_severity_levels", {"severityLevels": [{"code": "low"}]})
+    stubs.ok(support, "describe_trusted_advisor_checks", {"checks": []})
+    stubs.error(support, "describe_cases")  # usage unknown, not zero cases
+
+    with scan_scope(ctx):
+        assert analyze_support() == []
+    stubs.assert_done()
 
 
 def test_support_business_tiers_and_enterprise_minimum_text():
@@ -742,12 +1041,37 @@ def test_support_business_tiers_and_enterprise_minimum_text():
     assert support_analyzer._calculate_business_cost(100_000) == pytest.approx(
         1000 + 4900 + 1000
     )
+    # Changed on purpose: the Business estimate uses the bill without the support line.
     rec = support_analyzer._build_downgrade_recommendation(
-        "ENTERPRISE", 15000, 100_000, "May 2026", None,
+        "ENTERPRISE", 15000, 115_000, "May 2026", None,
     )
     assert rec.estimated_monthly_savings == pytest.approx(15000 - 6900)
     assert "(min $15,000/month, period: May 2026)" in rec.reasoning
+    assert "based on your $100000 AWS bill without support" in rec.reasoning
+    assert "a console downgrade does not cancel them" in rec.reasoning
     assert rec.current_configuration["highSeverityCases"] == "unknown"
+
+
+@pytest.mark.parametrize("tz", ["Europe/Stockholm", "Asia/Tokyo", "America/Los_Angeles"])
+def test_support_cost_window_is_the_utc_month_in_any_local_timezone(monkeypatch, tz):
+    import time as time_module
+
+    monkeypatch.setenv("TZ", tz)
+    time_module.tzset()
+    try:
+        # Mid-month and just after a UTC month starts (already a later day east of UTC).
+        assert support_analyzer._last_month_range(datetime(2026, 12, 15, 12, tzinfo=timezone.utc)) == (
+            "2026-11-01", "2026-12-01", "November 2026",
+        )
+        assert support_analyzer._last_month_range(datetime(2027, 1, 1, 0, 30, tzinfo=timezone.utc)) == (
+            "2026-12-01", "2027-01-01", "December 2026",
+        )
+        # The live clock path takes the same UTC route.
+        start, end, _ = support_analyzer._last_month_range()
+        assert start.endswith("-01") and end.endswith("-01")
+    finally:
+        monkeypatch.delenv("TZ")
+        time_module.tzset()
 
 
 def test_support_cost_window_is_the_last_full_month():

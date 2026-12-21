@@ -20,6 +20,39 @@ backup_client = regional_client("backup")
 cloudwatch_client = regional_client("cloudwatch")
 
 _DAY_SECONDS = 60 * 60 * 24
+_GB = 1024 * 1024 * 1024
+# AWS Backup storage per GB-month (warm and cold), and an assumed price per point whose size
+# is not reported. Which old points the owner can delete is a retention choice, so the
+# savings below are graded share.
+_WARM_GB_MONTH = 0.05
+_COLD_GB_MONTH = 0.01
+_ASSUMED_POINT_MONTH = 0.10
+_OLD_POINT_DAYS = 90
+_PLAN_DELETE_AFTER_DAYS = 35
+
+
+def _point_monthly_cost(point: dict[str, Any]) -> float:
+    """Warm rate, or the cold rate once the lifecycle has moved the point to cold storage."""
+    size = point.get("BackupSizeInBytes")
+    if not size:
+        return _ASSUMED_POINT_MONTH
+    cold_at = (point.get("CalculatedLifecycle") or {}).get("MoveToColdStorageAt")
+    is_cold = cold_at is not None and cold_at <= datetime.now(timezone.utc)
+    rate = _COLD_GB_MONTH if is_cold else _WARM_GB_MONTH
+    return float(size) / _GB * rate
+
+
+def _deletable_after(point: dict[str, Any], vault: dict[str, Any], now: datetime, days: int) -> bool:
+    """Older than `days`, not already scheduled for deletion by its lifecycle, and past the
+    vault lock's minimum retention (a locked vault refuses earlier deletes).
+    """
+    created = point.get("CreationDate")
+    if not created or _age_in_days(now, created) <= days:
+        return False
+    if (point.get("CalculatedLifecycle") or {}).get("DeleteAt"):
+        return False
+    min_retention = vault.get("MinRetentionDays") if vault.get("Locked") else None
+    return not (min_retention and _age_in_days(now, created) < min_retention)
 
 
 @dataclass
@@ -35,6 +68,7 @@ def analyze_backup_services() -> list[OptimizationRecommendation]:
 
     recommendations: list[OptimizationRecommendation] = []
     points_by_vault: dict[str, list[dict[str, Any]]] = {}
+    vaults_by_name = {v["BackupVaultName"]: v for v in vaults if v.get("BackupVaultName")}
     for vault in vaults:
         name = vault.get("BackupVaultName")
         if not name:
@@ -49,7 +83,7 @@ def analyze_backup_services() -> list[OptimizationRecommendation]:
 
     for plan in _get_backup_plans():
         try:
-            rec = _analyze_backup_plan(plan, points_by_vault)
+            rec = _analyze_backup_plan(plan, points_by_vault, vaults_by_name)
             if rec:
                 recommendations.append(rec)
         except Exception:
@@ -155,27 +189,20 @@ def _analyze_backup_vault(
 
     now = datetime.now(timezone.utc)
 
-    # Check for vaults with many old recovery points
+    # Check for vaults with many old recovery points that nothing will delete
     old_points = [
-        rp
-        for rp in recovery_points
-        if rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) > 90
+        rp for rp in recovery_points if _deletable_after(rp, vault, now, _OLD_POINT_DAYS)
     ]
     if len(old_points) > 10:
-        # AWS Backup warm storage is ~$0.05/GB-month; fall back to $0.10/point if sizes absent.
-        old_bytes = sum(rp.get("BackupSizeInBytes") or 0 for rp in old_points)
-        if old_bytes > 0:
-            estimated_monthly_cost = (old_bytes / (1024 * 1024 * 1024)) * 0.05
-        else:
-            estimated_monthly_cost = len(old_points) * 0.10
+        estimated_monthly_cost = sum(_point_monthly_cost(rp) for rp in old_points)
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=name,
                 resource_type="BACKUP",
                 action_type="MODIFY",
-                # The old points are the measured waste: bill them at the full storage rate.
+                # Whether these points may go is the owner's retention choice.
                 estimated_monthly_savings=estimated_monthly_cost,
-                evidence="rate",
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
                     f"Backup vault has {len(old_points)} recovery points older than 90 days. "
@@ -228,7 +255,9 @@ def _analyze_backup_vault(
 
 
 def _analyze_backup_plan(
-    plan: dict[str, Any], points_by_vault: dict[str, list[dict[str, Any]]]
+    plan: dict[str, Any],
+    points_by_vault: dict[str, list[dict[str, Any]]],
+    vaults_by_name: dict[str, dict[str, Any]] | None = None,
 ) -> OptimizationRecommendation | None:
     """One finding per plan whose rules never delete recovery points (no delete-after)."""
     plan_id = plan["BackupPlanId"]
@@ -248,27 +277,27 @@ def _analyze_backup_plan(
         if (rp.get("CreatedBy") or {}).get("BackupPlanId") == plan_id
         and (rp.get("CreatedBy") or {}).get("BackupRuleId") == rule.get("RuleId")
     ]
-    # Points older than 90 days belong to the vault check's estimate; price only the newer
-    # ones so the two findings do not count the same storage twice. Same rates as the vault
-    # check: ~$0.05/GB-month warm storage, else $0.10 per point without a size.
+    # The saving is what the recommended delete-after would remove now: points older than
+    # 35 days. Points older than 90 days belong to the vault check, so only the 35-90 day
+    # ones are priced here and the two findings do not count the same storage twice.
     now = datetime.now(timezone.utc)
-    recent = [
-        rp
-        for rp in points
-        if not (rp.get("CreationDate") and _age_in_days(now, rp["CreationDate"]) > 90)
-    ]
-    estimated_monthly_cost = sum(
-        (size / (1024 * 1024 * 1024)) * 0.05 if (size := rp.get("BackupSizeInBytes")) else 0.10
-        for rp in recent
-    )
+    vaults = vaults_by_name or {}
+
+    def removable(rp: dict[str, Any]) -> bool:
+        vault = vaults.get(rp.get("BackupVaultName") or "", {})
+        return _deletable_after(rp, vault, now, _PLAN_DELETE_AFTER_DAYS) and not (
+            _age_in_days(now, rp["CreationDate"]) > _OLD_POINT_DAYS
+        )
+
+    estimated_monthly_cost = sum(_point_monthly_cost(rp) for rp in points if removable(rp))
     rule_names = [str(rule.get("RuleName") or rule.get("RuleId") or "?") for rule in never]
     return OptimizationRecommendation(
         resource_id=plan_id,
         resource_type="BACKUP",
         action_type="MODIFY",
-        # The stored points are the measured waste: bill them at the full storage rate.
+        # Points the recommended delete-after would remove; the retention is a choice.
         estimated_monthly_savings=estimated_monthly_cost,
-        evidence="rate",
+        evidence="share",
         confidence="MEDIUM",
         reasoning=(
             f"Backup plan {plan['BackupPlanName']} has rules that never delete recovery points "
@@ -281,6 +310,6 @@ def _analyze_backup_plan(
             "rulesWithoutDeleteAfter": rule_names,
             "recoveryPointsCount": len(points),
         },
-        recommended_configuration={"deleteAfterDays": 35},
+        recommended_configuration={"deleteAfterDays": _PLAN_DELETE_AFTER_DAYS},
         tags={},
     )

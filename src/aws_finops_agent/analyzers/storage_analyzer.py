@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.s3_analyzer import bucket_region_name
 from aws_finops_agent.aws.scan_scope import current_scan_context, regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.models import OptimizationRecommendation, PriceSource
@@ -24,18 +25,19 @@ s3_client = regional_client("s3")
 cloudwatch_client = regional_client("cloudwatch")
 
 
+# Metric fields are None when there were no datapoints or the query failed: unknown, not 0.
 @dataclass
 class EfsMetrics:
-    size_bytes: float
-    client_connections: float
-    percent_io_limit: float
+    size_bytes: float | None
+    client_connections: float | None
+    percent_io_limit: float | None
 
 
 @dataclass
 class FileSystemMetrics:
-    size_bytes: float
-    iops: float
-    throughput_mbps: float
+    size_bytes: float | None
+    bytes_per_second: float | None  # data read + written, averaged over the window
+    throughput_mbps: float | None
 
 
 def _dynamic_pricing_enabled() -> bool:
@@ -181,13 +183,23 @@ def _get_efs_metrics(file_system_id: str) -> EfsMetrics:
         connections = _datapoints("AWS/EFS", "ClientConnections", dimensions, "Average")
         io_limit = _datapoints("AWS/EFS", "PercentIOLimit", dimensions, "Average")
         return EfsMetrics(
-            size_bytes=_last_average(size),
-            client_connections=_mean_average(connections),
-            percent_io_limit=_mean_average(io_limit),
+            size_bytes=_last_average(size) if size else None,
+            client_connections=_mean_average(connections) if connections else None,
+            percent_io_limit=_mean_average(io_limit) if io_limit else None,
         )
     except Exception:
         logger.warning("Could not fetch EFS metrics for %s", file_system_id)
-        return EfsMetrics(0, 0, 0)
+        return EfsMetrics(None, None, None)
+
+
+def _efs_has_ia_lifecycle(file_system_id: str) -> bool | None:
+    """True when a TransitionToIA lifecycle policy is set; None when the lookup failed."""
+    try:
+        response = efs_client.describe_lifecycle_configuration(FileSystemId=file_system_id)
+    except Exception:
+        logger.warning("Could not read EFS lifecycle configuration for %s", file_system_id)
+        return None
+    return any(p.get("TransitionToIA") for p in response.get("LifecyclePolicies") or [])
 
 
 def _analyze_efs_file_system(
@@ -197,10 +209,12 @@ def _analyze_efs_file_system(
     if not fs_id:
         return None
 
+    if metrics.size_bytes is None:
+        return None  # size unknown: no size-based finding
     size_gb = metrics.size_bytes / (1024 * 1024 * 1024)
     region = (fs.get("AvailabilityZoneName") or "")[:-1] or scan_region()
 
-    # Check for unused EFS (no client connections)
+    # Check for unused EFS (measured: no client connections)
     if metrics.client_connections == 0 and size_gb < 1:
         return OptimizationRecommendation(
             resource_id=fs_id,
@@ -208,9 +222,10 @@ def _analyze_efs_file_system(
             action_type="TERMINATE",
             estimated_monthly_savings=size_gb * 0.30,  # EFS Standard pricing ~$0.30/GB-month
             price_source="legacy-table",
-            confidence="HIGH",
+            confidence="MEDIUM",  # client connections only; I/O is not checked
             reasoning=(
-                f"EFS file system appears unused (no I/O activity, {to_fixed(size_gb, 2)} GB)"
+                f"EFS file system appears unused (no client connections, {to_fixed(size_gb, 2)} "
+                "GB)"
             ),
             auto_executable=False,
             current_configuration={},
@@ -218,9 +233,9 @@ def _analyze_efs_file_system(
             tags={},
         )
 
-    # Check for lifecycle policy recommendation
-    life_cycle_state = fs.get("LifeCycleState")
-    if size_gb > 100 and not (life_cycle_state and "transitioning" in life_cycle_state):
+    # Check for lifecycle policy recommendation (LifeCycleState is the file system state, not
+    # its lifecycle policy: read the policy; an unknown policy gives no recommendation)
+    if size_gb > 100 and _efs_has_ia_lifecycle(fs_id) is False:
         standard_price = 0.30  # Default EFS Standard price
         ia_price = 0.025  # Default EFS Infrequent Access price
         price_source: PriceSource = "legacy-table"
@@ -286,15 +301,18 @@ def _get_fsx_metrics(file_system_id: str) -> FileSystemMetrics:
     try:
         size = _datapoints("AWS/FSx", "StorageBytes", dimensions, "Average")
         reads = _datapoints("AWS/FSx", "DataReadBytes", dimensions, "Sum")
-        total_bytes = sum(dp.get("Sum") or 0 for dp in reads) if reads else 0
+        writes = _datapoints("AWS/FSx", "DataWriteBytes", dimensions, "Sum")
+        if not reads and not writes:
+            return FileSystemMetrics(_last_average(size) if size else None, None, None)
+        total_bytes = sum(dp.get("Sum") or 0 for dp in [*reads, *writes])
         return FileSystemMetrics(
-            size_bytes=_last_average(size),
-            iops=total_bytes / window_seconds,
+            size_bytes=_last_average(size) if size else None,
+            bytes_per_second=total_bytes / window_seconds,
             throughput_mbps=(total_bytes / (1024 * 1024)) / window_seconds,  # MB/s
         )
     except Exception:
         logger.warning("Could not fetch FSx metrics for %s", file_system_id)
-        return FileSystemMetrics(0, 0, 0)
+        return FileSystemMetrics(None, None, None)
 
 
 def _analyze_fsx_file_system(
@@ -304,10 +322,12 @@ def _analyze_fsx_file_system(
     if not fs_id:
         return None
 
+    if metrics.size_bytes is None or metrics.throughput_mbps is None:
+        return None  # size or I/O unknown: no usage-based finding
     size_gb = metrics.size_bytes / (1024 * 1024 * 1024)
 
-    # Check for unused FSx
-    if metrics.iops == 0 and size_gb < 1:
+    # Check for unused FSx (measured: no bytes read or written)
+    if metrics.bytes_per_second == 0 and size_gb < 1:
         return OptimizationRecommendation(
             resource_id=fs_id,
             resource_type="FSX",
@@ -330,7 +350,9 @@ def _analyze_fsx_file_system(
             resource_id=fs_id,
             resource_type="FSX",
             action_type="RESIZE",
-            estimated_monthly_savings=size_gb * 0.05,  # Approximate savings from right-sizing
+            # Guessed $0.05/GB, not a measured price difference
+            estimated_monthly_savings=size_gb * 0.05,
+            evidence="share",
             price_source="legacy-table",
             confidence="MEDIUM",
             reasoning=(
@@ -364,7 +386,7 @@ def _get_all_s3_buckets() -> list[dict[str, Any]]:
 def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | None:
     try:
         location = s3_client.get_bucket_location(Bucket=bucket_name)
-        region = location.get("LocationConstraint") or "us-east-1"
+        region = bucket_region_name(location.get("LocationConstraint"))
 
         # Query AWS/S3 Glacier storage metrics in the bucket's home region
         datapoints = _datapoints(
@@ -410,7 +432,9 @@ def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | No
                 resource_id=bucket_name,
                 resource_type="GLACIER",
                 action_type="MODIFY",
+                # Assumes all of it is rarely accessed; Deep Archive also has a 180-day minimum.
                 estimated_monthly_savings=potential_savings,
+                evidence="share",
                 price_source=price_source,
                 confidence="MEDIUM",
                 reasoning=(

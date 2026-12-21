@@ -50,6 +50,10 @@ class LambdaFunctionMetrics:
     monthly_cost: float
     analysis_date: str
     is_arm: bool = False
+    # False when Invocations had no datapoints: use unknown, not zero.
+    measured: bool = True
+    # False when Duration had no datapoints: duration unknown, not "very fast".
+    duration_measured: bool = True
 
 
 def _get_lambda_pricing() -> dict[str, float]:
@@ -158,6 +162,8 @@ def _get_lambda_metrics(func: dict[str, Any]) -> LambdaFunctionMetrics:
         monthly_cost=monthly_cost,
         analysis_date=datetime.now(timezone.utc).isoformat(),
         is_arm=is_arm,
+        measured=bool(invocations),
+        duration_measured=bool(duration),
     )
 
 
@@ -201,7 +207,13 @@ def _analyze_lambda_function(metrics: LambdaFunctionMetrics) -> OptimizationReco
             action_type="TERMINATE",
             reasoning=(
                 f"Function has had {js_str(metrics.invocation_count)} invocations in the "
-                "last 7 days. Consider removing if no longer needed."
+                "last 7 days. On-demand Lambda bills nothing without invocations"
+                + (
+                    f", so the measured compute cost is ${to_fixed(metrics.monthly_cost, 2)}/month"
+                    if metrics.monthly_cost
+                    else ""
+                )
+                + ". Consider removing if no longer needed."
             ),
             auto_executable=False,
             tags=metrics.tags,
@@ -228,7 +240,9 @@ def _analyze_lambda_function(metrics: LambdaFunctionMetrics) -> OptimizationReco
                     "timeout": metrics.timeout,
                 },
                 estimated_monthly_savings=savings,
-                confidence="HIGH" if metrics.average_duration > 0 else "LOW",
+                # Duration alone does not measure memory use.
+                evidence="share",
+                confidence="MEDIUM",
                 action_type="OPTIMIZE_MEMORY",
                 reasoning=(
                     f"Function averages {to_fixed(metrics.average_duration, 0)}ms execution "
@@ -244,6 +258,9 @@ def _analyze_lambda_function(metrics: LambdaFunctionMetrics) -> OptimizationReco
 
 
 def _should_optimize_memory(metrics: LambdaFunctionMetrics) -> bool:
+    # Need measured invocations and duration: empty metrics are not "very fast".
+    if not metrics.measured or not metrics.duration_measured or metrics.invocation_count <= 0:
+        return False
     # If function is very fast, it might not need much memory
     if metrics.average_duration < 1000 and metrics.memory_size > 256:
         return True
@@ -280,5 +297,5 @@ def _calculate_cost_with_new_memory(metrics: LambdaFunctionMetrics, new_memory: 
 
 
 def _is_dead_function(metrics: LambdaFunctionMetrics) -> bool:
-    # Consider function dead if no invocations in the analysis period
-    return metrics.invocation_count == 0
+    # Measured zero invocations only: no datapoints is unknown use, not a dead function.
+    return metrics.measured and metrics.invocation_count == 0

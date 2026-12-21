@@ -44,7 +44,8 @@ def analyze_xray() -> list[OptimizationRecommendation]:
                     resource_id=rule["RuleARN"],
                     resource_type="XRAY",
                     action_type="MODIFY",
-                    estimated_monthly_savings=20,
+                    estimated_monthly_savings=20,  # fixed guess, not from trace volume
+                    evidence="share",
                     confidence="MEDIUM",
                     reasoning=(
                         f'X-Ray sampling rule "{rule.get("RuleName")}" has high sample rate '
@@ -72,7 +73,8 @@ def analyze_xray() -> list[OptimizationRecommendation]:
                     resource_id="X-Ray-Sampling",
                     resource_type="XRAY",
                     action_type="MODIFY",
-                    estimated_monthly_savings=50,
+                    estimated_monthly_savings=50,  # fixed guess, not from trace volume
+                    evidence="share",
                     confidence="MEDIUM",
                     reasoning=(
                         f"X-Ray is sampling ~{to_fixed(effective_rate * 100, 1)}% of "
@@ -88,8 +90,9 @@ def analyze_xray() -> list[OptimizationRecommendation]:
                     tags={},
                 )
             )
-    except Exception:
-        pass  # Best effort: ignore this failure.
+    except Exception as error:
+        # No statistics: no volume-based finding.
+        logger.warning("X-Ray sampling statistics unavailable: %r", error)
 
     logger.info("X-Ray analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

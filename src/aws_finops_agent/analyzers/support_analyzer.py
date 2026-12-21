@@ -16,6 +16,7 @@ from typing import Any, Literal
 
 from aws_finops_agent.aws.scan_scope import global_client
 from aws_finops_agent.models import OptimizationRecommendation
+from aws_finops_agent.services.data_transfer_optimization_service import last_month_time_period
 from aws_finops_agent.utils.js_number import parse_float, to_fixed, to_locale_string
 
 logger = logging.getLogger(__name__)
@@ -76,8 +77,9 @@ class SupportCostData:
 
 @dataclass
 class SupportUtilization:
-    severity_level_count: int  # 3 = Developer, 5 = Business/Enterprise
-    trusted_advisor_check_count: int  # ~7 = Basic, 115+ = Business/Enterprise
+    # None when that lookup failed: unknown, not zero.
+    severity_level_count: int | None  # 3 = Developer, 5 = Business/Enterprise
+    trusted_advisor_check_count: int | None  # ~7 = Basic, 115+ = Business/Enterprise
     cases_last_90_days: int
     high_severity_cases_last_90_days: int  # urgent or critical
 
@@ -104,21 +106,16 @@ def _calculate_developer_cost(total_bill: float) -> float:
     return max(DEVELOPER_MIN, total_bill * DEVELOPER_RATE)
 
 
-def _last_month_range() -> tuple[str, str, str]:
-    """Last full calendar month's date range (YYYY-MM-DD) and label.
+def _last_month_range(now: datetime | None = None) -> tuple[str, str, str]:
+    """Last full calendar month in UTC as (start, end, label); `end` is exclusive.
 
-    As in the TypeScript, the month starts are local midnights printed as UTC dates.
+    Built from UTC dates: local midnights printed as UTC dates shifted the month by a day
+    in any timezone ahead of UTC.
     """
-    now = datetime.now()
-    first_of_this_month = datetime(now.year, now.month, 1)
-    year, month = (now.year, now.month - 1) if now.month > 1 else (now.year - 1, 12)
-    first_of_last_month = datetime(year, month, 1)
-
-    def fmt(d: datetime) -> str:
-        return d.astimezone(timezone.utc).strftime("%Y-%m-%d")
-
-    label = f"{_MONTH_NAMES[first_of_last_month.month - 1]} {first_of_last_month.year}"
-    return fmt(first_of_last_month), fmt(first_of_this_month), label
+    period = last_month_time_period(now)
+    start = datetime.fromisoformat(period["start"])
+    label = f"{_MONTH_NAMES[start.month - 1]} {start.year}"
+    return period["start"], period["end"], label
 
 
 def _amount(group: dict[str, Any]) -> float:
@@ -173,61 +170,65 @@ def _get_support_cost_data() -> SupportCostData:
 def _get_support_utilization() -> SupportUtilization | None:
     """Check Support API to assess plan utilization.
 
-    Returns None if the Support API is inaccessible (Basic plan or no permission).
+    Returns None when the cases cannot be read (Basic plan, no permission or an outage): the
+    usage is then unknown, not zero.
     """
+
+    severity_level_count: int | None = None
     try:
-        try:
-            severity_response: dict[str, Any] | None = support_client.describe_severity_levels(
-                language="en"
-            )
-        except Exception:
-            severity_response = None
-        try:
-            ta_response: dict[str, Any] | None = support_client.describe_trusted_advisor_checks(
-                language="en"
-            )
-        except Exception:
-            ta_response = None
-
-        severity_level_count = len((severity_response or {}).get("severityLevels") or [])
-        trusted_advisor_check_count = len((ta_response or {}).get("checks") or [])
-
-        # Fetch cases from last 90 days
-        ninety_days_ago = datetime.fromtimestamp(
-            time.time() - 90 * 24 * 60 * 60, tz=timezone.utc
-        ).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-        try:
-            cases_response: dict[str, Any] | None = support_client.describe_cases(
-                includeResolvedCases=True, afterTime=ninety_days_ago, maxResults=100
-            )
-        except Exception:
-            cases_response = None
-
-        cases = (cases_response or {}).get("cases") or []
-        high_severity_codes = {"urgent", "critical"}
-        high_severity_cases = len(
-            [c for c in cases if (c.get("severityCode") or "").lower() in high_severity_codes]
-        )
-
-        logger.info(
-            "Support utilization retrieved %s",
-            {
-                "severityLevelCount": severity_level_count,
-                "trustedAdvisorCheckCount": trusted_advisor_check_count,
-                "casesLast90Days": len(cases),
-                "highSeverityCasesLast90Days": high_severity_cases,
-            },
-        )
-        return SupportUtilization(
-            severity_level_count=severity_level_count,
-            trusted_advisor_check_count=trusted_advisor_check_count,
-            cases_last_90_days=len(cases),
-            high_severity_cases_last_90_days=high_severity_cases,
-        )
+        severity = support_client.describe_severity_levels(language="en")
+        severity_level_count = len(severity.get("severityLevels") or [])
     except Exception as error:
-        logger.warning("Could not retrieve support utilization data %s", {"error": error})
+        logger.warning("Support severity levels lookup failed: %r", error)
+    trusted_advisor_check_count: int | None = None
+    try:
+        checks = support_client.describe_trusted_advisor_checks(language="en")
+        trusted_advisor_check_count = len(checks.get("checks") or [])
+    except Exception as error:
+        logger.warning("Support Trusted Advisor checks lookup failed: %r", error)
+
+    # Fetch every case from the last 90 days
+    ninety_days_ago = datetime.fromtimestamp(
+        time.time() - 90 * 24 * 60 * 60, tz=timezone.utc
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cases: list[dict[str, Any]] = []
+    try:
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {
+                "includeResolvedCases": True, "afterTime": ninety_days_ago, "maxResults": 100,
+            }
+            if next_token:
+                params["nextToken"] = next_token
+            response = support_client.describe_cases(**params)
+            cases.extend(response.get("cases") or [])
+            next_token = response.get("nextToken")
+            if not next_token:
+                break
+    except Exception as error:
+        logger.warning("Could not retrieve support cases %s", {"error": error})
         return None
+
+    high_severity_codes = {"urgent", "critical"}
+    high_severity_cases = len(
+        [c for c in cases if (c.get("severityCode") or "").lower() in high_severity_codes]
+    )
+
+    logger.info(
+        "Support utilization retrieved %s",
+        {
+            "severityLevelCount": severity_level_count,
+            "trustedAdvisorCheckCount": trusted_advisor_check_count,
+            "casesLast90Days": len(cases),
+            "highSeverityCasesLast90Days": high_severity_cases,
+        },
+    )
+    return SupportUtilization(
+        severity_level_count=severity_level_count,
+        trusted_advisor_check_count=trusted_advisor_check_count,
+        cases_last_90_days=len(cases),
+        high_severity_cases_last_90_days=high_severity_cases,
+    )
 
 
 def _is_plan_well_utilized(utilization: SupportUtilization, plan: SupportPlan) -> bool:
@@ -261,7 +262,11 @@ def analyze_support() -> list[OptimizationRecommendation]:
 
     recommendations: list[OptimizationRecommendation] = []
 
-    if utilization and _is_plan_well_utilized(utilization, plan):
+    if utilization is None:
+        # Paid plans always have Support API access: None is a permission error or outage.
+        logger.info("Support usage unknown — no downgrade recommendation")
+        return []
+    if _is_plan_well_utilized(utilization, plan):
         logger.info("Support plan appears well-utilized — no downgrade recommendation")
         return []
 
@@ -287,17 +292,24 @@ def _build_downgrade_recommendation(
     period_label: str,
     utilization: SupportUtilization | None,
 ) -> OptimizationRecommendation | None:
+    ta_checks = utilization.trusted_advisor_check_count if utilization else None
     utilization_summary = (
         f"{utilization.cases_last_90_days} cases in last 90 days, "
         f"{utilization.high_severity_cases_last_90_days} high-severity, "
-        f"{utilization.trusted_advisor_check_count} Trusted Advisor checks accessible"
+        + (
+            f"{ta_checks} Trusted Advisor checks accessible"
+            if ta_checks is not None
+            else "Trusted Advisor checks unknown"
+        )
         if utilization
         else "utilization data unavailable"
     )
+    # Support is billed as a share of the other charges, so the support line is left out.
+    bill_without_support = max(0.0, total_aws_bill - current_cost)
     cases: int | str = utilization.cases_last_90_days if utilization else "unknown"
 
     if plan in ("ENTERPRISE", "ENTERPRISE_ON_RAMP"):
-        business_cost = _calculate_business_cost(total_aws_bill)
+        business_cost = _calculate_business_cost(bill_without_support)
         savings = current_cost - business_cost
         if savings <= 0:
             return None
@@ -315,11 +327,13 @@ def _build_downgrade_recommendation(
                 f"{tier_label} Support is costing ~${to_fixed(current_cost, 0)}/month "
                 f"(min ${to_locale_string(plan_min)}/month, period: {period_label}). "
                 f"Business Support would cost ~${to_fixed(business_cost, 0)}/month based on "
-                f"your ${to_fixed(total_aws_bill, 0)} AWS bill — saving "
+                f"your ${to_fixed(bill_without_support, 0)} AWS bill without support — saving "
                 f"~${to_fixed(savings, 0)}/month. "
                 f"Utilization: {utilization_summary}. "
                 "Downgrade if you do not require TAM/Concierge, <15-min critical response, "
-                "or proactive review services."
+                "or proactive review services. Contract minimums and commitments of an "
+                "Enterprise agreement still apply until its term ends; a console downgrade does "
+                "not cancel them."
             ),
             auto_executable=False,
             current_configuration={
@@ -341,7 +355,7 @@ def _build_downgrade_recommendation(
         )
 
     if plan == "BUSINESS":
-        developer_cost = _calculate_developer_cost(total_aws_bill)
+        developer_cost = _calculate_developer_cost(bill_without_support)
         savings = current_cost - developer_cost
         if savings <= 0:
             return None
@@ -354,7 +368,8 @@ def _build_downgrade_recommendation(
             confidence="LOW",
             reasoning=(
                 f"Business Support is costing ~${to_fixed(current_cost, 0)}/month "
-                f"(period: {period_label}, AWS bill: ${to_fixed(total_aws_bill, 0)}). "
+                f"(period: {period_label}, AWS bill without support: "
+                f"${to_fixed(bill_without_support, 0)}). "
                 f"Developer Support would cost ~${to_fixed(developer_cost, 0)}/month — "
                 f"saving ~${to_fixed(savings, 0)}/month. "
                 f"Utilization: {utilization_summary}. "
@@ -368,9 +383,7 @@ def _build_downgrade_recommendation(
                 "totalAWSBill": to_fixed(total_aws_bill, 2),
                 "period": period_label,
                 "casesLast90Days": cases,
-                "trustedAdvisorChecks": (
-                    utilization.trusted_advisor_check_count if utilization else "unknown"
-                ),
+                "trustedAdvisorChecks": ta_checks if ta_checks is not None else "unknown",
             },
             recommended_configuration={
                 "plan": "Developer",

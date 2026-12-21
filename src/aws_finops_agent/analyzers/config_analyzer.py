@@ -8,9 +8,9 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.models import OptimizationRecommendation
-from aws_finops_agent.utils.js_number import js_str
 
 logger = logging.getLogger(__name__)
 
@@ -35,22 +35,6 @@ def analyze_config() -> list[OptimizationRecommendation]:
             (s for s in recorder_statuses if s.get("name") == recorder.get("name")), None
         )
         recommendations.extend(_analyze_configuration_recorder(recorder, status))
-
-    # Get compliance status for rules
-    compliance_results = _get_compliance_by_config_rules()
-
-    for rule in rules:
-        try:
-            compliance = next(
-                (
-                    c for c in compliance_results
-                    if c.get("ConfigRuleName") == rule.get("ConfigRuleName")
-                ),
-                None,
-            )
-            recommendations.extend(_analyze_config_rule(rule, compliance))
-        except Exception:
-            logger.exception("Error analyzing Config rule %s", rule.get("ConfigRuleName"))
 
     # Analyze overall Config costs
     recommendations.extend(_analyze_overall_config_costs(recorders, rules))
@@ -83,25 +67,6 @@ def _get_config_rules() -> list[dict[str, Any]]:
         if not next_token:
             break
     return rules
-
-
-def _get_compliance_by_config_rules() -> list[dict[str, Any]]:
-    compliance: list[dict[str, Any]] = []
-    next_token: str | None = None
-    try:
-        while True:
-            response = (
-                config_client.describe_compliance_by_config_rule(NextToken=next_token)
-                if next_token
-                else config_client.describe_compliance_by_config_rule()
-            )
-            compliance.extend(response.get("ComplianceByConfigRules") or [])
-            next_token = response.get("NextToken")
-            if not next_token:
-                break
-    except Exception:
-        logger.exception("Error getting compliance by config rules")
-    return compliance
 
 
 def _analyze_configuration_recorder(
@@ -163,13 +128,15 @@ def _analyze_configuration_recorder(
                     resource_id=name,
                     resource_type="CONFIG",
                     action_type="MODIFY",
-                    # Approximate savings from avoiding duplicate global resource recording
+                    # Assumed: only a saving if another region also records global resources,
+                    # which a one-region pass cannot see.
                     estimated_monthly_savings=5,
-                    confidence="MEDIUM",
+                    evidence="share",
+                    confidence="LOW",
                     reasoning=(
                         f'Configuration recorder "{name}" is recording global resources in '
-                        f"{region}. Global resources should only be recorded in one region "
-                        "(typically us-east-1) to avoid duplicate costs."
+                        f"{region}. If another region records them too, record global "
+                        "resources in one region only to avoid duplicate configuration items."
                     ),
                     auto_executable=False,
                     current_configuration={"includeGlobalResourceTypes": True, "region": region},
@@ -177,68 +144,6 @@ def _analyze_configuration_recorder(
                     tags={},
                 )
             )
-
-    return recommendations
-
-
-def _analyze_config_rule(
-    rule: dict[str, Any], compliance: dict[str, Any] | None
-) -> list[OptimizationRecommendation]:
-    recommendations: list[OptimizationRecommendation] = []
-    name, arn = rule.get("ConfigRuleName"), rule.get("ConfigRuleArn")
-    if not name or not arn:
-        return recommendations
-
-    # Check for rules with insufficient data (might not be configured correctly)
-    compliance_type = ((compliance or {}).get("Compliance") or {}).get("ComplianceType")
-    if compliance_type == "INSUFFICIENT_DATA":
-        # Config rules cost $1/month for AWS managed rules, $2/month for custom rules
-        is_custom_rule = (rule.get("Source") or {}).get("Owner") == "CUSTOM_LAMBDA"
-        rule_cost = 2 if is_custom_rule else 1
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=arn,
-                resource_type="CONFIG",
-                action_type="MODIFY",
-                estimated_monthly_savings=rule_cost,
-                confidence="MEDIUM",
-                reasoning=(
-                    f'Config rule "{name}" has insufficient data for compliance evaluation. '
-                    "Review the rule scope or remove if not needed."
-                ),
-                auto_executable=False,
-                current_configuration={
-                    "complianceType": "INSUFFICIENT_DATA",
-                    "isCustomRule": is_custom_rule,
-                },
-                recommended_configuration={"action": "Review rule scope or remove"},
-                tags={},
-            )
-        )
-
-    # Check for disabled rules
-    state = rule.get("ConfigRuleState")
-    if state in ("DELETING_RESULTS", "EVALUATING"):
-        pass  # Rule is active, no recommendation
-    elif state != "ACTIVE":
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=arn,
-                resource_type="CONFIG",
-                action_type="TERMINATE",
-                estimated_monthly_savings=1,  # Minimum savings
-                confidence="MEDIUM",
-                reasoning=(
-                    f'Config rule "{name}" is not in ACTIVE state '
-                    f'({"undefined" if state is None else js_str(state)}). Remove if no longer '
-                    "needed."
-                ),
-                auto_executable=False,
-                current_configuration={"state": state},
-                recommended_configuration={"action": "Remove inactive rule"},
-                tags={},
-            )
-        )
 
     return recommendations
 
@@ -269,7 +174,7 @@ def _analyze_overall_config_costs(
                 evidence="share",
                 confidence="LOW",
                 reasoning=(
-                    f"You have {len(rules)} Config rules ({managed_rules} managed, "
+                    f"{TRADE_OFF}You have {len(rules)} Config rules ({managed_rules} managed, "
                     f"{custom_rules} custom) costing approximately ${rules_cost}/month. "
                     "Consider reviewing and consolidating rules."
                 ),

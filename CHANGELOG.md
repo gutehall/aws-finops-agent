@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+- Savings totals count each resource once, at its largest waste or right-size finding. Overlapping Graviton or resize savings on an idle resource no longer add on top of removing it.
+- Missing or unreadable CloudWatch metrics are treated as unknown use, not idle. Idle, unused, oversized and TERMINATE findings need datapoints that show low use.
+- EKS utilization findings need Container Insights metrics. SageMaker, Route 53, RDS, ECS/Fargate, API Gateway, EBS, Lambda and CloudWatch Logs findings use the metric and platform details documented in `docs/CONFIGURATION.md`.
+- Prices follow the instance operating system and RDS engine when those can be mapped. A Reserved Instance recommendation needs the instance to have run at least 90% of the last 30 days, and is skipped when a Savings Plan may already cover it.
+
 ## v2.0.2
 
 ### Added

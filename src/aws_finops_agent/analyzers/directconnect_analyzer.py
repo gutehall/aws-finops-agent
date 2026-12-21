@@ -169,7 +169,8 @@ def _get_direct_connect_metrics(connection_id: str, days: int = 30) -> Connectio
             avg_bps_ingress=_calculate_average(ingress),
             max_bps_egress=_calculate_maximum(egress),
             max_bps_ingress=_calculate_maximum(ingress),
-            total_data_transfer_gb=total_gb(egress) + total_gb(ingress),
+            # Only egress (AWS to on-premises) is billed as data transfer out.
+            total_data_transfer_gb=total_gb(egress),
             error_count=sum(dp.get("Sum") or 0 for dp in errors),
             data_points_count=len(egress),
         )
@@ -305,11 +306,12 @@ def _analyze_port_utilization(
                 resource_type="DIRECT_CONNECT",
                 action_type="TERMINATE",
                 estimated_monthly_savings=current_monthly_cost,
-                confidence="HIGH",
+                # A backup or failover connection is idle by design.
+                confidence="MEDIUM",
                 reasoning=(
                     f"Connection has very low utilization ({to_fixed(avg_utilization, 2)}% "
                     f"average) over the last {LOW_TRAFFIC_DAYS} days. Consider terminating if "
-                    "not needed."
+                    "not needed, unless it is a backup or failover connection."
                 ),
                 auto_executable=False,
                 current_configuration={
@@ -513,6 +515,8 @@ def _analyze_data_transfer_costs(
 
     recommendations: list[OptimizationRecommendation] = []
     bandwidth = connection.get("bandwidth") or "unknown"
+    if metrics.data_points_count == 0:
+        return recommendations  # no traffic data: the volume is unknown, not zero
 
     # Calculate monthly data transfer (extrapolate from analysis period)
     monthly_data_transfer_gb = (metrics.total_data_transfer_gb / LOW_TRAFFIC_DAYS) * 30.4

@@ -21,10 +21,12 @@ sfn_client = regional_client("stepfunctions")
 event_bridge_client = regional_client("events")
 cloudwatch_client = regional_client("cloudwatch")
 
-# Step Functions and EventBridge pricing data
+# Step Functions and EventBridge pricing data (us-east-1 list prices)
 WORKFLOW_PRICING: dict[str, float] = {
     "STEP_FUNCTIONS_STATE_TRANSITION_STANDARD": 0.000025,  # $0.025 per 1,000 state transitions
-    "STEP_FUNCTIONS_STATE_TRANSITION_EXPRESS": 0.000001,  # $0.001 per 1,000 state transitions
+    # Express bills per request and per GB-second of duration, not per transition.
+    "STEP_FUNCTIONS_EXPRESS_REQUEST": 0.000001,  # $1.00 per million requests
+    "STEP_FUNCTIONS_EXPRESS_GB_SECOND": 0.00001667,  # first tier, per GB-second
     "EVENTBRIDGE_REQUESTS": 0.000001,  # $1.00 per million requests
     "EVENTBRIDGE_CUSTOM_BUS_INGESTION": 0.000001,  # $1.00 per million events ingested
     "EVENTBRIDGE_THIRD_PARTY_EVENTS": 0.000002,  # $2.00 per million events from third-party SaaS
@@ -32,6 +34,13 @@ WORKFLOW_PRICING: dict[str, float] = {
 }
 
 StateMachineType = Literal["STANDARD", "EXPRESS"]
+
+# Assumptions behind the state machine cost (the definition is not parsed): the number of
+# state transitions per execution, and the memory Express bills (64 MB is the minimum).
+# Costs built on them are graded share.
+_ASSUMED_STATES_PER_EXECUTION = 5
+_EXPRESS_BILLED_GB = 64 / 1024
+_METRIC_WINDOW_DAYS = 7
 
 
 @dataclass
@@ -49,6 +58,10 @@ class StepFunctionMetrics:
     tags: dict[str, str]
     monthly_cost: float
     analysis_date: str
+    # False when ExecutionsStarted had no datapoints: use unknown, not zero.
+    measured: bool = True
+    # False when ExecutionTime had no datapoints: duration unknown, not "very short".
+    duration_measured: bool = True
 
 
 @dataclass
@@ -60,11 +73,12 @@ class EventBridgeMetrics:
     invocations: float
     matched_events: float
     failed_invocations: float
-    targets_count: int
     average_processing_time: float
     tags: dict[str, str]
     monthly_cost: float
     analysis_date: str
+    # False when MatchedEvents had no datapoints: use unknown, not zero.
+    measured: bool = True
 
 
 def analyze_workflow_services() -> list[OptimizationRecommendation]:
@@ -177,18 +191,38 @@ def _get_all_state_machines() -> list[dict[str, Any]]:
     return state_machines
 
 
-def _get_all_event_bridge_rules() -> list[dict[str, Any]]:
-    rules: list[dict[str, Any]] = []
+def _get_all_event_buses() -> list[str]:
+    names: list[str] = []
     next_token: str | None = None
     while True:
-        params: dict[str, Any] = {"Limit": 50}
+        params: dict[str, Any] = {"Limit": 100}
         if next_token:
             params["NextToken"] = next_token
-        response = event_bridge_client.list_rules(**params)
-        rules.extend(response.get("Rules") or [])
+        response = event_bridge_client.list_event_buses(**params)
+        names.extend(b["Name"] for b in response.get("EventBuses") or [] if b.get("Name"))
         next_token = response.get("NextToken")
         if not next_token:
             break
+    return names
+
+
+def _get_all_event_bridge_rules() -> list[dict[str, Any]]:
+    """The rules of every event bus in the region, not only the default bus."""
+    rules: list[dict[str, Any]] = []
+    for bus in _get_all_event_buses() or ["default"]:
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"EventBusName": bus, "Limit": 50}
+            if next_token:
+                params["NextToken"] = next_token
+            response = event_bridge_client.list_rules(**params)
+            rules.extend(
+                {**rule, "EventBusName": rule.get("EventBusName") or bus}
+                for rule in response.get("Rules") or []
+            )
+            next_token = response.get("NextToken")
+            if not next_token:
+                break
     return rules
 
 
@@ -208,7 +242,8 @@ def _get_step_function_metrics(state_machine: dict[str, Any]) -> StepFunctionMet
     def metric(metric_name: str) -> list[dict[str, Any]]:
         return _get_step_function_metric(arn, metric_name, start_time, end_time)
 
-    total_started = _sum(metric("ExecutionsStarted"))
+    started = metric("ExecutionsStarted")
+    total_started = _sum(started)
     total_succeeded = _sum(metric("ExecutionsSucceeded"))
     total_failed = _sum(metric("ExecutionsFailed"))
     total_aborted = _sum(metric("ExecutionsAborted"))
@@ -221,17 +256,9 @@ def _get_step_function_metrics(state_machine: dict[str, Any]) -> StepFunctionMet
     )
 
     # Estimate state transitions (simplified - actual would need definition analysis)
-    estimated_states_per_execution = 5  # Conservative estimate
-    total_state_transitions = total_started * estimated_states_per_execution
-
-    # Calculate estimated monthly cost
-    is_express = details.get("type") == "EXPRESS"
-    transition_cost = total_state_transitions * (
-        WORKFLOW_PRICING["STEP_FUNCTIONS_STATE_TRANSITION_EXPRESS"]
-        if is_express
-        else WORKFLOW_PRICING["STEP_FUNCTIONS_STATE_TRANSITION_STANDARD"]
-    )
-    monthly_cost = transition_cost * (30 / 7)  # Extrapolate 7-day window to monthly
+    total_state_transitions = total_started * _ASSUMED_STATES_PER_EXECUTION
+    kind: StateMachineType = "EXPRESS" if details.get("type") == "EXPRESS" else "STANDARD"
+    monthly_cost = _monthly_type_cost(kind, total_started, avg_execution_time)
 
     return StepFunctionMetrics(
         state_machine_arn=state_machine["stateMachineArn"],
@@ -247,6 +274,8 @@ def _get_step_function_metrics(state_machine: dict[str, Any]) -> StepFunctionMet
         tags={},  # Tags would need ListTagsForResource API call
         monthly_cost=monthly_cost,
         analysis_date=datetime.now(timezone.utc).isoformat(),
+        measured=bool(started),
+        duration_measured=bool(execution_time),
     )
 
 
@@ -258,33 +287,33 @@ def _get_event_bridge_metrics(rule: dict[str, Any]) -> EventBridgeMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
 
+    event_bus_name: str = rule.get("EventBusName") or "default"
+
     def metric(metric_name: str) -> list[dict[str, Any]]:
-        return _get_event_bridge_metric(rule_name, metric_name, start_time, end_time)
+        return _get_event_bridge_metric(
+            rule_name, event_bus_name, metric_name, start_time, end_time
+        )
 
     total_invocations = _sum(metric("Invocations"))
-    total_matched_events = _sum(metric("MatchedEvents"))
+    matched = metric("MatchedEvents")
+    total_matched_events = _sum(matched)
     total_failed_invocations = _sum(metric("FailedInvocations"))
-
-    # Calculate estimated monthly cost
-    request_cost = total_matched_events * WORKFLOW_PRICING["EVENTBRIDGE_REQUESTS"]
-    monthly_cost = request_cost * (30 / 7)  # Extrapolate 7-day window to monthly
-
-    # Count targets (simplified; would need ListTargetsByRule for an accurate count)
-    targets_count = 1 if details.get("State") == "ENABLED" else 0
 
     return EventBridgeMetrics(
         rule_name=rule_name,
         rule_arn=rule.get("Arn") or "",
-        event_bus_name=rule.get("EventBusName") or "default",
+        event_bus_name=event_bus_name,
         state=details.get("State") or "DISABLED",
         invocations=total_invocations,
         matched_events=total_matched_events,
         failed_invocations=total_failed_invocations,
-        targets_count=targets_count,
         average_processing_time=0,  # Would need X-Ray tracing for accurate measurement
         tags={},  # Would need separate API call to get tags
-        monthly_cost=monthly_cost,
+        # Rules are not billed: EventBridge charges for events published to a bus (and AWS
+        # service events on the default bus are free), so a rule itself costs nothing.
+        monthly_cost=0,
         analysis_date=datetime.now(timezone.utc).isoformat(),
+        measured=bool(matched),
     )
 
 
@@ -304,12 +333,20 @@ def _get_step_function_metric(
 
 
 def _get_event_bridge_metric(
-    rule_name: str, metric_name: str, start_time: datetime, end_time: datetime
+    rule_name: str,
+    event_bus_name: str,
+    metric_name: str,
+    start_time: datetime,
+    end_time: datetime,
 ) -> list[dict[str, Any]]:
+    # Rules on a custom bus publish metrics with the EventBusName dimension as well.
+    dimensions = [{"Name": "RuleName", "Value": rule_name}]
+    if event_bus_name != "default":
+        dimensions.insert(0, {"Name": "EventBusName", "Value": event_bus_name})
     response = cloudwatch_client.get_metric_statistics(
         Namespace="AWS/Events",
         MetricName=metric_name,
-        Dimensions=[{"Name": "RuleName", "Value": rule_name}],
+        Dimensions=dimensions,
         StartTime=start_time,
         EndTime=end_time,
         Period=3600,  # 1 hour
@@ -335,7 +372,8 @@ def _analyze_step_function(metrics: StepFunctionMetrics) -> OptimizationRecommen
             },
             recommended_configuration={},
             estimated_monthly_savings=metrics.monthly_cost,
-            confidence="HIGH",
+            evidence="share",
+            confidence="MEDIUM",
             action_type="TERMINATE",
             reasoning=(
                 f"State machine has started {js_str(metrics.executions_started)} executions in "
@@ -396,6 +434,7 @@ def _analyze_step_function(metrics: StepFunctionMetrics) -> OptimizationRecommen
                 },
                 recommended_configuration={"stateMachineType": recommended_type},
                 estimated_monthly_savings=savings,
+                evidence="share",  # assumed transitions per execution and Express memory
                 confidence="MEDIUM",
                 action_type="MODIFY",
                 reasoning=_get_state_machine_type_optimization_reasoning(metrics, recommended_type),
@@ -418,18 +457,17 @@ def _analyze_event_bridge_rule(metrics: EventBridgeMetrics) -> OptimizationRecom
             resource_type="EVENTBRIDGE",
             current_configuration={
                 "state": metrics.state,
+                "eventBusName": metrics.event_bus_name,
                 "matchedEvents": metrics.matched_events,
-                "targetsCount": metrics.targets_count,
-                "monthlyCost": metrics.monthly_cost,
             },
             recommended_configuration={},
-            estimated_monthly_savings=metrics.monthly_cost,
-            confidence="HIGH",
+            estimated_monthly_savings=0,  # rules are not billed
+            confidence="MEDIUM",
             action_type="TERMINATE",
             reasoning=(
                 f"EventBridge rule has matched {js_str(metrics.matched_events)} events in the "
-                f"last 14 days and is currently {metrics.state}. Consider removing if no longer "
-                "needed."
+                f"last {_METRIC_WINDOW_DAYS} days and is currently {metrics.state}. Consider "
+                "removing if no longer needed."
             ),
             auto_executable=False,
             tags=metrics.tags,
@@ -447,7 +485,7 @@ def _analyze_event_bridge_rule(metrics: EventBridgeMetrics) -> OptimizationRecom
                 "monthlyCost": metrics.monthly_cost,
             },
             recommended_configuration={"state": "Consider enabling or removing"},
-            estimated_monthly_savings=metrics.monthly_cost,
+            estimated_monthly_savings=0,  # a configuration issue, not a cost
             confidence="MEDIUM",
             action_type="MODIFY",
             reasoning=(
@@ -493,7 +531,7 @@ def _analyze_event_bridge_rule(metrics: EventBridgeMetrics) -> OptimizationRecom
 
 
 def _is_dead_state_machine(metrics: StepFunctionMetrics) -> bool:
-    return metrics.executions_started == 0
+    return metrics.measured and metrics.executions_started == 0
 
 
 def _has_high_failure_rate(metrics: StepFunctionMetrics) -> bool:
@@ -506,6 +544,8 @@ def _has_high_failure_rate(metrics: StepFunctionMetrics) -> bool:
 def _should_optimize_state_machine_type(metrics: StepFunctionMetrics) -> bool:
     # Express workflows suit high-volume, short-duration workflows; Standard workflows suit
     # long-running, auditable workflows.
+    if not metrics.duration_measured:
+        return False
     if metrics.state_machine_type == "STANDARD":
         # Consider Express if executions are frequent and short (< 5 seconds)
         return metrics.executions_started > 100 and metrics.average_execution_time < 5000
@@ -515,18 +555,37 @@ def _should_optimize_state_machine_type(metrics: StepFunctionMetrics) -> bool:
     return False
 
 
-def _transition_price(kind: str) -> float:
+def _monthly_type_cost(
+    kind: StateMachineType, executions: float, avg_execution_ms: float
+) -> float:
+    """Monthly cost of the window's executions, extrapolated to 30 days. Standard bills
+    state transitions (assumed per execution); Express bills requests and GB-seconds.
+    """
     if kind == "STANDARD":
-        return WORKFLOW_PRICING["STEP_FUNCTIONS_STATE_TRANSITION_STANDARD"]
-    return WORKFLOW_PRICING["STEP_FUNCTIONS_STATE_TRANSITION_EXPRESS"]
+        window_cost = (
+            executions
+            * _ASSUMED_STATES_PER_EXECUTION
+            * WORKFLOW_PRICING["STEP_FUNCTIONS_STATE_TRANSITION_STANDARD"]
+        )
+    else:
+        window_cost = executions * (
+            WORKFLOW_PRICING["STEP_FUNCTIONS_EXPRESS_REQUEST"]
+            + (avg_execution_ms / 1000)
+            * _EXPRESS_BILLED_GB
+            * WORKFLOW_PRICING["STEP_FUNCTIONS_EXPRESS_GB_SECOND"]
+        )
+    return window_cost * (30 / _METRIC_WINDOW_DAYS)
 
 
 def _calculate_state_machine_type_savings(
     metrics: StepFunctionMetrics, new_type: StateMachineType
 ) -> float:
-    current_cost = metrics.state_transitions * _transition_price(metrics.state_machine_type) * 2
-    new_cost = metrics.state_transitions * _transition_price(new_type) * 2
-    return current_cost - new_cost
+    current: StateMachineType = (
+        "EXPRESS" if metrics.state_machine_type == "EXPRESS" else "STANDARD"
+    )
+    return _monthly_type_cost(
+        current, metrics.executions_started, metrics.average_execution_time
+    ) - _monthly_type_cost(new_type, metrics.executions_started, metrics.average_execution_time)
 
 
 def _get_state_machine_type_optimization_reasoning(
@@ -535,8 +594,9 @@ def _get_state_machine_type_optimization_reasoning(
     if new_type == "EXPRESS":
         return (
             f"State machine has {js_str(metrics.executions_started)} short executions (avg "
-            f"{js_str(metrics.average_execution_time)}ms). Express workflows offer lower "
-            "per-state-transition costs for high-volume, short-duration workflows."
+            f"{js_str(metrics.average_execution_time)}ms). Express workflows bill per request "
+            "and duration instead of per state transition, which costs less for high-volume, "
+            "short-duration workflows."
         )
     return (
         f"State machine has long-running executions (avg "
@@ -546,7 +606,7 @@ def _get_state_machine_type_optimization_reasoning(
 
 
 def _is_dead_rule(metrics: EventBridgeMetrics) -> bool:
-    return metrics.matched_events == 0 and metrics.state == "ENABLED"
+    return metrics.measured and metrics.matched_events == 0 and metrics.state == "ENABLED"
 
 
 def _is_disabled_but_active_rule(metrics: EventBridgeMetrics) -> bool:

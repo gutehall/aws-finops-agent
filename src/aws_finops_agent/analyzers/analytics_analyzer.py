@@ -1,6 +1,7 @@
 """Analytics Services Analyzer.
 
-Analyzes EMR, Glue, and Kinesis for cost optimization opportunities.
+Analyzes EMR and Kinesis for cost optimization opportunities. Glue has no checks (the
+database and crawler checks were never implemented, so their API calls were dropped), and
 Athena work groups are left out because the scan does not call Athena.
 """
 
@@ -12,23 +13,45 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from aws_finops_agent.aws.scan_scope import regional_client
+from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.models import OptimizationRecommendation
+from aws_finops_agent.services.aws_pricing_service import combined_source, get_pricing_service
 from aws_finops_agent.utils.js_number import to_fixed
 
 logger = logging.getLogger(__name__)
 
 emr_client = regional_client("emr")
-glue_client = regional_client("glue")
 kinesis_client = regional_client("kinesis")
 cloudwatch_client = regional_client("cloudwatch")
 
 
+# Kinesis provisioned shard-hour list price (us-east-1); the scan has no Price List lookup
+# for Kinesis, so this embedded rate applies in every region.
+KINESIS_SHARD_HOUR = 0.015
+_MONTH_HOURS = 730
+# Per-shard write limits (1 MB/s, 1000 records/s) and read limit (2 MB/s).
+_SHARD_IN_BYTES_PER_SEC = 1024 * 1024
+_SHARD_IN_RECORDS_PER_SEC = 1000
+_SHARD_OUT_BYTES_PER_SEC = 2 * 1024 * 1024
+# Keep peak hourly load at no more than half of the remaining shards' capacity: hourly sums
+# hide shorter bursts.
+_SHARD_HEADROOM = 0.5
+# An EMR cluster must report idle (IsIdle = 1) in every hour of at least a day to count.
+_EMR_MIN_IDLE_HOURS = 24
+
+
 @dataclass
 class KinesisMetrics:
+    """Per-hour sums over the window; peaks are the busiest hour."""
+
     incoming_records: float
     outgoing_records: float
     incoming_bytes: float
+    peak_incoming_records: float
+    peak_incoming_bytes: float
+    peak_outgoing_bytes: float
+    # False when IncomingRecords or GetRecords.Records had no datapoints.
+    records_measured: bool = True
 
 
 def _analyze_emr_clusters() -> list[OptimizationRecommendation]:
@@ -48,31 +71,6 @@ def _analyze_emr_clusters() -> list[OptimizationRecommendation]:
     return recommendations
 
 
-def _analyze_glue_resources() -> list[OptimizationRecommendation]:
-    """Analyze Glue databases and crawlers."""
-    recommendations: list[OptimizationRecommendation] = []
-    databases = _get_all_glue_databases()
-    crawlers = _get_all_glue_crawlers()
-    logger.info(
-        "Found %d Glue databases and %d Glue crawlers", len(databases), len(crawlers)
-    )
-    for database in databases:
-        try:
-            rec = _analyze_glue_database(database)
-            if rec:
-                recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing Glue database %s", database.get("Name"))
-    for crawler in crawlers:
-        try:
-            rec = _analyze_glue_crawler(crawler)
-            if rec:
-                recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing Glue crawler %s", crawler.get("Name"))
-    return recommendations
-
-
 def _analyze_kinesis_streams() -> list[OptimizationRecommendation]:
     """Analyze Kinesis streams."""
     recommendations: list[OptimizationRecommendation] = []
@@ -84,6 +82,8 @@ def _analyze_kinesis_streams() -> list[OptimizationRecommendation]:
             continue
         try:
             metrics = _get_kinesis_metrics(name)
+            if metrics is None:
+                continue  # traffic unknown: no idle or right-size finding
             rec = _analyze_kinesis_stream(stream, metrics)
             if rec:
                 recommendations.append(rec)
@@ -93,11 +93,10 @@ def _analyze_kinesis_streams() -> list[OptimizationRecommendation]:
 
 
 def analyze_analytics_services() -> list[OptimizationRecommendation]:
-    logger.info("Starting analytics services analysis (EMR, Glue, Kinesis)...")
+    logger.info("Starting analytics services analysis (EMR, Kinesis)...")
     emr_recs = _analyze_emr_clusters()
-    glue_recs = _analyze_glue_resources()
     kinesis_recs = _analyze_kinesis_streams()
-    all_recommendations = [*emr_recs, *glue_recs, *kinesis_recs]
+    all_recommendations = [*emr_recs, *kinesis_recs]
     logger.info(
         "Generated %d analytics service recommendations", len(all_recommendations)
     )
@@ -107,123 +106,116 @@ def analyze_analytics_services() -> list[OptimizationRecommendation]:
 # EMR Helper Functions
 
 
+_ACTIVE_EMR_STATES = ["STARTING", "BOOTSTRAPPING", "RUNNING", "WAITING"]
+
+
 def _get_all_emr_clusters() -> list[dict[str, Any]]:
     clusters: list[dict[str, Any]] = []
     marker: str | None = None
     while True:
-        response = emr_client.list_clusters(Marker=marker) if marker else emr_client.list_clusters()
-        for cluster in response.get("Clusters") or []:
-            if (cluster.get("Status") or {}).get("State") != "TERMINATED":
-                clusters.append(cluster)
+        params: dict[str, Any] = {"ClusterStates": _ACTIVE_EMR_STATES}
+        if marker:
+            params["Marker"] = marker
+        response = emr_client.list_clusters(**params)
+        clusters.extend(response.get("Clusters") or [])
         marker = response.get("Marker")
         if not marker:
             break
     return clusters
 
 
-def _analyze_emr_cluster(cluster: dict[str, Any]) -> OptimizationRecommendation | None:
-    cluster_id = cluster.get("Id")
-    if not cluster_id:
-        return None
-    status = cluster.get("Status") or {}
-    state = status.get("State")
-    creation_time = (status.get("Timeline") or {}).get("CreationDateTime")
-
-    # Check for long-running EMR clusters (should be terminated after job completion)
-    if state == "RUNNING" and creation_time:
-        now = datetime.now(timezone.utc)
-        hours_running = (now.timestamp() - creation_time.timestamp()) / (60 * 60)
-        if hours_running > 24:
-            # Estimate cost based on instance count (simplified)
-            instance_count = 3  # Default estimate
-            estimated_hourly_cost = instance_count * 0.50  # Approximate EMR instance cost
-            estimated_monthly_cost = estimated_hourly_cost * 730
-            return OptimizationRecommendation(
-                resource_id=cluster_id,
-                resource_type="EMR",
-                action_type="TERMINATE",
-                estimated_monthly_savings=estimated_monthly_cost,
-                confidence="HIGH",
-                reasoning=(
-                    f"EMR cluster has been running for {to_fixed(hours_running, 1)} hours. EMR "
-                    "clusters should be terminated after job completion to avoid unnecessary "
-                    "costs."
-                ),
-                auto_executable=False,
-                current_configuration={},
-                recommended_configuration={},
-                tags={},
-            )
-
-    # Check for clusters in WAITING state (idle)
-    if state == "WAITING":
-        return OptimizationRecommendation(
-            resource_id=cluster_id,
-            resource_type="EMR",
-            action_type="TERMINATE",
-            estimated_monthly_savings=100,  # Approximate cost for waiting cluster
-            confidence="MEDIUM",
-            reasoning=(
-                "EMR cluster is in WAITING state. Consider terminating if no jobs are scheduled."
-            ),
-            auto_executable=False,
-            current_configuration={},
-            recommended_configuration={},
-            tags={},
+def _emr_idle_hours(cluster_id: str) -> int | None:
+    """Hours in the last 7 days in which the cluster was idle throughout (IsIdle minimum 1),
+    or None when any hour was busy, there are no datapoints, or the query failed.
+    """
+    end_time = datetime.now(timezone.utc)
+    try:
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/ElasticMapReduce",
+            MetricName="IsIdle",
+            Dimensions=[{"Name": "JobFlowId", "Value": cluster_id}],
+            StartTime=end_time - timedelta(days=7),
+            EndTime=end_time,
+            Period=3600,
+            Statistics=["Minimum"],
         )
-
-    return None
-
-
-# Glue Helper Functions
-
-
-def _get_all_glue_databases() -> list[dict[str, Any]]:
-    databases: list[dict[str, Any]] = []
-    next_token: str | None = None
-    while True:
-        params: dict[str, Any] = {"MaxResults": 100}
-        if next_token:
-            params["NextToken"] = next_token
-        response = glue_client.get_databases(**params)
-        databases.extend(response.get("DatabaseList") or [])
-        next_token = response.get("NextToken")
-        if not next_token:
-            break
-    return databases
+    except Exception as error:
+        logger.warning("Could not fetch EMR IsIdle for %s: %r", cluster_id, error)
+        return None
+    points = response.get("Datapoints") or []
+    if not points or any((dp.get("Minimum") or 0) < 1 for dp in points):
+        return None
+    return len(points)
 
 
-def _get_all_glue_crawlers() -> list[dict[str, Any]]:
-    crawlers: list[dict[str, Any]] = []
-    next_token: str | None = None
-    while True:
-        params: dict[str, Any] = {"MaxResults": 100}
-        if next_token:
-            params["NextToken"] = next_token
-        response = glue_client.list_crawlers(**params)
-        for crawler_name in response.get("CrawlerNames") or []:
-            try:
-                crawler = glue_client.get_crawler(Name=crawler_name).get("Crawler")
-                if crawler:
-                    crawlers.append(crawler)
-            except Exception:
-                logger.warning("Could not get details for Glue crawler %s", crawler_name)
-        next_token = response.get("NextToken")
-        if not next_token:
-            break
-    return crawlers
+def _emr_on_demand_cost(cluster_id: str) -> tuple[float, int, Any] | None:
+    """Monthly EC2 on-demand cost of the cluster's running on-demand instances (the EMR fee
+    is left out), the instance count, and the price source. None when it cannot be priced.
+    """
+    region = scan_region()
+    quotes = []
+    count = 0
+    marker: str | None = None
+    try:
+        while True:
+            params: dict[str, Any] = {"ClusterId": cluster_id, "InstanceStates": ["RUNNING"]}
+            if marker:
+                params["Marker"] = marker
+            response = emr_client.list_instances(**params)
+            for instance in response.get("Instances") or []:
+                count += 1
+                if instance.get("Market") == "SPOT" or not instance.get("InstanceType"):
+                    continue  # spot is not priced at on-demand rates
+                quotes.append(
+                    get_pricing_service().quote_on_demand_price(
+                        "AmazonEC2", instance["InstanceType"], region
+                    )
+                )
+            marker = response.get("Marker")
+            if not marker:
+                break
+    except Exception as error:
+        logger.warning("Could not price EMR cluster %s: %r", cluster_id, error)
+        return None
+    if not quotes:
+        return None
+    return sum(q.price for q in quotes), count, combined_source(*quotes)
 
 
-def _analyze_glue_database(database: dict[str, Any]) -> OptimizationRecommendation | None:
-    # Check for empty databases (simplified check - would need additional API call to get
-    # tables). For now, we'll skip this check as it requires additional permissions.
-    return None
+def _analyze_emr_cluster(cluster: dict[str, Any]) -> OptimizationRecommendation | None:
+    """A WAITING cluster that was idle in every hour of at least a day.
 
-
-def _analyze_glue_crawler(crawler: dict[str, Any]) -> OptimizationRecommendation | None:
-    # Check for crawlers that haven't run recently. LastCrawl structure is complex; in
-    # production, would need proper handling of LastCrawl.LastUpdateTime.
-    return None
+    RUNNING clusters are executing steps, and long-lived clusters (HBase, streaming, shared
+    Spark) are normal, so cluster age alone is no finding.
+    """
+    cluster_id = cluster.get("Id")
+    if not cluster_id or (cluster.get("Status") or {}).get("State") != "WAITING":
+        return None
+    idle_hours = _emr_idle_hours(cluster_id)
+    if idle_hours is None or idle_hours < _EMR_MIN_IDLE_HOURS:
+        return None
+    priced = _emr_on_demand_cost(cluster_id)
+    if priced is None:
+        return None
+    monthly_cost, instance_count, source = priced
+    return OptimizationRecommendation(
+        resource_id=cluster_id,
+        resource_type="EMR",
+        action_type="TERMINATE",
+        estimated_monthly_savings=monthly_cost,
+        price_source=source,
+        confidence="MEDIUM",
+        reasoning=(
+            f"EMR cluster is WAITING and reported idle in each of the last {idle_hours} "
+            f"hours. Its {instance_count} running instance(s) cost "
+            f"~${to_fixed(monthly_cost, 2)}/month in EC2 on-demand charges (EMR fee "
+            "excluded). Terminate it, or enable auto-termination, if no jobs are scheduled."
+        ),
+        auto_executable=False,
+        current_configuration={"instanceCount": instance_count, "idleHours": idle_hours},
+        recommended_configuration={"action": "Terminate or enable auto-termination"},
+        tags={},
+    )
 
 
 # Kinesis Helper Functions
@@ -270,11 +262,14 @@ def _get_all_kinesis_streams() -> list[dict[str, Any]]:
     return streams
 
 
-def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics:
+def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics | None:
+    """Stream-level traffic, or None when unknown (a failed query, or no datapoints)."""
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)  # 7 days
+    measured = False
 
-    def total(metric_name: str) -> float:
+    def hourly(metric_name: str) -> tuple[list[float], bool]:
+        nonlocal measured
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/Kinesis",
             MetricName=metric_name,
@@ -284,16 +279,38 @@ def _get_kinesis_metrics(stream_name: str) -> KinesisMetrics:
             Period=3600,
             Statistics=["Sum"],
         )
-        return sum(dp.get("Sum") or 0 for dp in response.get("Datapoints") or [])
+        points = response.get("Datapoints") or []
+        measured = measured or bool(points)
+        return [float(dp.get("Sum") or 0) for dp in points], bool(points)
 
     try:
-        incoming_records = total("IncomingRecords")
-        outgoing_records = total("OutgoingRecords")
-        incoming_bytes = total("IncomingBytes")
-        return KinesisMetrics(incoming_records, outgoing_records, incoming_bytes)
-    except Exception:
-        logger.warning("Could not fetch Kinesis metrics for %s", stream_name)
-        return KinesisMetrics(0, 0, 0)
+        incoming_records, incoming_records_measured = hourly("IncomingRecords")
+        # Stream-level read metrics (OutgoingRecords is a shard-level metric).
+        outgoing_records, outgoing_records_measured = hourly("GetRecords.Records")
+        incoming_bytes, _ = hourly("IncomingBytes")
+        outgoing_bytes, _ = hourly("GetRecords.Bytes")
+    except Exception as error:
+        logger.warning("Could not fetch Kinesis metrics for %s: %r", stream_name, error)
+        return None
+    if not measured:
+        return None
+    return KinesisMetrics(
+        incoming_records=sum(incoming_records),
+        outgoing_records=sum(outgoing_records),
+        incoming_bytes=sum(incoming_bytes),
+        peak_incoming_records=max(incoming_records, default=0),
+        peak_incoming_bytes=max(incoming_bytes, default=0),
+        peak_outgoing_bytes=max(outgoing_bytes, default=0),
+        records_measured=incoming_records_measured and outgoing_records_measured,
+    )
+
+
+def _open_shard_count(stream: dict[str, Any]) -> int:
+    """Open shards only: closed shards (after resharding) are not billed."""
+    return sum(
+        1 for shard in stream.get("Shards") or []
+        if not (shard.get("SequenceNumberRange") or {}).get("EndingSequenceNumber")
+    )
 
 
 def _analyze_kinesis_stream(
@@ -302,17 +319,25 @@ def _analyze_kinesis_stream(
     name = stream.get("StreamName")
     if not name:
         return None
+    if (stream.get("StreamModeDetails") or {}).get("StreamMode") == "ON_DEMAND":
+        return None  # no provisioned shards: shard-hour pricing does not apply
+    shard_count = _open_shard_count(stream)
+    if shard_count == 0:
+        return None
 
-    # Check for unused stream
-    if metrics.incoming_records == 0 and metrics.outgoing_records == 0:
-        shard_count = len(stream.get("Shards") or []) or 1
-        estimated_monthly_cost = shard_count * 0.015 * 730  # $0.015 per shard-hour
+    # Check for unused stream: measured record metrics, no records written or read
+    if (
+        metrics.records_measured
+        and metrics.incoming_records == 0
+        and metrics.outgoing_records == 0
+    ):
+        estimated_monthly_cost = shard_count * KINESIS_SHARD_HOUR * _MONTH_HOURS
         return OptimizationRecommendation(
             resource_id=name,
             resource_type="KINESIS",
             action_type="TERMINATE",
             estimated_monthly_savings=estimated_monthly_cost,
-            confidence="HIGH",
+            confidence="MEDIUM",
             reasoning=(
                 "Kinesis stream has no incoming or outgoing records. Stream with "
                 f"{shard_count} shard(s) is incurring costs."
@@ -323,24 +348,33 @@ def _analyze_kinesis_stream(
             tags={},
         )
 
-    # Check for right-sizing opportunity (too many shards)
-    shard_count = len(stream.get("Shards") or []) or 1
-    records_per_shard_per_day = metrics.incoming_records / (shard_count * 7)
-
-    if shard_count > 1 and records_per_shard_per_day < 1000:
-        recommended_shards = max(1, math.ceil(shard_count / 2))
-        savings = (shard_count - recommended_shards) * 0.015 * 730
+    # Right-size: the shards the busiest hour needs, with headroom, at most halving.
+    # Missing record metrics make the record peak unknown, not zero.
+    if not metrics.records_measured:
+        return None
+    hour = 3600.0
+    needed = max(
+        metrics.peak_incoming_bytes / hour / _SHARD_IN_BYTES_PER_SEC,
+        metrics.peak_incoming_records / hour / _SHARD_IN_RECORDS_PER_SEC,
+        metrics.peak_outgoing_bytes / hour / _SHARD_OUT_BYTES_PER_SEC,
+    ) / _SHARD_HEADROOM
+    recommended_shards = max(1, math.ceil(shard_count / 2), math.ceil(needed))
+    if recommended_shards < shard_count:
+        savings = (shard_count - recommended_shards) * KINESIS_SHARD_HOUR * _MONTH_HOURS
+        records_per_shard_per_day = metrics.incoming_records / (shard_count * 7)
         if savings > 5:
             return OptimizationRecommendation(
                 resource_id=name,
                 resource_type="KINESIS",
                 action_type="RESIZE",
                 estimated_monthly_savings=savings,
+                evidence="share",  # hourly peaks and a headroom factor, not measured bursts
                 confidence="MEDIUM",
                 reasoning=(
                     f"Kinesis stream has {shard_count} shards but low throughput "
-                    f"({to_fixed(records_per_shard_per_day, 0)} records/shard/day). Consider "
-                    f"reducing to {recommended_shards} shard(s)."
+                    f"({to_fixed(records_per_shard_per_day, 0)} records/shard/day, busiest "
+                    f"hour under half the capacity of {recommended_shards} shard(s)). "
+                    f"Consider reducing to {recommended_shards} shard(s)."
                 ),
                 auto_executable=False,
                 current_configuration={"shardCount": shard_count},

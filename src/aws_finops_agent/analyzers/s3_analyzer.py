@@ -31,7 +31,7 @@ from aws_finops_agent.services.aws_pricing_service import (
     get_pricing_service,
     legacy_price,
 )
-from aws_finops_agent.utils.js_number import js_str, to_fixed
+from aws_finops_agent.utils.js_number import to_fixed
 
 if TYPE_CHECKING:
     from aws_finops_agent.aws.context import ScanContext
@@ -74,8 +74,9 @@ _DEST_BUCKET_ARN = re.compile(r"arn:aws:s3:::([^:]+)")
 
 @dataclass
 class _BucketMetrics:
-    bucket_size_bytes: float = 0
-    number_of_objects: float = 0
+    # None: no datapoints (or a failed query), so the value is unknown, not zero.
+    bucket_size_bytes: float | None = None
+    number_of_objects: float | None = None
     # None: no request metrics for the bucket, so its access rate is unknown.
     requests_per_day: float | None = None
 
@@ -107,6 +108,22 @@ class _BucketInfo:
     waste: WasteDetectionResult | None
     recommendation: RightSizingRecommendation | None
     data_transfer_recommendations: list[RightSizingRecommendation]
+
+
+def bucket_region_name(location_constraint: str | None) -> str:
+    """The region of a GetBucketLocation `LocationConstraint`: empty is us-east-1 and the
+    legacy "EU" is eu-west-1."""
+    if not location_constraint:
+        return "us-east-1"
+    return "eu-west-1" if location_constraint == "EU" else location_constraint
+
+
+def _error_code(error: Exception) -> str | None:
+    response = getattr(error, "response", None)
+    if isinstance(response, dict):
+        code = (response.get("Error") or {}).get("Code")
+        return str(code) if code is not None else None
+    return None
 
 
 def _legacy(storage_class: str) -> PriceQuote:
@@ -252,7 +269,7 @@ class S3Analyzer:
         bucket_region = scan_region()
         try:
             location_response = s3_client.get_bucket_location(Bucket=bucket_name)
-            bucket_region = location_response.get("LocationConstraint") or "us-east-1"
+            bucket_region = bucket_region_name(location_response.get("LocationConstraint"))
             # ListBuckets carries no tags: record the bucket's region; tags come from the join
             # fallback.
             record_identity(id=bucket_name, region=bucket_region)
@@ -262,20 +279,23 @@ class S3Analyzer:
 
         # Get bucket metrics in the bucket's home region
         metrics = self._get_bucket_metrics(bucket_name, bucket_region)
-        size_gb = metrics.bucket_size_bytes / _GB
+        size_gb = (metrics.bucket_size_bytes or 0) / _GB
 
         # Get dynamic pricing for S3 Standard storage
         standard_quote = self._get_s3_storage_pricing("standard", bucket_region)
         standard_price = standard_quote.price
         estimated_cost = size_gb * standard_price
 
-        # Check for lifecycle policies
-        has_lifecycle_policy = False
+        # Check for lifecycle policies; None when the lookup failed (e.g. AccessDenied)
+        has_lifecycle_policy: bool | None = None
         try:
             s3_client.get_bucket_lifecycle_configuration(Bucket=bucket_name)
             has_lifecycle_policy = True
-        except Exception:
-            pass  # No lifecycle policy configured
+        except Exception as error:
+            if _error_code(error) == "NoSuchLifecycleConfiguration":
+                has_lifecycle_policy = False
+            else:
+                logger.warning("Could not read lifecycle of bucket %s: %r", bucket_name, error)
 
         # Check for versioning
         has_versioning = False
@@ -306,7 +326,7 @@ class S3Analyzer:
         # Detect waste
         waste: WasteDetectionResult | None = None
 
-        # Empty or nearly empty buckets
+        # Empty buckets: only on a measured object count of 0
         if metrics.number_of_objects == 0:
             waste = WasteDetectionResult(
                 resource_id=bucket_name,
@@ -316,10 +336,10 @@ class S3Analyzer:
                 estimated_monthly_cost=0,
                 description="Empty S3 bucket with no objects",
                 recommendation="Delete bucket if no longer needed",
-                auto_remediable=True,
+                auto_remediable=False,
             )
         # Buckets with versioning but no lifecycle policy
-        elif has_versioning and not has_lifecycle_policy and size_gb > 10:
+        elif has_versioning and has_lifecycle_policy is False and size_gb > 10:
             waste = WasteDetectionResult(
                 resource_id=bucket_name,
                 resource_type="S3 Bucket",
@@ -337,7 +357,7 @@ class S3Analyzer:
         recommendation: RightSizingRecommendation | None = None
 
         # Recommend lifecycle policy / Intelligent-Tiering for large buckets
-        if not has_lifecycle_policy and size_gb > 50:
+        if has_lifecycle_policy is False and size_gb > 50:
             # S3 Intelligent-Tiering Frequent Access matches Standard; Infrequent Access matches
             # Standard-IA. Assume 50% of data transitions to the Infrequent Access tier.
             tier_quote = self._get_s3_storage_pricing("standardIA", bucket_region)
@@ -358,7 +378,7 @@ class S3Analyzer:
                     "Intelligent-Tiering to automatically move infrequently accessed data to "
                     "the Infrequent Access tier (estimated assuming 50% transitions)."
                 ),
-                metrics={"sizeGB": size_gb, "numberOfObjects": metrics.number_of_objects},
+                metrics={"sizeGB": size_gb, "numberOfObjects": metrics.number_of_objects or 0},
             )
         # Recommend Standard-IA for infrequently accessed data: only on a measured low rate.
         elif (
@@ -377,11 +397,13 @@ class S3Analyzer:
                 recommended_configuration="S3 Standard-IA",
                 estimated_monthly_savings=potential_savings,
                 price_source=combined_source(standard_quote, tier_quote),
-                confidence="high",
+                # Storage only: retrieval fees and the 30-day minimum are not priced.
+                confidence="medium",
                 reasoning=(
-                    f"Low access frequency ({js_str(metrics.requests_per_day)} requests/day). "
+                    f"Low access frequency ({to_fixed(metrics.requests_per_day, 1)} requests/day). "
                     "Consider Standard-IA for "
-                    f"{to_fixed(savings_per_gb / standard_price * 100, 0)}% cost savings."
+                    f"{to_fixed(savings_per_gb / standard_price * 100, 0)}% storage cost "
+                    "savings, before retrieval fees and the 30-day minimum storage charge."
                 ),
                 metrics={"requestsPerDay": metrics.requests_per_day, "sizeGB": size_gb},
             )
@@ -416,7 +438,9 @@ class S3Analyzer:
                 size_response.get("Datapoints") or [],
                 key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
             )
-            bucket_size_bytes = (size_datapoints[-1].get("Average") or 0) if size_datapoints else 0
+            bucket_size_bytes = (
+                (size_datapoints[-1].get("Average") or 0) if size_datapoints else None
+            )
 
             # Get number of objects
             objects_response = cw.get_metric_statistics(
@@ -436,7 +460,7 @@ class S3Analyzer:
                 key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
             )
             number_of_objects = (
-                (objects_datapoints[-1].get("Average") or 0) if objects_datapoints else 0
+                (objects_datapoints[-1].get("Average") or 0) if objects_datapoints else None
             )
 
             # Get request metrics
@@ -454,9 +478,8 @@ class S3Analyzer:
             )
             requests_datapoints = requests_response.get("Datapoints") or []
             total_requests = sum(dp.get("Sum") or 0 for dp in requests_datapoints)
-            requests_per_day = (
-                total_requests / len(requests_datapoints) if requests_datapoints else None
-            )
+            # Per day over the whole window: a day without a datapoint had no requests.
+            requests_per_day = total_requests / 7 if requests_datapoints else None
 
             return _BucketMetrics(bucket_size_bytes, number_of_objects, requests_per_day)
         except Exception as error:
@@ -487,9 +510,7 @@ class S3Analyzer:
             )
             download_datapoints = download_response.get("Datapoints") or []
             bytes_downloaded_total = sum(dp.get("Sum") or 0 for dp in download_datapoints)
-            bytes_downloaded_per_day = (
-                bytes_downloaded_total / len(download_datapoints) if download_datapoints else 0
-            )
+            bytes_downloaded_per_day = bytes_downloaded_total / 30
 
             # Get BytesUploaded (ingress)
             upload_response = cw.get_metric_statistics(
@@ -503,9 +524,7 @@ class S3Analyzer:
             )
             upload_datapoints = upload_response.get("Datapoints") or []
             bytes_uploaded_total = sum(dp.get("Sum") or 0 for dp in upload_datapoints)
-            bytes_uploaded_per_day = (
-                bytes_uploaded_total / len(upload_datapoints) if upload_datapoints else 0
-            )
+            bytes_uploaded_per_day = bytes_uploaded_total / 30
 
             return _TransferMetrics(
                 bytes_downloaded_total,
@@ -576,7 +595,7 @@ class S3Analyzer:
             if not source_region:
                 try:
                     loc = s3_client.get_bucket_location(Bucket=bucket_name)
-                    source_region = loc.get("LocationConstraint") or "us-east-1"
+                    source_region = bucket_region_name(loc.get("LocationConstraint"))
                 except Exception:
                     source_region = scan_region()
 
@@ -588,7 +607,7 @@ class S3Analyzer:
                         dest_bucket_name = match.group(1)
                         try:
                             dest_loc = s3_client.get_bucket_location(Bucket=dest_bucket_name)
-                            dest_region = dest_loc.get("LocationConstraint") or "us-east-1"
+                            dest_region = bucket_region_name(dest_loc.get("LocationConstraint"))
                             if dest_region != source_region:
                                 destination_regions.append(dest_region)
                                 is_cross_region = True

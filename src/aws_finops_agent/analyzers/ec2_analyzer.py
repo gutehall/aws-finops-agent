@@ -9,12 +9,15 @@ import logging
 import math
 import re
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
+from aws_finops_agent.data.fallback_pricing import REGIONS
 from aws_finops_agent.identity import record_identity
 from aws_finops_agent.models import (
     Confidence,
@@ -28,6 +31,7 @@ from aws_finops_agent.services.aws_pricing_service import (
     AWSPricingService,
     PriceQuote,
     combined_source,
+    ec2_price_attributes,
     get_pricing_service,
     legacy_price,
 )
@@ -201,15 +205,18 @@ _UPSIZE: dict[str, str] = {
     "m5.2xlarge": "m5.4xlarge",
 }
 
-# EBS price per GB/month for volumes of stopped instances (eu-west-1 approximation).
-_EBS_PRICE_PER_GB: dict[str, float] = {
-    "gp3": 0.08,
-    "gp2": 0.10,
-    "io1": 0.125,
-    "io2": 0.125,
-    "st1": 0.045,
-    "sc1": 0.025,
-}
+# Regions without an embedded EBS table are priced at eu-west-1 rates, and say so.
+_EBS_ESTIMATE_REGION = "eu-west-1"
+_DEFAULT_PRICE_ATTRIBUTES: Mapping[str, str] = MappingProxyType({})
+
+
+def _ebs_price_table(region: str) -> tuple[dict[str, float], bool]:
+    """EBS $/GB-month by volume type for the region, and whether it is that region's own."""
+    table = (REGIONS.get(region) or {}).get("ebs")
+    if table:
+        return table, True
+    return REGIONS[_EBS_ESTIMATE_REGION]["ebs"], False
+
 
 _STOP_TIMESTAMP = re.compile(r"\((\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} GMT)\)")
 _LEADING_INT = re.compile(r"\s*([+-]?\d+)")
@@ -280,7 +287,9 @@ class EC2Analyzer:
             if not instance_id or not instance_type:
                 continue
 
-            instance_cost = self._get_instance_price(instance_type, _instance_region(instance))
+            instance_cost = self._quote_instance_price(
+                instance_type, _instance_region(instance), ec2_price_attributes(instance)
+            ).price
             if _state(instance) == "running":
                 total_cost += instance_cost
 
@@ -319,21 +328,23 @@ class EC2Analyzer:
                     sp_coverage = self._savings_plans_service.get_coverage_for_instance(
                         instance_type, region
                     )
-                    if sp_coverage.coverage_percent >= 100:
-                        # Fully covered by a Savings Plan: RI recommendation would be redundant
+                    if sp_coverage is None:
+                        # Unknown Savings Plans: an RI could double an existing commitment.
+                        logger.warning(
+                            "[EC2Analyzer] Skipping RI rec for %s: Savings Plan data unavailable",
+                            instance_id,
+                        )
+                    elif sp_coverage.plans:
+                        # How much of the instance the plan covers is unknown (no utilization
+                        # data), so an RI could double the commitment.
                         logger.info(
-                            "[EC2Analyzer] Skipping RI rec for %s: covered by %s",
+                            "[EC2Analyzer] Skipping RI rec for %s: a Savings Plan may cover it "
+                            "(%s)",
                             instance_id, sp_coverage.covered_by,
                         )
                     else:
-                        ri_rec = get_ri_recommendations(instance_id, instance_type, region)
+                        ri_rec = get_ri_recommendations(instance_id, instance_type, region, instance)
                         if ri_rec:
-                            coverage_note = (
-                                f" (Note: {js_str(sp_coverage.coverage_percent)}% already "
-                                "covered by Savings Plan)"
-                                if sp_coverage.coverage_percent > 0
-                                else ""
-                            )
                             recommendations.append(
                                 RightSizingRecommendation(
                                     resource_id=instance_id,
@@ -348,7 +359,7 @@ class EC2Analyzer:
                                     price_source=ri_rec.price_source,
                                     commitment=True,
                                     confidence=cast(Confidence, ri_rec.confidence.lower()),
-                                    reasoning=ri_rec.reasoning + coverage_note,
+                                    reasoning=ri_rec.reasoning,
                                     metrics={"avgCpu": metrics.avg_cpu, "maxCpu": metrics.max_cpu},
                                 )
                             )
@@ -430,9 +441,16 @@ class EC2Analyzer:
 
         target_type = f"{target_family}.{size}"
         region = _instance_region(instance)
+        attributes = ec2_price_attributes(instance)
+        if (
+            attributes is None
+            or attributes.get("operatingSystem") == "Windows"
+            or "preInstalledSw" in attributes
+        ):
+            return None  # Graviton runs Linux only, without SQL Server
 
-        current_quote = self._quote_instance_price(instance_type, region)
-        target_quote = self._quote_instance_price(target_type, region)
+        current_quote = self._quote_instance_price(instance_type, region, attributes)
+        target_quote = self._quote_instance_price(target_type, region, attributes)
         current_cost = current_quote.price
         target_cost = target_quote.price
 
@@ -487,7 +505,16 @@ class EC2Analyzer:
         """Instance pricing; ENABLE_DYNAMIC_PRICING comes from the local scan config."""
         return self._quote_instance_price(instance_type, region).price
 
-    def _quote_instance_price(self, instance_type: str, region: str) -> PriceQuote:
+    def _quote_instance_price(
+        self,
+        instance_type: str,
+        region: str,
+        attributes: Mapping[str, str] | None = _DEFAULT_PRICE_ATTRIBUTES,
+    ) -> PriceQuote:
+        """Monthly on-demand price for the instance's OS, software and tenancy
+        (`ec2_price_attributes`). With `attributes` None (a platform or tenancy without a
+        Price List mapping) the Linux shared price is used and graded as an embedded rate.
+        """
         dynamic_pricing_enabled = get_config("ENABLE_DYNAMIC_PRICING")
         use_dynamic_pricing = (
             dynamic_pricing_enabled is not None and dynamic_pricing_enabled.lower() == "true"
@@ -496,8 +523,10 @@ class EC2Analyzer:
         if use_dynamic_pricing:
             try:
                 quote = self._pricing_service.quote_on_demand_price(
-                    "AmazonEC2", instance_type, region
+                    "AmazonEC2", instance_type, region, attributes or None
                 )
+                if attributes is None:
+                    quote = PriceQuote(quote.price, "legacy-table")  # Linux stand-in
                 logger.info(
                     "Dynamic pricing: %s in %s = $%s/month",
                     instance_type, region, to_fixed(quote.price, 2),
@@ -587,10 +616,11 @@ class EC2Analyzer:
         except ValueError:
             return None
 
-    def get_ebs_cost_for_instance(self, instance_id: str, region: str) -> float:
+    def get_ebs_cost_for_instance(self, instance_id: str, region: str) -> tuple[float, bool]:
         """Total monthly EBS cost for volumes attached to a stopped instance, from volume type
-        and size (EBS pricing, eu-west-1 approximation).
+        and size, and whether the region's own embedded EBS rates priced it (else eu-west-1).
         """
+        prices, regional = _ebs_price_table(region)
         try:
             total = 0.0
             next_token: str | None = None
@@ -603,16 +633,16 @@ class EC2Analyzer:
                 response = ec2_client.describe_volumes(**params)
                 for vol in response.get("Volumes") or []:
                     volume_type = vol.get("VolumeType") or "gp3"
-                    price_per_gb = _EBS_PRICE_PER_GB.get(volume_type, 0.08)
+                    price_per_gb = prices.get(volume_type, prices["gp3"])
                     size = vol.get("Size")
                     total += (size if size is not None else 0) * price_per_gb
                 next_token = response.get("NextToken")
                 if not next_token:
                     break
-            return total
+            return total, regional
         except Exception as error:
             logger.warning("[EC2Analyzer] Could not fetch EBS volumes for %s: %r", instance_id, error)
-            return 0
+            return 0, regional
 
     def _detect_instance_waste(
         self, instance: dict[str, Any], metrics: InstanceMetrics
@@ -627,7 +657,7 @@ class EC2Analyzer:
 
         # Only load instance price for running-instance waste checks (not needed for stopped)
         instance_quote = (
-            self._quote_instance_price(instance_type, region)
+            self._quote_instance_price(instance_type, region, ec2_price_attributes(instance))
             if state == "running"
             else legacy_price(0)
         )
@@ -635,7 +665,10 @@ class EC2Analyzer:
 
         # Check if stopped: report EBS cost and severity based on stop duration
         if state == "stopped":
-            ebs_cost = self.get_ebs_cost_for_instance(instance_id, region)
+            ebs_cost, ebs_regional = self.get_ebs_cost_for_instance(instance_id, region)
+            ebs_note = (
+                "" if ebs_regional else f" EBS cost is an {_EBS_ESTIMATE_REGION} price estimate."
+            )
 
             stop_time = self.parse_stop_timestamp(instance.get("StateTransitionReason"))
             days_stopped = (
@@ -658,13 +691,17 @@ class EC2Analyzer:
                 price_source="legacy-table",
                 description=(
                     "Instance is stopped but still incurring EBS storage costs "
-                    f"(~${to_fixed(ebs_cost, 2)}/month).{duration_note}"
+                    f"(~${to_fixed(ebs_cost, 2)}/month).{duration_note}{ebs_note}"
                 ),
                 recommendation=(
                     "Terminate instance if no longer needed, or create an AMI and terminate"
                 ),
                 auto_remediable=False,
             )
+
+        # No CPU datapoints (new instance, or the metric query failed) is not idle: skip
+        if state == "running" and metrics.sample_count == 0:
+            return None
 
         # Check for idle running instances
         if state == "running" and metrics.avg_cpu < 5 and metrics.max_cpu < 10:
@@ -712,7 +749,8 @@ class EC2Analyzer:
             return None
 
         region = _instance_region(instance)
-        current_quote = self._quote_instance_price(current_type, region)
+        attributes = ec2_price_attributes(instance)
+        current_quote = self._quote_instance_price(current_type, region, attributes)
         current_cost = current_quote.price
 
         # Skip if we don't have pricing data or insufficient metrics
@@ -732,7 +770,7 @@ class EC2Analyzer:
                 # Get available instance types for the same family
                 instance_family = current_type.split(".")[0]  # e.g., 't3', 'm5'
                 available_sizes, sizes_source = self._get_available_instance_sizes(
-                    instance_family, region
+                    instance_family, region, attributes
                 )
 
                 if available_sizes:
@@ -803,7 +841,7 @@ class EC2Analyzer:
         if recommended_type == current_type:
             return None
 
-        recommended_quote = self._quote_instance_price(recommended_type, region)
+        recommended_quote = self._quote_instance_price(recommended_type, region, attributes)
         savings = current_cost - recommended_quote.price
 
         # Only recommend if there are savings
@@ -823,7 +861,10 @@ class EC2Analyzer:
         )
 
     def _get_available_instance_sizes(
-        self, instance_family: str, region: str
+        self,
+        instance_family: str,
+        region: str,
+        attributes: Mapping[str, str] | None = _DEFAULT_PRICE_ATTRIBUTES,
     ) -> tuple[list[InstanceTypeInfo], PriceSource]:
         """Available instance sizes for a family, cheapest first, and their price source."""
         sizes: list[InstanceTypeInfo] = []
@@ -833,7 +874,7 @@ class EC2Analyzer:
         # Get all instance types in the family
         for instance_type, (v_cpus, memory_gb) in _INSTANCE_TYPE_SPECS.items():
             if instance_type.startswith(prefix):
-                quote = self._quote_instance_price(instance_type, region)
+                quote = self._quote_instance_price(instance_type, region, attributes)
                 if quote.price > 0:
                     quotes.append(quote)
                     sizes.append(

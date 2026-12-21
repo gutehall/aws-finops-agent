@@ -197,3 +197,11 @@ def test_a_quote_dated_in_the_future_is_refreshed(cache_path):
 def test_relative_xdg_cache_home_is_ignored():
     config = price_cache_config({"XDG_CACHE_HOME": "relative/dir"})
     assert config is not None and os.path.isabs(config.path)
+
+
+def test_default_quotes_keep_their_persistent_key(cache_path):
+    FakePricing().quote_on_demand_price("AmazonEC2", "m5.large", "eu-west-1")
+    with closing(sqlite3.connect(cache_path)) as db:
+        keys = [row[0] for row in db.execute("SELECT key FROM prices")]
+    # Unchanged by the OS/engine attributes: existing cache files stay valid.
+    assert keys == ["v1|ondemand|AmazonEC2|m5.large|eu-west-1"]

@@ -25,12 +25,13 @@ INSTANCE_MONTHLY_COST = 150
 BACKUP_PRICE_PER_GB = 0.095
 
 
+# Metric fields are None when there were no datapoints or the query failed: unknown, not 0.
 @dataclass
 class DocumentDBMetrics:
-    cpu_utilization: float
-    connections: float
-    read_latency: float
-    write_latency: float
+    cpu_utilization: float | None
+    connections: float | None
+    read_latency: float | None
+    write_latency: float | None
 
 
 def analyze_documentdb() -> list[OptimizationRecommendation]:
@@ -87,10 +88,10 @@ def _get_cluster_instances(cluster_id: str) -> list[dict[str, Any]]:
     return instances
 
 
-def _average(response: dict[str, Any]) -> float:
+def _average(response: dict[str, Any]) -> float | None:
     datapoints = response.get("Datapoints") or []
     if not datapoints:
-        return 0
+        return None
     return sum(dp.get("Average") or 0 for dp in datapoints) / len(datapoints)
 
 
@@ -118,7 +119,7 @@ def _get_documentdb_metrics(cluster_id: str) -> DocumentDBMetrics:
         )
     except Exception as error:
         logger.warning("Could not fetch DocumentDB metrics for %s: %s", cluster_id, error)
-        return DocumentDBMetrics(0, 0, 0, 0)
+        return DocumentDBMetrics(None, None, None, None)
 
 
 def _analyze_documentdb_cluster(
@@ -129,20 +130,26 @@ def _analyze_documentdb_cluster(
     if not cluster_id:
         return recommendations
 
-    # Check for idle DocumentDB cluster
-    if metrics.cpu_utilization < 5 and metrics.connections < 1:
-        estimated_monthly_cost = (len(instances) or 1) * INSTANCE_MONTHLY_COST
+    cpu, connections = metrics.cpu_utilization, metrics.connections
+    instance_count = len(instances)
+    classes = sorted({i.get("DBInstanceClass") or "" for i in instances} - {""})
+
+    # Check for idle DocumentDB cluster (only on measured CPU and connections). The cost is
+    # one guessed constant per instance, whatever its class: graded share.
+    if cpu is not None and connections is not None and cpu < 5 and connections < 1:
+        estimated_monthly_cost = (instance_count or 1) * INSTANCE_MONTHLY_COST
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=cluster_id,
                 resource_type="DOCUMENTDB",
                 action_type="TERMINATE",
                 estimated_monthly_savings=estimated_monthly_cost,
+                evidence="share",
                 confidence="HIGH",
                 reasoning=(
                     "DocumentDB cluster appears idle "
-                    f"(CPU: {to_fixed(metrics.cpu_utilization, 1)}%, "
-                    f"Connections: {to_fixed(metrics.connections, 0)})"
+                    f"(CPU: {to_fixed(cpu, 1)}%, "
+                    f"Connections: {to_fixed(connections, 0)})"
                 ),
                 auto_executable=False,
                 current_configuration={},
@@ -152,24 +159,24 @@ def _analyze_documentdb_cluster(
         )
 
     # Check for right-sizing opportunity
-    if metrics.cpu_utilization < 20 and instances:
-        instance_class = instances[0].get("DBInstanceClass") or ""
+    if cpu is not None and cpu < 20 and instances:
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=cluster_id,
                 resource_type="DOCUMENTDB",
                 action_type="RESIZE",
                 estimated_monthly_savings=50,  # Approximate savings from downsizing
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
                     "DocumentDB cluster has low CPU utilization "
-                    f"({to_fixed(metrics.cpu_utilization, 1)}%). Consider downsizing instance "
+                    f"({to_fixed(cpu, 1)}%). Consider downsizing instance "
                     "class."
                 ),
                 auto_executable=False,
                 current_configuration={
-                    "instanceClass": instance_class,
-                    "cpuUtilization": metrics.cpu_utilization,
+                    "instanceClass": ", ".join(classes),
+                    "cpuUtilization": cpu,
                 },
                 recommended_configuration={"downsizeInstanceClass": True},
                 tags={},
@@ -177,8 +184,7 @@ def _analyze_documentdb_cluster(
         )
 
     # Check for storage optimization (simplified: instance count and CPU utilization)
-    instance_count = len(instances)
-    if instance_count > 0 and metrics.cpu_utilization < 10:
+    if instance_count > 0 and cpu is not None and cpu < 10:
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=cluster_id,
@@ -188,13 +194,13 @@ def _analyze_documentdb_cluster(
                 confidence="LOW",
                 reasoning=(
                     "DocumentDB cluster has low CPU utilization "
-                    f"({to_fixed(metrics.cpu_utilization, 1)}%) with {instance_count} "
+                    f"({to_fixed(cpu, 1)}%) with {instance_count} "
                     "instance(s). Consider reviewing storage and instance configuration."
                 ),
                 auto_executable=False,
                 current_configuration={
                     "instanceCount": instance_count,
-                    "cpuUtilization": metrics.cpu_utilization,
+                    "cpuUtilization": cpu,
                 },
                 recommended_configuration={"reviewStorageRequirements": True},
                 tags={},

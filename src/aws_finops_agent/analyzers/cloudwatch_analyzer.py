@@ -19,12 +19,17 @@ logger = logging.getLogger(__name__)
 cloudwatch_client = regional_client("cloudwatch")
 logs_client = regional_client("logs")
 
+# CloudWatch Logs Standard ingest is about $0.50/GB; Infrequent Access is about half.
+_STANDARD_INGEST_PER_GB = 0.50
+_IA_INGEST_SHARE = 0.50
+_INGEST_WINDOW_DAYS = 7
+# Flag Standard groups whose extrapolated ingest is at least this many dollars a month.
+_INGEST_FINDING_FLOOR = 5.0
+
 
 @dataclass
 class LogGroupMetrics:
-    size_bytes: float
     ingested_bytes: float
-    stored_bytes: float
 
 
 def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
@@ -34,9 +39,8 @@ def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
     alarms = _get_all_cloudwatch_alarms()
     logger.info("Found %d CloudWatch metrics and %d alarms", len(metrics), len(alarms))
 
-    # Analyze custom metrics (AWS first 10,000 custom metrics are $0.30/metric/mo;
-    # Wait: AWS free tier is 10 custom metrics, standard tier 1 is up to 10,000 at $0.30,
-    # and flag accounts with high custom metric counts > 10,000 where tiering/sprawl matters).
+    # Custom metrics: the first 10,000 cost $0.30/metric-month, the next 240,000 $0.10. Flag
+    # accounts above 10,000, where sprawl matters.
     custom_metrics = [
         m for m in metrics if m.get("Namespace") and not m["Namespace"].startswith("AWS/")
     ]
@@ -49,7 +53,9 @@ def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
                 resource_id="CloudWatch Custom Metrics",
                 resource_type="CLOUDWATCH",
                 action_type="MODIFY",
+                # Assumes every metric above 10,000 can go.
                 estimated_monthly_savings=estimated_monthly_cost,
+                evidence="share",
                 confidence="MEDIUM",
                 reasoning=(
                     f"High number of custom metrics ({len(custom_metrics)}). Consider "
@@ -62,15 +68,15 @@ def _analyze_cloudwatch_metrics() -> list[OptimizationRecommendation]:
             )
         )
 
-    # Analyze alarms
-    inactive_alarms = [a for a in alarms if a.get("StateValue") in ("INSUFFICIENT_DATA", "OK")]
+    # Analyze alarms: OK is a healthy alarm; INSUFFICIENT_DATA may watch a metric that is gone
+    inactive_alarms = [a for a in alarms if a.get("StateValue") == "INSUFFICIENT_DATA"]
     if len(inactive_alarms) > 50:
         recommendations.append(
             OptimizationRecommendation(
                 resource_id="CloudWatch Alarms",
                 resource_type="CLOUDWATCH",
                 action_type="MODIFY",
-                estimated_monthly_savings=0,  # Alarms are free, but cleanup is recommended
+                estimated_monthly_savings=0,  # Which alarms are unused is not known
                 confidence="LOW",
                 reasoning=(
                     f"Found {len(inactive_alarms)} inactive CloudWatch alarms. Consider "
@@ -128,7 +134,8 @@ def _get_all_cloudwatch_metrics() -> list[dict[str, Any]]:
         )
         metrics.extend(response.get("Metrics") or [])
         next_token = response.get("NextToken")
-        if not (next_token and len(metrics) < 10000):  # Limit to avoid excessive API calls
+        # Every page: a cap at 10,000 made the "above 10,000" check unreachable.
+        if not next_token:
             break
     return metrics
 
@@ -163,44 +170,39 @@ def _get_all_log_groups() -> list[dict[str, Any]]:
     return log_groups
 
 
-def _get_log_group_metrics(log_group_name: str) -> LogGroupMetrics:
+def _get_log_group_metrics(log_group_name: str) -> LogGroupMetrics | None:
+    """Ingestion over 7 days, or None when unknown (no datapoints or a failed query).
+    Stored bytes come from DescribeLogGroups: AWS/Logs has no stored-bytes metric.
+    """
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)  # 7 days
-
-    def datapoints(metric_name: str, statistic: str) -> list[dict[str, Any]]:
+    try:
         response = cloudwatch_client.get_metric_statistics(
             Namespace="AWS/Logs",
-            MetricName=metric_name,
+            MetricName="IncomingBytes",
             Dimensions=[{"Name": "LogGroupName", "Value": log_group_name}],
             StartTime=start_time,
             EndTime=end_time,
             Period=86400,
-            Statistics=[statistic],
+            Statistics=["Sum"],
         )
-        return list(response.get("Datapoints") or [])
-
-    try:
-        size = datapoints("IncomingBytes", "Sum")
-        ingested = datapoints("IncomingBytes", "Sum")
-        stored = datapoints("StoredBytes", "Average")
-        return LogGroupMetrics(
-            size_bytes=sum(dp.get("Sum") or 0 for dp in size),
-            ingested_bytes=sum(dp.get("Sum") or 0 for dp in ingested),
-            stored_bytes=(stored[-1].get("Average") or 0) if stored else 0,
-        )
-    except Exception:
-        logger.warning("Could not fetch CloudWatch Logs metrics for %s", log_group_name)
-        return LogGroupMetrics(0, 0, 0)
+    except Exception as error:
+        logger.warning("Could not fetch CloudWatch Logs metrics for %s: %r", log_group_name, error)
+        return None
+    ingested = response.get("Datapoints") or []
+    if not ingested:
+        return None
+    return LogGroupMetrics(ingested_bytes=sum(dp.get("Sum") or 0 for dp in ingested))
 
 
 def _analyze_log_group(
-    log_group: dict[str, Any], metrics: LogGroupMetrics
+    log_group: dict[str, Any], metrics: LogGroupMetrics | None
 ) -> OptimizationRecommendation | None:
     name = log_group.get("logGroupName")
     if not name:
         return None
 
-    raw_stored = metrics.stored_bytes or log_group.get("storedBytes") or 0
+    raw_stored = log_group.get("storedBytes") or 0
     stored_gb = raw_stored / (1024 * 1024 * 1024)
     retention = log_group.get("retentionInDays")
 
@@ -230,8 +232,8 @@ def _analyze_log_group(
             tags={},
         )
 
-    # Check for unused log groups (no ingestion)
-    if metrics.ingested_bytes == 0 and stored_gb < 0.1:
+    # Check for unused log groups (measured zero ingestion)
+    if metrics is not None and metrics.ingested_bytes == 0 and stored_gb < 0.1:
         return OptimizationRecommendation(
             resource_id=name,
             resource_type="CLOUDWATCH",
@@ -252,7 +254,49 @@ def _analyze_log_group(
     if not retention:
         return _no_retention(name, stored_gb, "MEDIUM")
 
+    # Ingestion is the main CloudWatch Logs cost. Infrequent Access is cheaper when logs
+    # are rarely queried; query frequency is unknown, so the saving is a share.
+    ingest = _ingest_ia_finding(name, log_group, metrics)
+    if ingest:
+        return ingest
+
     return None
+
+
+def _ingest_ia_finding(
+    name: str, log_group: dict[str, Any], metrics: LogGroupMetrics | None
+) -> OptimizationRecommendation | None:
+    if metrics is None or metrics.ingested_bytes <= 0:
+        return None
+    if (log_group.get("logGroupClass") or "STANDARD") != "STANDARD":
+        return None
+    ingested_gb = metrics.ingested_bytes / (1024 * 1024 * 1024)
+    monthly_ingest = ingested_gb * _STANDARD_INGEST_PER_GB * (30 / _INGEST_WINDOW_DAYS)
+    savings = monthly_ingest * _IA_INGEST_SHARE
+    if savings < _INGEST_FINDING_FLOOR:
+        return None
+    return OptimizationRecommendation(
+        resource_id=name,
+        resource_type="CLOUDWATCH",
+        action_type="MODIFY",
+        estimated_monthly_savings=savings,
+        evidence="share",
+        confidence="LOW",
+        reasoning=(
+            f"CloudWatch Log Group ingested {to_fixed(ingested_gb, 2)} GB in "
+            f"{_INGEST_WINDOW_DAYS} days (~${to_fixed(monthly_ingest, 2)}/month at the "
+            "Standard ingest rate). Infrequent Access cuts ingest cost about in half when "
+            "logs are rarely queried."
+        ),
+        auto_executable=False,
+        current_configuration={
+            "logGroupClass": "STANDARD",
+            "ingestedGB7d": ingested_gb,
+            "monthlyIngestCost": monthly_ingest,
+        },
+        recommended_configuration={"logGroupClass": "INFREQUENT_ACCESS"},
+        tags={},
+    )
 
 
 def _no_retention(

@@ -12,7 +12,6 @@ from typing import Any
 
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
-from aws_finops_agent.utils.js_number import to_fixed
 
 logger = logging.getLogger(__name__)
 
@@ -20,11 +19,13 @@ mq_client = regional_client("mq")
 cloudwatch_client = regional_client("cloudwatch")
 
 
+# Connection metric per engine (Amazon MQ publishes no engine-neutral message counts).
+_CONNECTION_METRIC = {"ACTIVEMQ": "CurrentConnectionsCount", "RABBITMQ": "ConnectionCount"}
+
+
 @dataclass
 class MqMetrics:
-    messages_in: float
-    messages_out: float
-    connections: float
+    max_connections: float  # highest hourly maximum across the broker's instances
 
 
 def analyze_mq_brokers() -> list[OptimizationRecommendation]:
@@ -39,12 +40,7 @@ def analyze_mq_brokers() -> list[OptimizationRecommendation]:
             continue
         try:
             details = _get_broker_details(broker_id)
-            broker_name = (
-                (details or {}).get("BrokerName")
-                or broker.get("BrokerName")
-                or broker_id
-            )
-            metrics = _get_mq_metrics(broker_name)
+            metrics = _get_mq_metrics(details) if details else None
             recommendations.extend(_analyze_mq_broker(details, metrics))
         except Exception:
             logger.exception("Error analyzing MQ broker %s", broker_id)
@@ -77,115 +73,72 @@ def _get_broker_details(broker_id: str) -> dict[str, Any] | None:
         return None
 
 
-def _get_mq_metrics(broker_name: str) -> MqMetrics:
+def _metric_brokers(broker: dict[str, Any]) -> list[str]:
+    """The `Broker` dimension values: ActiveMQ active/standby brokers publish per instance."""
+    name: str = broker.get("BrokerName") or broker["BrokerId"]
+    if broker.get("EngineType", "").upper() == "ACTIVEMQ" and (
+        broker.get("DeploymentMode") == "ACTIVE_STANDBY_MULTI_AZ"
+    ):
+        return [f"{name}-1", f"{name}-2"]
+    return [name]
+
+
+def _get_mq_metrics(broker: dict[str, Any]) -> MqMetrics | None:
+    """Connection counts, or None when unknown (unknown engine, no datapoints, or an error)."""
+    metric = _CONNECTION_METRIC.get((broker.get("EngineType") or "").upper())
+    if not metric:
+        return None
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
-
-    def datapoints(metric_name: str, statistic: str) -> list[dict[str, Any]]:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/AmazonMQ",
-            MetricName=metric_name,
-            Dimensions=[{"Name": "Broker", "Value": broker_name}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=3600,
-            Statistics=[statistic],
-        )
-        return list(response.get("Datapoints") or [])
-
+    points: list[dict[str, Any]] = []
     try:
-        messages_in = datapoints("MessagesIn", "Sum")
-        messages_out = datapoints("MessagesOut", "Sum")
-        connections = datapoints("ActiveConnections", "Average")
-        return MqMetrics(
-            messages_in=sum(dp.get("Sum") or 0 for dp in messages_in),
-            messages_out=sum(dp.get("Sum") or 0 for dp in messages_out),
-            connections=(
-                sum(dp.get("Average") or 0 for dp in connections) / len(connections)
-                if connections
-                else 0
-            ),
-        )
-    except Exception:
-        logger.warning("Could not fetch MQ metrics for %s", broker_name)
-        return MqMetrics(0, 0, 0)
+        for dimension in _metric_brokers(broker):
+            response = cloudwatch_client.get_metric_statistics(
+                Namespace="AWS/AmazonMQ",
+                MetricName=metric,
+                Dimensions=[{"Name": "Broker", "Value": dimension}],
+                StartTime=start_time,
+                EndTime=end_time,
+                Period=3600,
+                Statistics=["Maximum"],
+            )
+            points.extend(response.get("Datapoints") or [])
+    except Exception as error:
+        logger.warning("Could not fetch MQ metrics for %s: %r", broker.get("BrokerId"), error)
+        return None
+    if not points:
+        return None
+    return MqMetrics(max_connections=max(dp.get("Maximum") or 0 for dp in points))
 
 
 def _analyze_mq_broker(
-    broker: dict[str, Any] | None, metrics: MqMetrics
+    broker: dict[str, Any] | None, metrics: MqMetrics | None
 ) -> list[OptimizationRecommendation]:
     recommendations: list[OptimizationRecommendation] = []
-    if not broker or not broker.get("BrokerId"):
-        return recommendations
+    if not broker or not broker.get("BrokerId") or metrics is None:
+        return recommendations  # no broker details or unknown usage: no finding
     broker_id: str = broker["BrokerId"]
 
-    # Check for idle MQ broker
-    if metrics.messages_in == 0 and metrics.messages_out == 0 and metrics.connections == 0:
+    # Idle: no client connected at any point in the window
+    if metrics.max_connections == 0:
         idle_type = broker.get("HostInstanceType") or "mq.t3.micro"
-        estimated_monthly_cost = 20 if "t3.micro" in idle_type else 50  # Approximate cost
+        # No Price List lookup for MQ: an assumed broker cost, graded share.
+        estimated_monthly_cost = 20 if "t3.micro" in idle_type else 50
         recommendations.append(
             OptimizationRecommendation(
                 resource_id=broker_id,
                 resource_type="MQ",
                 action_type="TERMINATE",
                 estimated_monthly_savings=estimated_monthly_cost,
-                confidence="HIGH",
+                evidence="share",
+                confidence="MEDIUM",
                 reasoning=(
-                    "MQ broker appears idle (no messages or connections). Broker instance "
-                    f"{idle_type} is incurring costs."
+                    "MQ broker appears idle (no client connections in the last 7 days). "
+                    f"Broker instance {idle_type} is incurring costs."
                 ),
                 auto_executable=False,
                 current_configuration={},
                 recommended_configuration={},
-                tags={},
-            )
-        )
-
-    # Check for right-sizing opportunity (metrics span 7 days)
-    instance_type = broker.get("HostInstanceType") or ""
-    messages_per_day = metrics.messages_in / 7  # Average per day
-
-    if "m5.large" in instance_type and messages_per_day < 10000:
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=broker_id,
-                resource_type="MQ",
-                action_type="RESIZE",
-                estimated_monthly_savings=30,  # Approximate savings from downsizing
-                confidence="MEDIUM",
-                reasoning=(
-                    f"MQ broker has low message throughput ({to_fixed(messages_per_day, 0)} "
-                    f"messages/day) with {instance_type}. Consider downsizing to mq.t3.micro or "
-                    "mq.t3.small."
-                ),
-                auto_executable=False,
-                current_configuration={
-                    "instanceType": instance_type,
-                    "messagesPerDay": messages_per_day,
-                },
-                recommended_configuration={"downsizeInstanceType": True},
-                tags={},
-            )
-        )
-
-    # Check for storage optimization. Storage information may not be in DescribeBroker;
-    # this is a simplified check based on message throughput.
-    if messages_per_day < 1000 and metrics.messages_in > 0:
-        recommendations.append(
-            OptimizationRecommendation(
-                resource_id=broker_id,
-                resource_type="MQ",
-                action_type="MODIFY",
-                # Storage optimization would require additional API calls
-                estimated_monthly_savings=0,
-                confidence="LOW",
-                reasoning=(
-                    f"MQ broker has low message throughput ({to_fixed(messages_per_day, 0)} "
-                    "messages/day). Consider reviewing storage and broker configuration."
-                ),
-                auto_executable=False,
-                current_configuration={"messagesPerDay": messages_per_day},
-                recommended_configuration={"reviewStorageRequirements": True},
                 tags={},
             )
         )

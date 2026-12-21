@@ -29,20 +29,12 @@ ELB_PRICING: dict[str, float] = {
 
 
 def analyze_load_balancers() -> list[OptimizationRecommendation]:
-    try:
-        load_balancers = _get_all_load_balancers()
-        recommendations: list[OptimizationRecommendation] = []
-        for lb in load_balancers:
-            if not lb.get("LoadBalancerArn"):
-                continue
-            try:
-                recommendations.extend(_analyze_load_balancer(lb))
-            except Exception:
-                logger.exception("Error analyzing load balancer %s", lb.get("LoadBalancerName"))
-        return recommendations
-    except Exception:
-        logger.exception("ELB analysis failed")
-        raise
+    # AWS errors (target groups, target health) raise: the registry reports a failed result.
+    recommendations: list[OptimizationRecommendation] = []
+    for lb in _get_all_load_balancers():
+        if lb.get("LoadBalancerArn"):
+            recommendations.extend(_analyze_load_balancer(lb))
+    return recommendations
 
 
 def _get_all_load_balancers() -> list[dict[str, Any]]:
@@ -93,6 +85,8 @@ def _analyze_load_balancer(lb: dict[str, Any]) -> list[OptimizationRecommendatio
     active_connections = _get_elb_metric(arn, conn_metric, start_time, end_time, lb_type)
     processed_bytes = _get_elb_metric(arn, "ProcessedBytes", start_time, end_time, lb_type)
 
+    # No datapoints (or a failed query) is unknown use, not zero use.
+    usage_measured = bool(active_connections) and bool(processed_bytes)
     avg_active_connections = _calculate_average(active_connections)
     total_processed_bytes = sum(dp.get("Sum") or 0 for dp in processed_bytes)
 
@@ -134,8 +128,12 @@ def _analyze_load_balancer(lb: dict[str, Any]) -> list[OptimizationRecommendatio
             )
         )
 
-    # Check for idle load balancer (less than 1MB processed)
-    if avg_active_connections < 1 and total_processed_bytes < 1024 * 1024:
+    # Check for idle load balancer (less than 1MB processed); one TERMINATE per balancer.
+    elif (
+        usage_measured
+        and avg_active_connections < 1
+        and total_processed_bytes < 1024 * 1024
+    ):
         processed_mb = to_fixed(total_processed_bytes / (1024 * 1024), 2)
         recommendations.append(
             OptimizationRecommendation(
@@ -185,15 +183,13 @@ def _get_healthy_targets_count(target_groups: list[dict[str, Any]]) -> int:
         tg_arn = tg.get("TargetGroupArn")
         if not tg_arn:
             continue
-        try:
-            response = elb_client.describe_target_health(TargetGroupArn=tg_arn)
-            healthy_count += sum(
-                1
-                for desc in response.get("TargetHealthDescriptions") or []
-                if (desc.get("TargetHealth") or {}).get("State") == "healthy"
-            )
-        except Exception:
-            logger.warning("Error getting target health for %s", tg_arn)
+        # A failure raises: an unknown health is not "no healthy targets".
+        response = elb_client.describe_target_health(TargetGroupArn=tg_arn)
+        healthy_count += sum(
+            1
+            for desc in response.get("TargetHealthDescriptions") or []
+            if (desc.get("TargetHealth") or {}).get("State") == "healthy"
+        )
     return healthy_count
 
 
