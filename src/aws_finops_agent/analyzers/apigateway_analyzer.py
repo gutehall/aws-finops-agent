@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded
@@ -117,8 +118,8 @@ def analyze_api_gateways() -> list[OptimizationRecommendation]:
             for stage in _get_api_stages(api["id"]):
                 metrics = _get_api_gateway_metrics(api, stage)
                 recommendations.extend(_analyze_api_gateway(api, stage, metrics))
-        except Exception:
-            logger.exception("Error analyzing API Gateway %s", api.get("name"))
+        except Exception as error:
+            skip_failed_resource("API Gateway", api.get("name"), error)
 
     recommendations.extend(_analyze_v2_apis())
 
@@ -438,8 +439,8 @@ def _check_http_api_migration(
             auto_executable=False,
             tags=metrics.tags,
         )
-    except Exception:
-        logger.exception("Error checking HTTP API migration for %s", api.get("id"))
+    except Exception as error:
+        skip_failed_resource("API Gateway", api.get("id"), error)
         return None
 
 
@@ -505,8 +506,8 @@ def _is_http_api_compatible(api_id: str) -> dict[str, Any]:
                 ):
                     has_parameter_mappings = True
         has_usage_plans = _has_usage_plan(api_id)
-    except Exception:
-        logger.exception("Could not check HTTP API compatibility of %s", api_id)
+    except Exception as error:
+        skip_failed_resource("API Gateway", api_id, error)
         return {"compatible": False, "confidence": "LOW", "notes": "Compatibility unknown."}
 
     blockers: list[str] = []
@@ -551,14 +552,17 @@ def _analyze_v2_apis() -> list[OptimizationRecommendation]:
         api_id = api.get("ApiId")
         if not api_id:
             continue
-        protocol = api.get("ProtocolType") or "HTTP"
-        tags = dict(api.get("Tags") or {})
-        if is_excluded(tags):
-            continue
-        for stage in _get_v2_stages(api_id):
-            rec = _analyze_v2_stage(api, stage, protocol, tags)
-            if rec:
-                recommendations.append(rec)
+        try:
+            protocol = api.get("ProtocolType") or "HTTP"
+            tags = dict(api.get("Tags") or {})
+            if is_excluded(tags):
+                continue
+            for stage in _get_v2_stages(api_id):
+                rec = _analyze_v2_stage(api, stage, protocol, tags)
+                if rec:
+                    recommendations.append(rec)
+        except Exception as error:
+            skip_failed_resource("API Gateway", api_id, error)
     return recommendations
 
 

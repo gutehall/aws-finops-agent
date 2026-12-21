@@ -7,6 +7,7 @@ import math
 import time
 from typing import TYPE_CHECKING, Any, cast
 
+from aws_finops_agent.analyzers.partial_failures import collect_partial_warnings
 from aws_finops_agent.utils.js_number import json_stringify
 from aws_finops_agent.models import (
     Confidence,
@@ -126,7 +127,8 @@ class FunctionBasedAnalyzerAdapter:
     def analyze(self, ctx: ScanContext | None = None) -> ServiceAnalysisResult:
         start = time.monotonic()
         try:
-            recommendations = self._analyzer_function()
+            with collect_partial_warnings() as partial:
+                recommendations = self._analyzer_function()
             right_sizing = _right_sizing(recommendations)
             waste = _waste(recommendations)
             return ServiceAnalysisResult(
@@ -138,6 +140,7 @@ class FunctionBasedAnalyzerAdapter:
                 waste_detected=waste,
                 metrics=ServiceMetrics(),
                 analysis_time=(time.monotonic() - start) * 1000,
+                warnings=list(partial),
             )
         except Exception as error:
             logger.error("Error analyzing %s", self.service_name, exc_info=error)

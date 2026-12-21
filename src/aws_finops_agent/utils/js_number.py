@@ -138,3 +138,29 @@ def to_locale_string(value: float) -> str:
     fraction = fraction.rstrip("0")
     text = f"{int(whole):,}"
     return f"{sign}{text}.{fraction}" if fraction else f"{sign}{text}"
+
+
+_JS_DECIMAL = re.compile(r"[+-]?(?:Infinity|(?:[0-9]+\.?[0-9]*|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)")
+_JS_RADIX = {"x": (16, "0-9a-fA-F"), "o": (8, "0-7"), "b": (2, "01")}
+
+
+def js_number(text: str, *, empty_as_zero: bool = True) -> float:
+    """`Number(text)` for a string already trimmed of whitespace.
+
+    Decimal, Infinity, and 0x/0o/0b literals parse; anything else is NaN.
+    With `empty_as_zero`, an empty string is 0, as in JavaScript. Without it, empty is NaN.
+    """
+    if text == "":
+        return 0.0 if empty_as_zero else math.nan
+    if _JS_DECIMAL.fullmatch(text):
+        return float(text.replace("Infinity", "inf"))
+    if len(text) > 2 and text[0] == "0" and text[1].lower() in _JS_RADIX:
+        base, digits = _JS_RADIX[text[1].lower()]
+        if re.fullmatch(f"[{digits}]+", text[2:]):
+            return float(int(text[2:], base))
+    return math.nan
+
+
+def js_or_undefined(value: str | None) -> str:
+    """A possibly missing string as a JavaScript template literal prints it."""
+    return "undefined" if value is None else value

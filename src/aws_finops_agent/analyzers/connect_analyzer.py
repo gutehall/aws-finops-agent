@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_str
@@ -105,10 +106,7 @@ def analyze_connect() -> list[OptimizationRecommendation]:
 
             recommendations.extend(instance_recs)
         except Exception as error:
-            logger.warning(
-                "Connect instance details failed %s",
-                {"instanceId": instance.get("Id"), "error": error},
-            )
+            skip_failed_resource("Connect", instance.get("Id"), error)
 
     logger.info("Connect analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

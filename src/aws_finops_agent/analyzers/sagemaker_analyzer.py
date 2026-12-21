@@ -11,6 +11,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
+from aws_finops_agent.analyzers.partial_failures import (
+    collect_partial_warnings,
+    skip_failed_resource,
+)
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
@@ -87,34 +91,25 @@ def _get_cw_metric(
     start_time: datetime,
     end_time: datetime,
 ) -> list[dict[str, Any]]:
-    try:
-        res = cw_client.get_metric_statistics(
-            Namespace=namespace,
-            MetricName=metric_name,
-            Dimensions=dimensions,
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=3600,
-            Statistics=["Average", "Sum"],
-        )
-        return list(res.get("Datapoints") or [])
-    except Exception as exc:
-        # Callers read [] as "no data", never as zero use.
-        logger.warning("CloudWatch %s %s query failed: %s", namespace, metric_name, exc)
-        return []
+    res = cw_client.get_metric_statistics(
+        Namespace=namespace,
+        MetricName=metric_name,
+        Dimensions=dimensions,
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=3600,
+        Statistics=["Average", "Sum"],
+    )
+    return list(res.get("Datapoints") or [])
 
 
 def _may_autoscale(endpoint: str, variants: list[str]) -> bool:
-    """True when a variant already has a scalable target, or when the lookup fails."""
-    try:
-        res = auto_scaling_client.describe_scalable_targets(
-            ServiceNamespace="sagemaker",
-            ResourceIds=[f"endpoint/{endpoint}/variant/{v}" for v in variants],
-        )
-        return bool(res.get("ScalableTargets"))
-    except Exception as exc:
-        logger.warning("Application Auto Scaling lookup for endpoint %s failed: %s", endpoint, exc)
-        return True
+    """True when a variant already has a scalable target."""
+    res = auto_scaling_client.describe_scalable_targets(
+        ServiceNamespace="sagemaker",
+        ResourceIds=[f"endpoint/{endpoint}/variant/{v}" for v in variants],
+    )
+    return bool(res.get("ScalableTargets"))
 
 
 def _avg(dp: list[dict[str, Any]]) -> float:
@@ -167,59 +162,77 @@ class SageMakerAnalyzer:
             + len(domains) + len(pipelines)
         )
 
-        # Notebooks
-        for nb in notebooks:
-            if not nb.get("NotebookInstanceName"):
-                continue
-            nb_waste, nb_recs, cost = self._analyze_notebook(nb)
-            waste.extend(nb_waste)
-            recommendations.extend(nb_recs)
-            total_cost += cost
+        with collect_partial_warnings() as partial:
+            # Notebooks
+            for nb in notebooks:
+                if not nb.get("NotebookInstanceName"):
+                    continue
+                try:
+                    nb_waste, nb_recs, cost = self._analyze_notebook(nb)
+                except Exception as error:
+                    skip_failed_resource("SageMaker", nb.get("NotebookInstanceName"), error)
+                    continue
+                waste.extend(nb_waste)
+                recommendations.extend(nb_recs)
+                total_cost += cost
 
-        # Endpoints
-        for ep in endpoints:
-            if not ep.get("EndpointName"):
-                continue
-            ep_waste, ep_recs, cost = self._analyze_endpoint(ep)
-            waste.extend(ep_waste)
-            recommendations.extend(ep_recs)
-            total_cost += cost
+            # Endpoints
+            for ep in endpoints:
+                if not ep.get("EndpointName"):
+                    continue
+                try:
+                    ep_waste, ep_recs, cost = self._analyze_endpoint(ep)
+                except Exception as error:
+                    skip_failed_resource("SageMaker", ep.get("EndpointName"), error)
+                    continue
+                waste.extend(ep_waste)
+                recommendations.extend(ep_recs)
+                total_cost += cost
 
-        # Training and processing jobs are only counted: per-job advice had no measured saving.
+            # Training and processing jobs are only counted: per-job advice had no measured saving.
 
-        # Studio domains
-        for domain in domains:
-            domain_id = domain.get("DomainId")
-            if not domain_id:
-                continue
-            domain_name = domain.get("DomainName")
-            domain_waste = self._analyze_studio_domain(
-                domain_id, domain_name if domain_name is not None else domain_id
+            # Studio domains
+            for domain in domains:
+                domain_id = domain.get("DomainId")
+                if not domain_id:
+                    continue
+                domain_name = domain.get("DomainName")
+                try:
+                    domain_waste = self._analyze_studio_domain(
+                        domain_id, domain_name if domain_name is not None else domain_id
+                    )
+                except Exception as error:
+                    skip_failed_resource("SageMaker", domain_id, error)
+                    continue
+                if domain_waste:
+                    waste.append(domain_waste)
+
+            # Pipelines
+            for pipeline in pipelines:
+                pipeline_name = pipeline.get("PipelineName")
+                if not pipeline_name:
+                    continue
+                try:
+                    pipeline_waste = self._analyze_pipeline(pipeline_name)
+                except Exception as error:
+                    skip_failed_resource("SageMaker", pipeline_name, error)
+                    continue
+                if pipeline_waste:
+                    waste.append(pipeline_waste)
+
+            return ServiceAnalysisResult(
+                service_name=self.service_name,
+                analyzed=True,
+                resource_count=resource_count,
+                total_monthly_cost=total_cost,
+                recommendations=recommendations,
+                waste_detected=waste,
+                metrics=ServiceMetrics(
+                    idle_resources=sum(1 for w in waste if w.waste_type == "idle")
+                ),
+                analysis_time=(time.monotonic() - start) * 1000,
+                warnings=list(partial),
             )
-            if domain_waste:
-                waste.append(domain_waste)
-
-        # Pipelines
-        for pipeline in pipelines:
-            pipeline_name = pipeline.get("PipelineName")
-            if not pipeline_name:
-                continue
-            pipeline_waste = self._analyze_pipeline(pipeline_name)
-            if pipeline_waste:
-                waste.append(pipeline_waste)
-
-        return ServiceAnalysisResult(
-            service_name=self.service_name,
-            analyzed=True,
-            resource_count=resource_count,
-            total_monthly_cost=total_cost,
-            recommendations=recommendations,
-            waste_detected=waste,
-            metrics=ServiceMetrics(
-                idle_resources=sum(1 for w in waste if w.waste_type == "idle")
-            ),
-            analysis_time=(time.monotonic() - start) * 1000,
-        )
 
     def detect_waste(self) -> list[WasteDetectionResult]:
         return self.analyze().waste_detected
@@ -235,15 +248,12 @@ class SageMakerAnalyzer:
         cost_quote = _get_instance_monthly_cost(instance_type)
         cost = cost_quote.price
 
-        try:
-            details = sm_client.describe_notebook_instance(NotebookInstanceName=name)
-            tags = _tag_map(details.get("Tags"))
-            # Describe* has no tags; when absent they stay unknown for the join fallback.
-            record_identity(id=name, tags=details.get("Tags"))
-            if is_excluded(tags):
-                return waste, recs, 0
-        except Exception:
-            pass  # proceed without tags
+        details = sm_client.describe_notebook_instance(NotebookInstanceName=name)
+        tags = _tag_map(details.get("Tags"))
+        # Describe* has no tags; when absent they stay unknown for the join fallback.
+        record_identity(id=name, tags=details.get("Tags"))
+        if is_excluded(tags):
+            return waste, recs, 0
 
         status = nb.get("NotebookInstanceStatus")
 
@@ -330,21 +340,16 @@ class SageMakerAnalyzer:
         recs: list[RightSizingRecommendation] = []
         name: str = ep["EndpointName"]
 
-        try:
-            details = sm_client.describe_endpoint(EndpointName=name)
-            tags = _tag_map(details.get("Tags"))
-            record_identity(id=name, tags=details.get("Tags"))
-            if is_excluded(tags):
-                return waste, recs, 0
-            # DescribeEndpoint has the live instance counts; the instance types are only in
-            # the endpoint config.
-            config = sm_client.describe_endpoint_config(
-                EndpointConfigName=details["EndpointConfigName"]
-            )
-        except Exception as exc:
-            # Without the variants neither the instance type nor the metrics are known.
-            logger.warning("SageMaker endpoint %s could not be described: %s", name, exc)
+        details = sm_client.describe_endpoint(EndpointName=name)
+        tags = _tag_map(details.get("Tags"))
+        record_identity(id=name, tags=details.get("Tags"))
+        if is_excluded(tags):
             return waste, recs, 0
+        # DescribeEndpoint has the live instance counts; the instance types are only in
+        # the endpoint config.
+        config = sm_client.describe_endpoint_config(
+            EndpointConfigName=details["EndpointConfigName"]
+        )
         types = {
             v.get("VariantName"): v.get("InstanceType")
             for v in config.get("ProductionVariants") or []
@@ -495,57 +500,51 @@ class SageMakerAnalyzer:
     def _analyze_studio_domain(
         self, domain_id: str, domain_name: str
     ) -> WasteDetectionResult | None:
-        try:
-            res = sm_client.list_apps(DomainIdEquals=domain_id)
-            apps = res.get("Apps") or []
-            active_apps = [a for a in apps if a.get("Status") == "InService"]
-            if len(apps) > 0 and len(active_apps) == 0:
-                return WasteDetectionResult(
-                    resource_id=domain_id,
-                    resource_type="SageMaker Studio Domain",
-                    waste_type="idle",
-                    severity="low",
-                    estimated_monthly_cost=0,
-                    description=(
-                        f"Studio domain {domain_name} has no active apps (all deleted or failed)"
-                    ),
-                    recommendation=(
-                        "Review whether Studio domain is still needed. Delete idle apps to stop "
-                        "charges."
-                    ),
-                    auto_remediable=False,
-                )
-        except Exception:
-            pass  # ListApps may not be available in all regions
+        res = sm_client.list_apps(DomainIdEquals=domain_id)
+        apps = res.get("Apps") or []
+        active_apps = [a for a in apps if a.get("Status") == "InService"]
+        if len(apps) > 0 and len(active_apps) == 0:
+            return WasteDetectionResult(
+                resource_id=domain_id,
+                resource_type="SageMaker Studio Domain",
+                waste_type="idle",
+                severity="low",
+                estimated_monthly_cost=0,
+                description=(
+                    f"Studio domain {domain_name} has no active apps (all deleted or failed)"
+                ),
+                recommendation=(
+                    "Review whether Studio domain is still needed. Delete idle apps to stop "
+                    "charges."
+                ),
+                auto_remediable=False,
+            )
         return None
 
     def _analyze_pipeline(self, pipeline_name: str) -> WasteDetectionResult | None:
-        try:
-            res = sm_client.list_pipeline_executions(PipelineName=pipeline_name, MaxResults=5)
-            executions = res.get("PipelineExecutionSummaries") or []
-            if not executions:
-                return None
-            # Sort descending by StartTime to get most recent
-            ordered = sorted(
-                (e for e in executions if e.get("StartTime")),
-                key=lambda e: e["StartTime"],
-                reverse=True,
+        res = sm_client.list_pipeline_executions(PipelineName=pipeline_name, MaxResults=5)
+        executions = res.get("PipelineExecutionSummaries") or []
+        if not executions:
+            return None
+        # Sort descending by StartTime to get most recent
+        ordered = sorted(
+            (e for e in executions if e.get("StartTime")),
+            key=lambda e: e["StartTime"],
+            reverse=True,
+        )
+        last_execution = ordered[0] if ordered else None
+        if last_execution and last_execution.get("PipelineExecutionStatus") == "Failed":
+            return WasteDetectionResult(
+                resource_id=pipeline_name,
+                resource_type="SageMaker Pipeline",
+                waste_type="unused",
+                severity="medium",
+                estimated_monthly_cost=0,
+                description=f"Pipeline {pipeline_name} last execution status: Failed",
+                recommendation=(
+                    "Investigate pipeline failures to avoid repeated wasted compute on failed "
+                    "runs."
+                ),
+                auto_remediable=False,
             )
-            last_execution = ordered[0] if ordered else None
-            if last_execution and last_execution.get("PipelineExecutionStatus") == "Failed":
-                return WasteDetectionResult(
-                    resource_id=pipeline_name,
-                    resource_type="SageMaker Pipeline",
-                    waste_type="unused",
-                    severity="medium",
-                    estimated_monthly_cost=0,
-                    description=f"Pipeline {pipeline_name} last execution status: Failed",
-                    recommendation=(
-                        "Investigate pipeline failures to avoid repeated wasted compute on failed "
-                        "runs."
-                    ),
-                    auto_remediable=False,
-                )
-        except Exception:
-            pass  # ignore
         return None

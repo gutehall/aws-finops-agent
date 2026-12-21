@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aws_finops_agent.analyzers.s3_analyzer import bucket_region_name
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import current_scan_context, regional_client, scan_region
 from aws_finops_agent.config import get_config
 from aws_finops_agent.models import OptimizationRecommendation, PriceSource
@@ -57,8 +58,8 @@ def _analyze_efs_file_systems() -> list[OptimizationRecommendation]:
             rec = _analyze_efs_file_system(fs, _get_efs_metrics(fs_id))
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing EFS %s", fs_id)
+        except Exception as error:
+            skip_failed_resource("Storage", fs_id, error)
     return recommendations
 
 
@@ -74,8 +75,8 @@ def _analyze_fsx_file_systems() -> list[OptimizationRecommendation]:
             rec = _analyze_fsx_file_system(fs, _get_fsx_metrics(fs_id))
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing FSx %s", fs_id)
+        except Exception as error:
+            skip_failed_resource("Storage", fs_id, error)
     return recommendations
 
 
@@ -92,8 +93,8 @@ def _analyze_glacier_storage() -> list[OptimizationRecommendation]:
             rec = _analyze_glacier_bucket(name)
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing Glacier bucket %s", name)
+        except Exception as error:
+            skip_failed_resource("Storage", name, error)
     return recommendations
 
 
@@ -188,17 +189,12 @@ def _get_efs_metrics(file_system_id: str) -> EfsMetrics:
             percent_io_limit=_mean_average(io_limit) if io_limit else None,
         )
     except Exception:
-        logger.warning("Could not fetch EFS metrics for %s", file_system_id)
-        return EfsMetrics(None, None, None)
+        raise
 
 
 def _efs_has_ia_lifecycle(file_system_id: str) -> bool | None:
     """True when a TransitionToIA lifecycle policy is set; None when the lookup failed."""
-    try:
-        response = efs_client.describe_lifecycle_configuration(FileSystemId=file_system_id)
-    except Exception:
-        logger.warning("Could not read EFS lifecycle configuration for %s", file_system_id)
-        return None
+    response = efs_client.describe_lifecycle_configuration(FileSystemId=file_system_id)
     return any(p.get("TransitionToIA") for p in response.get("LifecyclePolicies") or [])
 
 
@@ -311,8 +307,7 @@ def _get_fsx_metrics(file_system_id: str) -> FileSystemMetrics:
             throughput_mbps=(total_bytes / (1024 * 1024)) / window_seconds,  # MB/s
         )
     except Exception:
-        logger.warning("Could not fetch FSx metrics for %s", file_system_id)
-        return FileSystemMetrics(None, None, None)
+        raise
 
 
 def _analyze_fsx_file_system(
@@ -447,6 +442,5 @@ def _analyze_glacier_bucket(bucket_name: str) -> OptimizationRecommendation | No
                 tags={},
             )
     except Exception:
-        # Bucket may not have Glacier storage or metrics may not be available
-        return None
+        raise
     return None

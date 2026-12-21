@@ -19,6 +19,9 @@ class _GroupTotal:
     keys: list[str]
     cost: float = 0.0
     usage: float = 0.0
+    usage_unit: str | None = None
+    usage_seen: bool = False
+    usage_mixed: bool = False
     currency: str = "USD"
 
 
@@ -71,7 +74,7 @@ def discover_services(
                 aws_service_code=mapping.aws_service_code if mapping else "unknown",
                 spend=t.cost,
                 monthly_cost=t.cost * 30 / days,
-                usage_quantity=t.usage,
+                usage_quantity=0.0 if t.usage_mixed else t.usage,
                 currency=t.currency,
                 has_analyzer=mapping.has_analyzer if mapping else False,
             )
@@ -117,7 +120,19 @@ def _sum_groups(ctx: ScanContext, request: dict[str, Any]) -> list[_GroupTotal]:
                 metrics = group.get("Metrics") or {}
                 blended = metrics.get("BlendedCost") or {}
                 entry.cost += _amount(blended.get("Amount"))
-                entry.usage += _amount((metrics.get("UsageQuantity") or {}).get("Amount"))
+                usage_metric = metrics.get("UsageQuantity") or {}
+                usage_unit = usage_metric.get("Unit")
+                amount = _amount(usage_metric.get("Amount"))
+                if not entry.usage_seen:
+                    entry.usage_unit = usage_unit
+                    entry.usage += amount
+                    entry.usage_seen = True
+                elif usage_unit != entry.usage_unit:
+                    # Mixed units cannot form one total; the report never shows usage.
+                    entry.usage_mixed = True
+                    entry.usage = 0.0
+                elif not entry.usage_mixed:
+                    entry.usage += amount
                 unit = blended.get("Unit")
                 entry.currency = unit if unit is not None else entry.currency
         token = page.get("NextPageToken")

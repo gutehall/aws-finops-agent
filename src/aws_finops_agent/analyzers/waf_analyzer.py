@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import (
     current_scan_context,
     global_client,
@@ -55,8 +56,8 @@ def analyze_waf() -> list[OptimizationRecommendation]:
             web_acl = _get_web_acl_details(acl_id, name, scope)
             metrics = _get_waf_metrics(name, scope)
             recommendations.extend(_analyze_web_acl(web_acl, metrics, scope))
-        except Exception:
-            logger.exception("Error analyzing WebACL %s", name)
+        except Exception as error:
+            skip_failed_resource("WAF", name, error)
 
     logger.info("Generated %d WAF recommendations", len(recommendations))
     return recommendations
@@ -81,9 +82,6 @@ def _get_all_web_acls(scope: str) -> list[dict[str, Any]]:
             if not next_marker:
                 break
     except Exception:
-        if scope == "CLOUDFRONT":
-            logger.warning("Could not list CloudFront WebACLs in us-east-1, skipping...")
-            return []
         raise
     return web_acls
 
@@ -99,12 +97,11 @@ def _get_web_acl_details(acl_id: str, name: str, scope: str) -> dict[str, Any] |
         web_acl: dict[str, Any] | None = response.get("WebACL") or None
         return web_acl
     except Exception:
-        logger.warning("Could not get WebACL details for %s", name)
-        return None
+        raise
 
 
 def _get_waf_metrics(web_acl_name: str, scope: str) -> WafMetrics | None:
-    """Web ACL totals for 7 days, or None when CloudWatch has no datapoints or fails.
+    """Web ACL totals for 7 days, or None when CloudWatch has no datapoints. A failed call raises.
 
     The web ACL total is the `Rule=ALL` series. CloudFront web ACLs publish in us-east-1
     without a Region dimension; regional ones carry `Region=<region>`.
@@ -135,12 +132,8 @@ def _get_waf_metrics(web_acl_name: str, scope: str) -> WafMetrics | None:
         points = response.get("Datapoints") or []
         return sum(dp.get("Sum") or 0 for dp in points) if points else None
 
-    try:
-        allowed = total("AllowedRequests")
-        blocked = total("BlockedRequests")
-    except Exception as error:
-        logger.warning("Could not fetch WAF metrics for %s: %s", web_acl_name, error)
-        return None
+    allowed = total("AllowedRequests")
+    blocked = total("BlockedRequests")
     if allowed is None and blocked is None:
         return None  # no data is not "no traffic"
     allowed, blocked = allowed or 0, blocked or 0

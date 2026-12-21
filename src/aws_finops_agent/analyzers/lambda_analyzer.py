@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.config import get_config
 from aws_finops_agent.identity import is_excluded, record_identity
@@ -78,8 +79,8 @@ def analyze_lambda_functions() -> list[OptimizationRecommendation]:
             recommendation = _analyze_lambda_function(metrics)
             if recommendation:
                 recommendations.append(recommendation)
-        except Exception:
-            logger.exception("Error analyzing Lambda function %s", func.get("FunctionName"))
+        except Exception as error:
+            skip_failed_resource("Lambda", func.get("FunctionName"), error)
 
     logger.info("Generated %d Lambda optimization recommendations", len(recommendations))
     return recommendations
@@ -134,14 +135,11 @@ def _get_lambda_metrics(func: dict[str, Any]) -> LambdaFunctionMetrics:
     monthly_cost = (request_cost + duration_cost) * (30 / 7)  # Extrapolate 7-day window to monthly
 
     tags: dict[str, str] = {}
-    try:
-        details = lambda_client.get_function(FunctionName=name)
-        if details.get("Tags"):
-            tags.update(details["Tags"])
-        # GetFunction returns every tag; no Tags means none.
-        record_identity(id=name, tags=details.get("Tags") or {})
-    except Exception:
-        logger.warning("Could not get tags for function %s", name)
+    details = lambda_client.get_function(FunctionName=name)
+    if details.get("Tags"):
+        tags.update(details["Tags"])
+    # GetFunction returns every tag; no Tags means none.
+    record_identity(id=name, tags=details.get("Tags") or {})
 
     return LambdaFunctionMetrics(
         function_name=name,

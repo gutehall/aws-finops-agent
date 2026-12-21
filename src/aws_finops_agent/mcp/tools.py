@@ -85,7 +85,8 @@ class ScanRecord:
 
 class ScanState:
     """The last finished scan of this server process. get_finding reads it; a scan with the
-    same arguments, account, and Cost Explorer window returns it instead of scanning again."""
+    same arguments, account, and Cost Explorer window returns it instead of scanning again,
+    unless refresh is true."""
 
     def __init__(self) -> None:
         self.last: ScanRecord | None = None
@@ -160,14 +161,16 @@ def run_scan(
     request: scan.ScanRequest,
     *,
     use_llm: bool = False,
+    refresh: bool = False,
     progress: Progress | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> tuple[ScanRecord, bool]:
     """Scan, or return the cached scan when the arguments, account and window match.
 
     `request.regions` empty means the profile's default region. Returns (record, cached).
-    Raises ScanCancelled when cancelled() turns true at a progress step; a cancelled scan is
-    not cached."""
+    refresh true skips the cache and scans again. Raises ScanCancelled when cancelled() turns
+    true at a progress step; a cancelled scan is not cached. Raises ToolError when another
+    scan already holds the lock."""
     from aws_finops_agent.aws.context import default_regions
     from aws_finops_agent.discovery import cost_window
 
@@ -184,7 +187,12 @@ def run_scan(
         request.profile, regions, request.days, request.service, request.min_savings,
         request.concurrency, use_llm,
     )
-    with state.lock:
+    if not state.lock.acquire(blocking=False):
+        raise ToolError(
+            "scan in progress: another scan_account call is already running. "
+            "Wait for it to finish, then try again."
+        )
+    try:
         report(f"Profile: {request.profile or 'default credential chain'} · regions: "
                f"{', '.join(regions)}")
         try:
@@ -196,7 +204,12 @@ def run_scan(
                 start, end = cost_window(request.days)
                 stamp: Stamp = (account_id, start, end, regions, request.service)
                 last = state.last
-                if last is not None and last.key == key and last.stamp == stamp:
+                if (
+                    not refresh
+                    and last is not None
+                    and last.key == key
+                    and last.stamp == stamp
+                ):
                     return last, True
                 try:
                     data = scan.run_pipeline(
@@ -218,6 +231,8 @@ def run_scan(
         record = ScanRecord(key, stamp, data)
         state.last = record
         return record, False
+    finally:
+        state.lock.release()
 
 
 # --- Result shapes --------------------------------------------------------------------------
@@ -291,6 +306,7 @@ def scan_account(
     concurrency: int = DEFAULT_CONCURRENCY,
     use_llm: bool = False,
     limit: int = DEFAULT_LIMIT,
+    refresh: bool = False,
     progress: Progress | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> dict[str, Any]:
@@ -303,7 +319,8 @@ def scan_account(
         min_savings=float(min_savings), concurrency=concurrency,
     )
     record, cached = run_scan(
-        state, request, use_llm=use_llm, progress=progress, cancelled=cancelled
+        state, request, use_llm=use_llm, refresh=refresh, progress=progress,
+        cancelled=cancelled,
     )
     return scan_result(record, cached, limit)
 

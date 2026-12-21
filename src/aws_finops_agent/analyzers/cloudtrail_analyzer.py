@@ -10,6 +10,7 @@ import logging
 from typing import Any
 
 from aws_finops_agent.analyzers import SECURITY_TRADE_OFF as TRADE_OFF
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -37,8 +38,8 @@ def analyze_cloudtrail() -> list[OptimizationRecommendation]:
             details = _get_trail_details(trail_arn)
             if details:
                 details_list.append(details)
-        except Exception:
-            logger.exception("Error analyzing CloudTrail trail %s", trail_arn)
+        except Exception as error:
+            skip_failed_resource("CloudTrail", trail_arn, error)
 
     recommendations: list[OptimizationRecommendation] = []
     multi_region_trails = [t for t in details_list if t.get("IsMultiRegionTrail")]
@@ -73,13 +74,9 @@ def _trail_name(trail_arn: str) -> str:
 
 
 def _get_trail_details(trail_arn: str) -> dict[str, Any] | None:
-    try:
-        response = cloudtrail_client.get_trail(Name=_trail_name(trail_arn))
-        trail: dict[str, Any] | None = response.get("Trail") or None
-        return trail
-    except Exception:
-        logger.warning("Could not get CloudTrail trail details for %s", trail_arn)
-        return None
+    response = cloudtrail_client.get_trail(Name=_trail_name(trail_arn))
+    trail: dict[str, Any] | None = response.get("Trail") or None
+    return trail
 
 
 def _analyze_cloudtrail_trail(

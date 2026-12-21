@@ -401,11 +401,6 @@ _ESCAPES = {"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}
 _ESCAPE_RE = re.compile("[&<>\"']")
 
 
-def _js(value: str | None) -> str:
-    """A possibly missing string as a JavaScript template literal prints it."""
-    return "undefined" if value is None else value
-
-
 def _num(value: float) -> str:
     """A number as a JavaScript template literal prints it (whole floats without `.0`)."""
     if isinstance(value, float) and value.is_integer() and abs(value) < 1e21:

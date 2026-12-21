@@ -17,6 +17,7 @@ import re
 from datetime import datetime, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.config import get_config
 from aws_finops_agent.models import OptimizationRecommendation
@@ -54,8 +55,8 @@ def analyze_ecr_repositories() -> list[OptimizationRecommendation]:
         try:
             images = _get_repository_images(name)
             recommendations.extend(_analyze_repository(repo, images, stale_days))
-        except Exception:
-            logger.exception("Error analyzing ECR repository %s", name)
+        except Exception as error:
+            skip_failed_resource("ECR", name, error)
 
     logger.info("Generated %d ECR recommendations", len(recommendations))
     return recommendations
@@ -95,8 +96,8 @@ def _days_ago(now: datetime, then: datetime) -> int:
     return math.floor((now - then).total_seconds() / _DAY_SECONDS)
 
 
-def _has_lifecycle_policy(repository_name: str) -> bool | None:
-    """Whether the repository has a lifecycle policy; None when the lookup failed."""
+def _has_lifecycle_policy(repository_name: str) -> bool:
+    """Whether the repository has a lifecycle policy. Missing policy is False; other AWS errors raise."""
     try:
         ecr_client.get_lifecycle_policy(repositoryName=repository_name)
         return True
@@ -104,8 +105,7 @@ def _has_lifecycle_policy(repository_name: str) -> bool | None:
         code = (getattr(error, "response", None) or {}).get("Error", {}).get("Code")
         if code == "LifecyclePolicyNotFoundException":
             return False
-        logger.warning("Could not read the ECR lifecycle policy of %s: %r", repository_name, error)
-        return None
+        raise
 
 
 def _last_used(image: dict[str, Any]) -> datetime | None:

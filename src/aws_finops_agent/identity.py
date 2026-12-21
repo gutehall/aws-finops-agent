@@ -235,6 +235,7 @@ def join_identity(
     """
     index = identity_index(ctx)
     pages: dict[str, list[dict[str, Any]]] = {}
+    failed_regions: list[str] = []
 
     def lookup(resource_id: str, region: str | None) -> ResourceIdentity | None:
         return index.get(region, resource_id) if region else index.find(resource_id)
@@ -246,7 +247,7 @@ def join_identity(
         api_region = region if region is not None else GLOBAL_REGION
         key = f"{service_name}|{api_region}"
         if key not in pages:
-            pages[key] = _list_tagged_resources(ctx, api_region, types)
+            pages[key] = _list_tagged_resources(ctx, api_region, types, failed_regions)
         return pages[key]
 
     def join(finding: Finding, result: ServiceAnalysisResult) -> Finding | None:
@@ -303,6 +304,19 @@ def join_identity(
                 }
             )
         )
+    # One warning per region: warnings_from copies result.warnings into the report.
+    seen: set[str] = set()
+    region_warnings: list[str] = []
+    for region in failed_regions:
+        if region in seen:
+            continue
+        seen.add(region)
+        region_warnings.append(
+            f"tag:GetResources failed in {region}; exclusion tags may not be applied"
+        )
+    if region_warnings and joined:
+        first = joined[0]
+        joined[0] = first.model_copy(update={"warnings": [*first.warnings, *region_warnings]})
     return joined
 
 
@@ -333,7 +347,10 @@ def _match_arn(resources: list[dict[str, Any]], id: str) -> dict[str, Any] | Non
 
 
 def _list_tagged_resources(
-    ctx: ScanContext, region: str, types: tuple[str, ...]
+    ctx: ScanContext,
+    region: str,
+    types: tuple[str, ...],
+    failed_regions: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     # Pinned per region: the join runs after the scan, so it must not switch ctx.use().
     client = ctx.global_client("resourcegroupstaggingapi", region)
@@ -351,13 +368,15 @@ def _list_tagged_resources(
                 break
     except Exception as error:
         # Without tag:GetResources the misses keep no identity; say so rather than drop
-        # tags silently.
+        # tags silently. The report warning is attached by join_identity.
         logger.warning(
             "[identity] GetResources failed in %s; %d resources read before the error: %r",
             region,
             len(out),
             error,
         )
+        if failed_regions is not None:
+            failed_regions.append(region)
     return out
 
 

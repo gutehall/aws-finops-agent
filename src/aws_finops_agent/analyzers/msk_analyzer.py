@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import to_fixed
@@ -54,8 +55,8 @@ def analyze_msk_clusters() -> list[OptimizationRecommendation]:
             )
             metrics = _get_msk_metrics(cluster_name)
             recommendations.extend(_analyze_msk_cluster(details, metrics))
-        except Exception:
-            logger.exception("Error analyzing MSK cluster %s", arn)
+        except Exception as error:
+            skip_failed_resource("MSK", arn, error)
 
     logger.info("Generated %d MSK recommendations", len(recommendations))
     return recommendations
@@ -77,13 +78,9 @@ def _get_all_msk_clusters() -> list[dict[str, Any]]:
 
 
 def _get_cluster_details(cluster_arn: str) -> dict[str, Any] | None:
-    try:
-        response = kafka_client.describe_cluster(ClusterArn=cluster_arn)
-        info: dict[str, Any] | None = response.get("ClusterInfo") or None
-        return info
-    except Exception:
-        logger.warning("Could not get MSK cluster details for %s", cluster_arn)
-        return None
+    response = kafka_client.describe_cluster(ClusterArn=cluster_arn)
+    info: dict[str, Any] | None = response.get("ClusterInfo") or None
+    return info
 
 
 def _broker_ids(cluster_name: str) -> list[str]:
@@ -111,7 +108,7 @@ def _broker_ids(cluster_name: str) -> list[str]:
 
 
 def _get_msk_metrics(cluster_name: str) -> MskMetrics | None:
-    """Cluster traffic, or None when unknown (no broker datapoints or a failed query)."""
+    """Cluster traffic, or None when unknown (no broker datapoints). A failed query raises."""
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
     measured = False
@@ -134,14 +131,10 @@ def _get_msk_metrics(cluster_name: str) -> MskMetrics | None:
         measured = measured or bool(points)
         return sum(dp.get("Average") or 0 for dp in points) / len(points) if points else 0
 
-    try:
-        brokers = _broker_ids(cluster_name)
-        bytes_in = sum(average("BytesInPerSec", b) for b in brokers)
-        bytes_out = sum(average("BytesOutPerSec", b) for b in brokers)
-        messages_in = sum(average("MessagesInPerSec", b) for b in brokers)
-    except Exception as error:
-        logger.warning("Could not fetch MSK metrics for %s: %r", cluster_name, error)
-        return None
+    brokers = _broker_ids(cluster_name)
+    bytes_in = sum(average("BytesInPerSec", b) for b in brokers)
+    bytes_out = sum(average("BytesOutPerSec", b) for b in brokers)
+    messages_in = sum(average("MessagesInPerSec", b) for b in brokers)
     if not measured:
         logger.info("No MSK broker metrics for %s: traffic unknown", cluster_name)
         return None

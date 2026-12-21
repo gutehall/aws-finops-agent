@@ -8,6 +8,7 @@ from __future__ import annotations
 import logging
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -110,8 +111,8 @@ def analyze_amazon_q() -> list[OptimizationRecommendation]:
                 )
 
             recommendations.extend(recs)
-        except Exception:
-            logger.warning("Amazon Q GetApplication failed %s", {"applicationId": app_id})
+        except Exception as error:
+            skip_failed_resource("Amazon Q", app_id, error)
 
     logger.info("Amazon Q analysis complete %s", {"recommendations": len(recommendations)})
     return recommendations

@@ -251,19 +251,24 @@ def review_findings(
         calls.append(answer)
 
     covered = sum(len(b) for b in batches)
+    leftover = len(findings) - covered
     hint = None
     if (
         isinstance(capacity, int) and capacity <= SHORT_CONTEXT_TOKENS
         and findings and size < BATCH_SIZE
     ):
         skipped = (
-            f"; {len(findings) - covered} of {len(findings)} findings got no verdict"
-            if covered < len(findings) else ""
+            f"; {leftover} of {len(findings)} findings got no verdict" if leftover else ""
         )
         hint = (
             f"LLM: the model's {capacity}-token context cut verdict batches to {size} "
             f"findings{skipped}. Use a model with a longer context, or raise OLLAMA_NUM_CTX "
             "if you lowered it."
+        )
+    elif leftover:
+        hint = (
+            f"LLM: {leftover} of {len(findings)} findings got no verdict "
+            f"(at most {MAX_VERDICT_BATCHES} batches)."
         )
 
     return Review(

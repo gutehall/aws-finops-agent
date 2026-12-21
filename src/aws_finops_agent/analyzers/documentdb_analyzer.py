@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 from aws_finops_agent.utils.js_number import js_str, to_fixed
@@ -48,8 +49,8 @@ def analyze_documentdb() -> list[OptimizationRecommendation]:
             instances = _get_cluster_instances(cluster_id)
             metrics = _get_documentdb_metrics(cluster_id)
             recommendations.extend(_analyze_documentdb_cluster(cluster, instances, metrics))
-        except Exception:
-            logger.exception("Error analyzing DocumentDB cluster %s", cluster_id)
+        except Exception as error:
+            skip_failed_resource("DocumentDB", cluster_id, error)
 
     logger.info("Generated %d DocumentDB recommendations", len(recommendations))
     return recommendations
@@ -98,28 +99,24 @@ def _average(response: dict[str, Any]) -> float | None:
 def _get_documentdb_metrics(cluster_id: str) -> DocumentDBMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
-    try:
-        cpu, connections, read_latency, write_latency = (
-            cloudwatch_client.get_metric_statistics(
-                Namespace="AWS/DocDB",
-                MetricName=name,
-                Dimensions=[{"Name": "DBClusterIdentifier", "Value": cluster_id}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=3600,
-                Statistics=["Average"],
-            )
-            for name in ("CPUUtilization", "DatabaseConnections", "ReadLatency", "WriteLatency")
+    cpu, connections, read_latency, write_latency = (
+        cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/DocDB",
+            MetricName=name,
+            Dimensions=[{"Name": "DBClusterIdentifier", "Value": cluster_id}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=3600,
+            Statistics=["Average"],
         )
-        return DocumentDBMetrics(
-            cpu_utilization=_average(cpu),
-            connections=_average(connections),
-            read_latency=_average(read_latency),
-            write_latency=_average(write_latency),
-        )
-    except Exception as error:
-        logger.warning("Could not fetch DocumentDB metrics for %s: %s", cluster_id, error)
-        return DocumentDBMetrics(None, None, None, None)
+        for name in ("CPUUtilization", "DatabaseConnections", "ReadLatency", "WriteLatency")
+    )
+    return DocumentDBMetrics(
+        cpu_utilization=_average(cpu),
+        connections=_average(connections),
+        read_latency=_average(read_latency),
+        write_latency=_average(write_latency),
+    )
 
 
 def _analyze_documentdb_cluster(

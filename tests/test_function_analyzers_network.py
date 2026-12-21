@@ -254,6 +254,35 @@ def test_vpc_peering_route_lookup_failure_raises(ctx, stubs):
         vpc_analyzer.analyze_vpc()
 
 
+def test_vpc_peering_route_lookup_failure_warns_through_the_adapter(ctx, stubs):
+    ec2 = ctx.regional_client("ec2")
+    local = {"OwnerId": "111111111111", "Region": "eu-west-1"}
+    stubs.ok(ec2, "describe_vpc_peering_connections", {"VpcPeeringConnections": [
+        {
+            "VpcPeeringConnectionId": "pcx-pending",
+            "Status": {"Code": "pending-acceptance"},
+            "RequesterVpcInfo": {"VpcId": "vpc-a"},
+            "AccepterVpcInfo": {"VpcId": "vpc-b"},
+        },
+        {
+            "VpcPeeringConnectionId": "pcx-active",
+            "Status": {"Code": "active"},
+            "RequesterVpcInfo": {"VpcId": "vpc-a", **local},
+            "AccepterVpcInfo": {"VpcId": "vpc-b", **local},
+        },
+    ]})
+    stubs.error(ec2, "describe_route_tables")
+    stubs.ok(ec2, "describe_vpcs", {"Vpcs": []})
+
+    with scan_scope(ctx):
+        result = FunctionBasedAnalyzerAdapter("VPC", vpc_analyzer.analyze_vpc).analyze()
+
+    stubs.assert_done()
+    assert result.analyzed is True
+    assert [w.resource_id for w in result.waste_detected] == ["pcx-pending"]
+    assert any("skipped pcx-active" in warning for warning in result.warnings)
+
+
 # ---------------------------------------------------------------- ELB
 
 
@@ -309,8 +338,8 @@ def test_elb_without_datapoints_is_not_idle(ctx, stubs):
     empty_metrics(stubs, cw, 1)
     stubs.error(cw, "get_metric_statistics")
 
-    with scan_scope(ctx):
-        assert analyze_load_balancers() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_load_balancers()
     stubs.assert_done()
 
 
@@ -346,6 +375,37 @@ def test_elb_raises_when_load_balancers_cannot_be_listed(ctx, stubs):
     stubs.error(ctx.regional_client("elbv2"), "describe_load_balancers")
     with scan_scope(ctx), pytest.raises(Exception, match="denied"):
         analyze_load_balancers()
+
+
+def test_elb_one_balancer_failure_warns_through_the_adapter(ctx, stubs):
+    elb, cw = ctx.regional_client("elbv2"), ctx.regional_client("cloudwatch")
+    stubs.ok(elb, "describe_load_balancers", {"LoadBalancers": [
+        {
+            "LoadBalancerArn": "arn:aws:elasticloadbalancing:eu-west-1:1:loadbalancer/app/web/123",
+            "LoadBalancerName": "web",
+            "Type": "application",
+        },
+        {
+            "LoadBalancerArn": "arn:aws:elasticloadbalancing:eu-west-1:1:loadbalancer/app/api/456",
+            "LoadBalancerName": "api",
+            "Type": "application",
+        },
+    ]})
+    stubs.ok(elb, "describe_target_groups", {"TargetGroups": [{"TargetGroupArn": "arn:tg"}]})
+    stubs.ok(elb, "describe_target_health", {"TargetHealthDescriptions": [
+        {"TargetHealth": {"State": "unhealthy"}},
+    ]})
+    datapoints(stubs, cw, 0)
+    datapoints(stubs, cw, 0, key="Sum")
+    stubs.error(elb, "describe_target_groups")
+
+    with scan_scope(ctx):
+        result = FunctionBasedAnalyzerAdapter("ELB", analyze_load_balancers).analyze()
+
+    stubs.assert_done()
+    assert result.analyzed is True
+    assert [w.resource_id for w in result.waste_detected] == ["web"]
+    assert any("skipped api" in warning for warning in result.warnings)
 
 
 # ---------------------------------------------------------------- Route 53
@@ -427,10 +487,9 @@ def test_route53_record_listing_failure_gives_no_zone_or_orphan_finding(ctx, stu
     r53 = ctx.global_client("route53")
     stubs.ok(r53, "list_hosted_zones", _R53_ZONES)
     stubs.error(r53, "list_resource_record_sets")
-    stubs.ok(r53, "list_health_checks", {"HealthChecks": [_health_check("hc1")]})
 
-    with scan_scope(ctx):
-        assert analyze_route53() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_route53()
     stubs.assert_done()
 
 
@@ -463,9 +522,25 @@ def test_route53_no_orphaned_health_checks_when_alarms_cannot_be_listed(ctx, stu
     stubs.ok(r53, "list_health_checks", {"HealthChecks": [_health_check("hc1")]})
     stubs.error(cw, "describe_alarms")
 
-    with scan_scope(ctx):
-        assert analyze_route53() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_route53()
     stubs.assert_done()
+
+
+def test_route53_alarm_lookup_failure_warns_through_the_adapter(ctx, stubs):
+    r53, cw = ctx.global_client("route53"), ctx.global_client("cloudwatch")
+    stubs.ok(r53, "list_hosted_zones", {"HostedZones": []})
+    stubs.ok(r53, "list_health_checks", {"HealthChecks": [_health_check("hc1")]})
+    stubs.error(cw, "describe_alarms")
+
+    with scan_scope(ctx):
+        result = FunctionBasedAnalyzerAdapter("Route 53", analyze_route53).analyze()
+
+    stubs.assert_done()
+    assert result.analyzed is True
+    assert result.waste_detected == []
+    assert result.warnings
+    assert any("skipped" in warning for warning in result.warnings)
 
 
 def test_route53_cname_to_alias_saving_is_graded_share(ctx, stubs):
@@ -602,15 +677,11 @@ def test_networking_flags_only_measured_idle_vpc_attachments_at_medium(ctx, stub
     datapoints(stubs, cw, 1e9, key="Sum")  # a-out BytesOut: sends only
     datapoints(stubs, cw, 0, key="Sum")  # a-peer BytesIn
     datapoints(stubs, cw, 0, key="Sum")  # a-peer BytesOut
-    stubs.error(cw, "get_metric_statistics")  # a-fail: unknown, not zero
+    stubs.error(cw, "get_metric_statistics")  # a-fail: AWS error, not idle
 
-    with scan_scope(ctx):
-        [rec] = analyze_networking_services()
-
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_networking_services()
     stubs.assert_done()
-    assert (rec.confidence, rec.estimated_monthly_savings) == ("MEDIUM", 36.5)
-    assert rec.current_configuration["unusedAttachmentIds"] == ["a-vpc"]
-    assert "failover or disaster-recovery path" in rec.reasoning
 
 
 def test_networking_gives_no_volume_advice_when_gateway_traffic_is_unknown(ctx, stubs):
@@ -631,8 +702,8 @@ def test_networking_skips_a_gateway_whose_attachments_cannot_be_listed(ctx, stub
         {"TransitGatewayId": "tgw-1", "State": "available"},
     ]})
     stubs.error(ec2, "describe_transit_gateway_attachments")
-    with scan_scope(ctx):
-        assert analyze_networking_services() == []  # no "no attachments" TERMINATE
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_networking_services()
     stubs.assert_done()
 
 
@@ -968,7 +1039,8 @@ def test_msk_without_broker_data_gives_no_finding(ctx, stubs):
 
     with scan_scope(ctx):
         assert analyze_msk_clusters() == []
-        assert analyze_msk_clusters() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_msk_clusters()
     stubs.assert_done()
 
 
@@ -1080,12 +1152,13 @@ def test_ecr_suggests_a_lifecycle_policy_only_without_one(ctx, stubs):
     _ecr_repo(stubs, ecr, *images)
     stubs.ok(ecr, "get_lifecycle_policy", {"repositoryName": "app"}, {"repositoryName": "app"})
     _ecr_repo(stubs, ecr, *images)
-    stubs.error(ecr, "get_lifecycle_policy", "AccessDeniedException")  # unknown
+    stubs.error(ecr, "get_lifecycle_policy", "AccessDeniedException")  # denied is not success
 
     with scan_scope(ctx):
         [rec] = analyze_ecr_repositories()
         assert analyze_ecr_repositories() == []
-        assert analyze_ecr_repositories() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="AccessDenied"):
+        analyze_ecr_repositories()
 
     stubs.assert_done()
     # Only the stale 1 GB image, not the whole 6 GB repository.
@@ -1137,7 +1210,6 @@ def test_storage_efs_without_metrics_is_not_unused(ctx, stubs):
 @pytest.mark.parametrize(("lifecycle", "expect_rec"), [
     ({"LifecyclePolicies": [{"TransitionToIA": "AFTER_30_DAYS"}]}, False),
     ({"LifecyclePolicies": []}, True),
-    (None, False),  # lookup failed: unknown
 ])
 def test_storage_efs_ia_advice_reads_the_lifecycle_policy(ctx, stubs, lifecycle, expect_rec):
     efs, fsx, s3 = _storage_calls(ctx, stubs, [
@@ -1147,10 +1219,7 @@ def test_storage_efs_ia_advice_reads_the_lifecycle_policy(ctx, stubs, lifecycle,
     datapoints(stubs, cw, 500 * 1024**3)  # StorageBytes: 500 GB
     datapoints(stubs, cw, 3)  # ClientConnections
     datapoints(stubs, cw, 10)  # PercentIOLimit
-    if lifecycle is None:
-        stubs.error(efs, "describe_lifecycle_configuration")
-    else:
-        stubs.ok(efs, "describe_lifecycle_configuration", lifecycle)
+    stubs.ok(efs, "describe_lifecycle_configuration", lifecycle)
     if expect_rec:
         stubs.error(ctx.pricing(), "get_products")
     stubs.ok(fsx, "describe_file_systems", {"FileSystems": []})
@@ -1160,6 +1229,22 @@ def test_storage_efs_ia_advice_reads_the_lifecycle_policy(ctx, stubs, lifecycle,
         recs = analyze_storage_services()
 
     assert [r.resource_id for r in recs] == (["fs-1"] if expect_rec else [])
+
+
+def test_storage_efs_denied_lifecycle_is_not_a_missing_policy(ctx, stubs):
+    efs, fsx, s3 = _storage_calls(ctx, stubs, [
+        {"FileSystemId": "fs-1", "LifeCycleState": "available"},
+    ])
+    cw = ctx.regional_client("cloudwatch")
+    datapoints(stubs, cw, 500 * 1024**3)
+    datapoints(stubs, cw, 3)
+    datapoints(stubs, cw, 10)
+    stubs.error(efs, "describe_lifecycle_configuration")
+    stubs.ok(fsx, "describe_file_systems", {"FileSystems": []})
+    stubs.ok(s3, "list_buckets", {"Buckets": []})
+
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_storage_services()
 
 
 def test_storage_fsx_writes_count_as_use_and_lustre_resize_is_share(ctx, stubs):
@@ -1271,6 +1356,28 @@ def test_backup_flags_plan_rules_that_never_delete_recovery_points(ctx, stubs):
     }
 
 
+def test_backup_plan_lookup_failure_keeps_vault_findings_through_the_adapter(ctx, stubs):
+    backup, cw = ctx.regional_client("backup"), ctx.regional_client("cloudwatch")
+    stubs.ok(backup, "list_backup_vaults", {"BackupVaultList": [{"BackupVaultName": "vault"}]})
+    stubs.ok(backup, "list_recovery_points_by_backup_vault", {"RecoveryPoints": [
+        {"RecoveryPointArn": f"arn:rp:{i}", "CreationDate": NOW - timedelta(days=100 + i)}
+        for i in range(10)
+    ]})
+    datapoints(stubs, cw)
+    stubs.ok(backup, "list_backup_plans", {"BackupPlansList": [
+        {"BackupPlanId": "forever", "BackupPlanName": "keep-all"},
+    ]}, {"MaxResults": 100})
+    stubs.error(backup, "get_backup_plan")
+
+    with scan_scope(ctx):
+        result = FunctionBasedAnalyzerAdapter("Backup", analyze_backup_services).analyze()
+
+    stubs.assert_done()
+    assert result.analyzed is True
+    assert result.recommendations or result.waste_detected
+    assert any("skipped forever" in warning for warning in result.warnings)
+
+
 def test_backup_respects_a_locked_vault_minimum_retention():
     from aws_finops_agent.analyzers.backup_analyzer import _deletable_after
 
@@ -1357,10 +1464,10 @@ def test_apigateway_unknown_compatibility_gives_no_migration(ctx, stubs, monkeyp
 
     stubs.error(ctx.regional_client("apigateway"), "get_resources")
     _request_prices(monkeypatch)
-    with scan_scope(ctx):
-        assert gw._check_http_api_migration(
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        gw._check_http_api_migration(
             {"id": "a1"}, _gw_metrics(request_count=70_000_000), "eu-west-1"
-        ) is None
+        )
     stubs.assert_done()
 
 

@@ -203,13 +203,9 @@ def test_analytics_skips_unknown_traffic_and_on_demand_streams(ctx, stubs):
             "StreamModeDetails": {"StreamMode": mode},
         }}, {"StreamName": name})
     stubs.error(cw, "get_metric_statistics")  # s1: query failed
-    for _ in range(4):
-        sums(stubs, cw)  # s2: no datapoints
-    for _ in range(4):
-        sums(stubs, cw, 0)  # s3: measured zero, but on-demand has no shard cost
 
-    with scan_scope(ctx):
-        assert analyze_analytics_services() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_analytics_services()
     stubs.assert_done()
 
 
@@ -395,9 +391,16 @@ def test_macie_reports_usage_cost_and_a_daily_full_scan_job(ctx, stubs):
 
 
 def test_macie_not_enabled_gives_no_findings(ctx, stubs):
-    stubs.error(ctx.regional_client("macie2"), "get_macie_session", "AccessDeniedException")
+    stubs.ok(ctx.regional_client("macie2"), "get_macie_session", {"status": "PAUSED"})
     with scan_scope(ctx):
         assert analyze_macie() == []
+    stubs.assert_done()
+
+
+def test_macie_access_denied_is_not_treated_as_disabled(ctx, stubs):
+    stubs.error(ctx.regional_client("macie2"), "get_macie_session", "AccessDeniedException")
+    with scan_scope(ctx), pytest.raises(Exception, match="AccessDenied"):
+        analyze_macie()
     stubs.assert_done()
 
 
@@ -599,7 +602,7 @@ def test_bedrock_prices_an_expensive_model_and_suggests_all_four_changes(ctx, st
     sums(stubs, cw, 5000)  # Invocations
     sums(stubs, cw)  # CacheReadInputTokenCount
     sums(stubs, cw)  # CacheWriteInputTokenCount
-    stubs.error(cw, "get_metric_statistics")  # InvocationLatency: a failed metric counts as 0
+    sums(stubs, cw)  # InvocationLatency: no datapoints, not a failed call
 
     with scan_scope(ctx):
         efficiency, batch, cache, cross_region = analyze_bedrock()
@@ -660,21 +663,10 @@ def test_bedrock_unknown_batch_jobs_and_profiles_give_no_batch_or_cross_region_a
         {"Namespace": "AWS/Bedrock", "Dimensions": [{"Name": "ModelId", "Value": opus}]},
     ]}, {"Namespace": "AWS/Bedrock", "MetricName": "Invocations"})
     stubs.error(bedrock, "list_model_invocation_jobs")
-    stubs.ok(bedrock, "list_inference_profiles", {"inferenceProfileSummaries": [],
-             "nextToken": "p2"}, {"maxResults": 50})
-    stubs.error(bedrock, "list_inference_profiles")  # second page fails: unknown
-    sums(stubs, cw, 10_000_000)  # InputTokens
-    sums(stubs, cw, 1_000_000)  # OutputTokens
-    sums(stubs, cw, 5000)  # Invocations
-    sums(stubs, cw)  # CacheReadInputTokenCount
-    sums(stubs, cw)  # CacheWriteInputTokenCount
-    sums(stubs, cw)  # InvocationLatency
 
-    with scan_scope(ctx):
-        recs = analyze_bedrock()
-
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_bedrock()
     stubs.assert_done()
-    assert [r.resource_id for r in recs] == [f"bedrock-model-{opus}", f"bedrock-cache-{opus}"]
 
 
 # ---------------------------------------------------------------- Security Hub
@@ -870,8 +862,8 @@ def test_workspaces_connection_status_failure_is_not_idle(ctx, stubs):
     ]})
     stubs.error(workspaces, "describe_workspaces_connection_status")
 
-    with scan_scope(ctx):
-        assert analyze_workspaces() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_workspaces()
 
 
 # ---------------------------------------------------------------- Transfer
@@ -900,22 +892,30 @@ def test_transfer_reports_an_online_server_without_users(ctx, stubs):
     assert rec.current_configuration == {"userCount": 0, "state": "ONLINE"}
 
 
-@pytest.mark.parametrize("server", [
-    {"State": "ONLINE", "IdentityProviderType": "AWS_LAMBDA"},  # users live in the provider
-    {"State": "ONLINE", "IdentityProviderType": "SERVICE_MANAGED", "list_users": "error"},
-])
-def test_transfer_no_users_finding_needs_a_known_service_managed_user_list(ctx, stubs, server):
+def test_transfer_no_users_finding_needs_a_known_service_managed_user_list(ctx, stubs):
     transfer = ctx.regional_client("transfer")
     stubs.ok(transfer, "list_servers", {"Servers": [{"ServerId": SERVER_ID, "Arn": SERVER_ARN}]})
-    fields = {k: v for k, v in server.items() if k != "list_users"}
     stubs.ok(transfer, "describe_server", {"Server": {
-        "ServerId": SERVER_ID, "Arn": SERVER_ARN, **fields,
+        "ServerId": SERVER_ID, "Arn": SERVER_ARN,
+        "State": "ONLINE", "IdentityProviderType": "AWS_LAMBDA",
     }})
-    if server.get("list_users") == "error":
-        stubs.error(transfer, "list_users")
 
     with scan_scope(ctx):
         assert analyze_transfer() == []
+    stubs.assert_done()
+
+
+def test_transfer_denied_user_list_is_not_an_empty_server(ctx, stubs):
+    transfer = ctx.regional_client("transfer")
+    stubs.ok(transfer, "list_servers", {"Servers": [{"ServerId": SERVER_ID, "Arn": SERVER_ARN}]})
+    stubs.ok(transfer, "describe_server", {"Server": {
+        "ServerId": SERVER_ID, "Arn": SERVER_ARN,
+        "State": "ONLINE", "IdentityProviderType": "SERVICE_MANAGED",
+    }})
+    stubs.error(transfer, "list_users")
+
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_transfer()
     stubs.assert_done()
 
 
@@ -945,31 +945,27 @@ def test_outposts_flags_available_racks_when_there_are_several(ctx, stubs):
     stubs.ok(outposts, "get_outpost", {"Outpost": {
         "OutpostId": "op-1", "OutpostArn": "arn:op-1", "Name": "rack", "LifeCycleStatus": "Available",
     }}, {"OutpostId": "op-1"})
-    stubs.error(outposts, "get_outpost")  # one failed detail call is skipped
+    stubs.error(outposts, "get_outpost")  # one failed detail call is an AWS error
 
-    with scan_scope(ctx):
-        [rec] = analyze_outposts()
-
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_outposts()
     stubs.assert_done()
-    assert (rec.resource_id, rec.estimated_monthly_savings) == ("arn:op-1", 0)
-    assert rec.reasoning == (
-        'Outposts rack "rack" is available. With 2 total Outposts, verify capacity planning.'
-    )
 
 
 # ---------------------------------------------------------------- Amazon Q
 
 
 def test_amazon_q_skips_every_application_as_the_typescript_does(ctx, stubs):
-    # GetApplication returns its fields at the top level; the analyzer reads a nested
-    # `application` key, so no application is analyzed and ListIndices is never called.
+    # GetApplication returns its fields at the top level. A failed ListIndices call is an
+    # AWS error, not a skipped application with a clean empty result.
     q = ctx.regional_client("qbusiness")
     stubs.ok(q, "list_applications", {"applications": [{"applicationId": APP_ID}]})
     stubs.ok(q, "get_application", {"applicationId": APP_ID, "status": "FAILED"},
              {"applicationId": APP_ID})
+    stubs.error(q, "list_indices")
 
-    with scan_scope(ctx):
-        assert analyze_amazon_q() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_amazon_q()
 
     stubs.assert_done()
 
@@ -989,7 +985,7 @@ def test_support_suggests_a_business_to_developer_downgrade_with_global_clients(
         "Metrics": ["UnblendedCost"], "GroupBy": [{"Type": "DIMENSION", "Key": "SERVICE"}],
     })
     stubs.ok(support, "describe_severity_levels", {"severityLevels": [{"code": "low"}]})
-    stubs.error(support, "describe_trusted_advisor_checks")
+    stubs.ok(support, "describe_trusted_advisor_checks", {"checks": []})
     stubs.ok(support, "describe_cases", {"cases": [{"severityCode": "normal"}], "nextToken": "p2"}, {
         "includeResolvedCases": True, "afterTime": ANY, "maxResults": 100,
     })
@@ -1005,18 +1001,18 @@ def test_support_suggests_a_business_to_developer_downgrade_with_global_clients(
         "AWS-Support-Plan", "SUPPORT", "LOW",
     )
     # Changed on purpose: Developer is 3% of the bill without the $500 support line (was 3%
-    # of $2500); the failed Trusted Advisor lookup is "unknown", not 0; cases are paged.
+    # of $2500); cases are paged.
     assert rec.estimated_monthly_savings == pytest.approx(500 - 60)
     assert rec.reasoning == (
         f"Business Support is costing ~$500/month (period: {label}, AWS bill without support: "
         "$2000). Developer Support would cost ~$60/month — saving ~$440/month. "
-        "Utilization: 2 cases in last 90 days, 0 high-severity, Trusted Advisor checks "
-        "unknown. Consider Developer if you have no production workloads requiring 24/7 "
+        "Utilization: 2 cases in last 90 days, 0 high-severity, 0 Trusted Advisor checks "
+        "accessible. Consider Developer if you have no production workloads requiring 24/7 "
         "support or full Trusted Advisor access."
     )
     assert rec.current_configuration == {
         "plan": "Business", "monthlyCost": "500.00", "totalAWSBill": "2500.00", "period": label,
-        "casesLast90Days": 2, "trustedAdvisorChecks": "unknown",
+        "casesLast90Days": 2, "trustedAdvisorChecks": 0,
     }
 
 
@@ -1029,10 +1025,10 @@ def test_support_without_case_data_recommends_no_downgrade(ctx, stubs):
     ]}]})
     stubs.ok(support, "describe_severity_levels", {"severityLevels": [{"code": "low"}]})
     stubs.ok(support, "describe_trusted_advisor_checks", {"checks": []})
-    stubs.error(support, "describe_cases")  # usage unknown, not zero cases
+    stubs.error(support, "describe_cases")  # denied cases are an AWS error, not zero
 
-    with scan_scope(ctx):
-        assert analyze_support() == []
+    with scan_scope(ctx), pytest.raises(Exception, match="denied"):
+        analyze_support()
     stubs.assert_done()
 
 

@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from aws_finops_agent.analyzers.function_adapter import error_message
+from aws_finops_agent.analyzers.partial_failures import collect_partial_warnings
 from aws_finops_agent.aws.scan_scope import with_scan_context
 from aws_finops_agent.config import DEFAULT_CONCURRENCY
 from aws_finops_agent.models import (
@@ -285,7 +286,8 @@ class EcsAnalyzer:
 
     def analyze(self, ctx: ScanContext | None = None) -> ServiceAnalysisResult:
         start = time.monotonic()
-        result = self._ecs.analyze()
+        with collect_partial_warnings() as partial:
+            result = self._ecs.analyze()
         return ServiceAnalysisResult(
             service_name="ECS",
             analyzed=True,
@@ -295,6 +297,7 @@ class EcsAnalyzer:
             waste_detected=result.waste_detected,
             metrics=ServiceMetrics(),
             analysis_time=(time.monotonic() - start) * 1000,
+            warnings=list(partial),
         )
 
     def detect_waste(self) -> list[WasteDetectionResult]:

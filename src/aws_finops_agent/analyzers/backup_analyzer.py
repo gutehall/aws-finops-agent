@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -78,16 +79,16 @@ def analyze_backup_services() -> list[OptimizationRecommendation]:
             points_by_vault[name] = recovery_points
             metrics = _get_backup_metrics(name)
             recommendations.extend(_analyze_backup_vault(vault, recovery_points, metrics))
-        except Exception:
-            logger.exception("Error analyzing backup vault %s", name)
+        except Exception as error:
+            skip_failed_resource("Backup", name, error)
 
     for plan in _get_backup_plans():
         try:
             rec = _analyze_backup_plan(plan, points_by_vault, vaults_by_name)
             if rec:
                 recommendations.append(rec)
-        except Exception:
-            logger.exception("Error analyzing backup plan %s", plan.get("BackupPlanId"))
+        except Exception as error:
+            skip_failed_resource("Backup", plan.get("BackupPlanId"), error)
 
     logger.info("Generated %d AWS Backup recommendations", len(recommendations))
     return recommendations
@@ -121,7 +122,11 @@ def _get_backup_plans() -> list[dict[str, Any]]:
             plan_id = summary.get("BackupPlanId")
             if not plan_id:
                 continue
-            detail = backup_client.get_backup_plan(BackupPlanId=plan_id)
+            try:
+                detail = backup_client.get_backup_plan(BackupPlanId=plan_id)
+            except Exception as error:
+                skip_failed_resource("Backup", plan_id, error)
+                continue
             plans.append(
                 {
                     "BackupPlanId": plan_id,
@@ -153,26 +158,22 @@ def _get_recovery_points(vault_name: str) -> list[dict[str, Any]]:
 def _get_backup_metrics(vault_name: str) -> BackupMetrics:
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
-    try:
-        response = cloudwatch_client.get_metric_statistics(
-            Namespace="AWS/Backup",
-            MetricName="NumberOfRecoveryPoints",
-            Dimensions=[{"Name": "BackupVaultName", "Value": vault_name}],
-            StartTime=start_time,
-            EndTime=end_time,
-            Period=86400,
-            Statistics=["Average"],
-        )
-        datapoints = sorted(
-            response.get("Datapoints") or [],
-            key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
-        )
-        last = (datapoints[-1].get("Average") or 0) if datapoints else 0
-        # Storage size would need additional API calls
-        return BackupMetrics(storage_bytes=0, number_of_recovery_points=last)
-    except Exception:
-        logger.warning("Could not fetch Backup metrics for %s", vault_name)
-        return BackupMetrics(0, 0)
+    response = cloudwatch_client.get_metric_statistics(
+        Namespace="AWS/Backup",
+        MetricName="NumberOfRecoveryPoints",
+        Dimensions=[{"Name": "BackupVaultName", "Value": vault_name}],
+        StartTime=start_time,
+        EndTime=end_time,
+        Period=86400,
+        Statistics=["Average"],
+    )
+    datapoints = sorted(
+        response.get("Datapoints") or [],
+        key=lambda dp: dp.get("Timestamp") or datetime.min.replace(tzinfo=timezone.utc),
+    )
+    last = (datapoints[-1].get("Average") or 0) if datapoints else 0
+    # Storage size would need additional API calls
+    return BackupMetrics(storage_bytes=0, number_of_recovery_points=last)
 
 
 def _age_in_days(now: datetime, created: datetime) -> float:

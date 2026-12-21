@@ -70,9 +70,8 @@ def _get_last_connections(workspace_ids: list[str]) -> dict[str, datetime]:
                 next_token = response.get("NextToken")
                 if not next_token:
                     break
-    except Exception as error:
-        logger.warning("WorkSpaces connection status unavailable: %r", error)
-        return {}
+    except Exception:
+        raise
     return out
 
 

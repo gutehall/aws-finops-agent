@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from aws_finops_agent.analyzers.function_adapter import error_message
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.identity import is_excluded
 from aws_finops_agent.models import OptimizationRecommendation
@@ -88,8 +89,8 @@ def analyze_direct_connect() -> list[OptimizationRecommendation]:
                 continue
             try:
                 recommendations.extend(_analyze_connection(connection))
-            except Exception:
-                logger.exception("Error analyzing connection %s", connection.get("connectionId"))
+            except Exception as error:
+                skip_failed_resource("Direct Connect", connection.get("connectionId"), error)
 
         # Perform redundancy analysis across all connections
         recommendations.extend(_analyze_redundancy_setup(connections))
@@ -118,22 +119,18 @@ def _get_all_direct_connect_connections() -> list[dict[str, Any]]:
 
 
 def _get_virtual_interfaces(connection_id: str) -> list[dict[str, Any]]:
-    try:
-        interfaces: list[dict[str, Any]] = []
-        next_token: str | None = None
-        while True:
-            params: dict[str, Any] = {"connectionId": connection_id}
-            if next_token:
-                params["nextToken"] = next_token
-            response = direct_connect_client.describe_virtual_interfaces(**params)
-            interfaces.extend(response.get("virtualInterfaces") or [])
-            next_token = response.get("nextToken")
-            if not next_token:
-                break
-        return interfaces
-    except Exception:
-        logger.warning("Error fetching virtual interfaces for %s", connection_id)
-        return []
+    interfaces: list[dict[str, Any]] = []
+    next_token: str | None = None
+    while True:
+        params: dict[str, Any] = {"connectionId": connection_id}
+        if next_token:
+            params["nextToken"] = next_token
+        response = direct_connect_client.describe_virtual_interfaces(**params)
+        interfaces.extend(response.get("virtualInterfaces") or [])
+        next_token = response.get("nextToken")
+        if not next_token:
+            break
+    return interfaces
 
 
 def _get_direct_connect_metrics(connection_id: str, days: int = 30) -> ConnectionMetrics:
@@ -152,31 +149,27 @@ def _get_direct_connect_metrics(connection_id: str, days: int = 30) -> Connectio
         )
         return list(response.get("Datapoints") or [])
 
-    try:
-        egress = datapoints("ConnectionBpsEgress", ["Average", "Maximum"])
-        ingress = datapoints("ConnectionBpsIngress", ["Average", "Maximum"])
-        errors = datapoints("ConnectionErrorCount", ["Sum"])
+    egress = datapoints("ConnectionBpsEgress", ["Average", "Maximum"])
+    ingress = datapoints("ConnectionBpsIngress", ["Average", "Maximum"])
+    errors = datapoints("ConnectionErrorCount", ["Sum"])
 
-        # Calculate total data transfer (convert bps to GB over the period; 1-hour periods)
-        def total_gb(points: list[dict[str, Any]]) -> float:
-            total = 0.0
-            for dp in points:
-                total += ((dp.get("Average") or 0) * 1 * 3600) / (8 * 1024 * 1024 * 1024)
-            return total
+    # Calculate total data transfer (convert bps to GB over the period; 1-hour periods)
+    def total_gb(points: list[dict[str, Any]]) -> float:
+        total = 0.0
+        for dp in points:
+            total += ((dp.get("Average") or 0) * 1 * 3600) / (8 * 1024 * 1024 * 1024)
+        return total
 
-        return ConnectionMetrics(
-            avg_bps_egress=_calculate_average(egress),
-            avg_bps_ingress=_calculate_average(ingress),
-            max_bps_egress=_calculate_maximum(egress),
-            max_bps_ingress=_calculate_maximum(ingress),
-            # Only egress (AWS to on-premises) is billed as data transfer out.
-            total_data_transfer_gb=total_gb(egress),
-            error_count=sum(dp.get("Sum") or 0 for dp in errors),
-            data_points_count=len(egress),
-        )
-    except Exception:
-        logger.warning("Could not fetch metrics for connection %s", connection_id)
-        return ConnectionMetrics(0, 0, 0, 0, 0, 0, 0)
+    return ConnectionMetrics(
+        avg_bps_egress=_calculate_average(egress),
+        avg_bps_ingress=_calculate_average(ingress),
+        max_bps_egress=_calculate_maximum(egress),
+        max_bps_ingress=_calculate_maximum(ingress),
+        # Only egress (AWS to on-premises) is billed as data transfer out.
+        total_data_transfer_gb=total_gb(egress),
+        error_count=sum(dp.get("Sum") or 0 for dp in errors),
+        data_points_count=len(egress),
+    )
 
 
 def _calculate_port_utilization(bits_per_second: float, port_speed: str) -> float:

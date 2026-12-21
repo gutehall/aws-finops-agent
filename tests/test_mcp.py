@@ -321,6 +321,26 @@ def test_a_changed_region_service_floor_concurrency_or_account_misses_the_cache(
     assert aws["analyze"] == 2
 
 
+def test_refresh_rescans_even_when_the_cache_matches(aws):
+    state = tools.ScanState()
+    _scan(state)
+    again = _scan(state, refresh=True)
+    assert again["notes"]["cached"] is False
+    assert aws == {"discover": 2, "analyze": 2}
+
+
+def test_a_second_scan_while_one_is_running_is_an_error(aws):
+    state = tools.ScanState()
+    assert state.lock.acquire(blocking=False)
+    try:
+        with pytest.raises(tools.ToolError, match="scan in progress"):
+            _scan(state)
+        assert aws["discover"] == 0 and aws["analyze"] == 0
+        assert FakeCtx.instances == []
+    finally:
+        state.lock.release()
+
+
 def test_progress_messages_reach_the_callback(aws):
     messages: list[str] = []
     _scan(tools.ScanState(), regions=["eu-west-1", "eu-north-1"], progress=messages.append)

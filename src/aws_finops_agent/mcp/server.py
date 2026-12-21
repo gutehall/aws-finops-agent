@@ -91,6 +91,7 @@ def build_server() -> "MCPServer":
     Concurrency = Annotated[int, Field(description="Analyzers in flight at once.", ge=1, le=tools.MAX_CONCURRENCY)]  # noqa: E501
     UseLlm = Annotated[bool, Field(description="Label findings with the local model (Ollama or OpenAI-compatible). Off by default; never changes findings or amounts.")]  # noqa: E501
     Limit = Annotated[int, Field(description="Most findings in the short list.", ge=1, le=tools.MAX_LIMIT)]  # noqa: E501
+    Refresh = Annotated[bool, Field(description="Skip the session cache and scan again. Default false.")]  # noqa: E501
     read_only = {"read_only_hint": True, "destructive_hint": False, "idempotent_hint": True}
 
     @server.tool(annotations=ToolAnnotations(
@@ -100,16 +101,18 @@ def build_server() -> "MCPServer":
         ctx: Context, profile: Profile = None, regions: Regions = None, days: Days = DEFAULT_DAYS,
         service: Service = None, min_savings: MinSavings = 0,
         concurrency: Concurrency = DEFAULT_CONCURRENCY, use_llm: UseLlm = False,
-        limit: Limit = tools.DEFAULT_LIMIT,
+        limit: Limit = tools.DEFAULT_LIMIT, refresh: Refresh = False,
     ) -> dict[str, Any]:
         """Scan one AWS account read-only: Cost Explorer spend, then the analyzers for the
         billed services. Writes no report file and changes nothing in the account. Returns the
         summary (spend, savings totals), service rows, notes that say what a zero means, and a
         short finding list (id, resource_id, service_name, monthly_savings). Call get_finding
-        for one in full. The same arguments, account and window return the cached scan."""
+        for one in full. The same arguments, account and window return the cached scan unless
+        refresh is true. A second scan while one is running returns scan in progress."""
         return await _scan(
             ctx, profile=profile, regions=regions, days=days, service=service,
             min_savings=min_savings, concurrency=concurrency, use_llm=use_llm, limit=limit,
+            refresh=refresh,
         )
 
     @server.tool(annotations=ToolAnnotations(

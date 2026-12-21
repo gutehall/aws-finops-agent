@@ -235,10 +235,12 @@ class TestOllamaTuning:
         assert hint.startswith("LLM: the model's 8192-token context cut verdict batches to 2")
         assert "20 of 30 findings got no verdict" in hint
 
-    def test_no_hint_when_only_the_batch_limit_left_findings_out(self):
+    def test_hints_when_only_the_batch_limit_left_findings_out(self):
         many = [result([rec(f"i-{i}", i + 1) for i in range(120)])]
         fake = SizedLlm([answer_all("confirm") for _ in range(5)], context=8192)
-        assert review_findings(fake, many, [service(EC2, 500, True)]).context_hint is None
+        hint = review_findings(fake, many, [service(EC2, 500, True)]).context_hint
+        assert hint is not None
+        assert "20 of 120 findings got no verdict" in hint
 
     def test_no_hint_for_a_long_context_or_a_full_batch(self):
         long_ = SizedLlm([answer_all("confirm")], 4_800, context=32768)

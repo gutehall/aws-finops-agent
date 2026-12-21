@@ -11,8 +11,8 @@ from aws_finops_agent.cli import (
     format_summary,
     main,
     parse_cli,
-    warnings_from,
 )
+from aws_finops_agent.scan import warnings_from
 from aws_finops_agent.models import ReportData, ReportFinding, ServiceAnalysisResult, ServiceMetrics
 from aws_finops_agent.progress import Progress
 from aws_finops_agent.report import money
@@ -216,6 +216,22 @@ class TestMain:
         assert captured.err == f"Unknown option '--bogus'\n\n{USAGE}"
         assert captured.out == ""
 
+    def test_bad_out_exits_2_before_any_aws_call(self, monkeypatch, capsys, tmp_path):
+        called: list[tuple[str, str]] = []
+
+        def boom(module: str, name: str):
+            called.append((module, name))
+            raise AssertionError(f"scan step ran: {module}.{name}")
+
+        monkeypatch.setattr(cli, "_step", boom)
+        missing = tmp_path / "missing" / "report.html"
+        assert main(["--regions", "eu-west-1", "--out", str(missing)]) == 2
+        captured = capsys.readouterr()
+        assert called == []
+        assert captured.out == ""
+        assert captured.err.startswith(f"--out directory does not exist: {missing.parent.resolve()}\n\n")
+        assert USAGE in captured.err
+
     def test_help_exits_0_with_usage_on_stdout(self, capsys):
         assert main(["--help"]) == 0
         assert capsys.readouterr().out == USAGE
@@ -300,11 +316,11 @@ def test_progress_repeats_a_step_still_running_after_15_seconds_and_stops_when_i
         "… still running (15s): Analyzer: EC2 (eu-west-1)",
     ]
     clock.advance(5)
-    late = progress.start("Ollama: LLM verdicts 1/1 (3 findings)")
+    late = progress.start("LLM: LLM verdicts 1/1 (3 findings)")
     clock.advance(14)
-    assert len([line for line in lines if "Ollama" in line]) == 1  # not repeated before its own 15 s
+    assert len([line for line in lines if "LLM:" in line]) == 1  # not repeated before its own 15 s
     clock.advance(1)
-    assert lines[-1] == "… still running (15s): Ollama: LLM verdicts 1/1 (3 findings)"
+    assert lines[-1] == "… still running (15s): LLM: LLM verdicts 1/1 (3 findings)"
     done()
     late()
     count = len(lines)

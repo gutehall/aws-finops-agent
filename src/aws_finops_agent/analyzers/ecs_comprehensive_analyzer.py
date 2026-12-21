@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
 from aws_finops_agent.analyzers.fargate_analyzer import recommend_fargate_size
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client, scan_region
 from aws_finops_agent.identity import record_identity
 from aws_finops_agent.models import (
@@ -214,55 +215,67 @@ class ECSComprehensiveAnalyzer:
             if not cluster_name or not cluster_arn:
                 continue
 
-            # Analyze cluster
-            cluster_analysis = self._analyze_cluster(cluster)
-            result.clusters.append(cluster_analysis)
-            result.total_monthly_cost += cluster_analysis.monthly_cost
-
-            if (
-                cluster_analysis.metrics.avg_cpu_utilization == 0
-                and cluster_analysis.running_tasks_count == 0
-            ):
-                summary.idle_clusters += 1
-
-            # Analyze services in cluster
-            for service in self._get_cluster_services(cluster_arn):
-                service_analysis = self._analyze_service(service, cluster_name)
-                result.services.append(service_analysis)
-                result.total_monthly_cost += service_analysis.monthly_cost
-
-                if service_analysis.metrics.measured:
-                    total_cpu += service_analysis.metrics.avg_cpu_utilization
-                    total_memory += service_analysis.metrics.avg_memory_utilization
-                    metric_count += 1
+            try:
+                # Analyze cluster
+                cluster_analysis = self._analyze_cluster(cluster)
+                result.clusters.append(cluster_analysis)
+                result.total_monthly_cost += cluster_analysis.monthly_cost
 
                 if (
-                    service_analysis.metrics.measured
-                    and service_analysis.metrics.avg_cpu_utilization < 30
-                    and service_analysis.metrics.avg_memory_utilization < 30
+                    cluster_analysis.metrics.avg_cpu_utilization == 0
+                    and cluster_analysis.running_tasks_count == 0
                 ):
-                    summary.underutilized_services += 1
+                    summary.idle_clusters += 1
 
-                # Generate recommendations
-                service_recs = self._generate_service_recommendations(service_analysis)
-                result.recommendations.extend(service_recs)
-                result.potential_savings += sum(r.estimated_monthly_savings for r in service_recs)
+                # Analyze services in cluster
+                for service in self._get_cluster_services(cluster_arn):
+                    try:
+                        service_analysis = self._analyze_service(service, cluster_name)
+                    except Exception as error:
+                        skip_failed_resource("ECS", service.get("serviceName"), error)
+                        continue
+                    result.services.append(service_analysis)
+                    result.total_monthly_cost += service_analysis.monthly_cost
 
-                # Detect waste
-                service_waste = self._detect_service_waste(service_analysis)
-                if service_waste:
-                    result.waste_detected.append(service_waste)
+                    if service_analysis.metrics.measured:
+                        total_cpu += service_analysis.metrics.avg_cpu_utilization
+                        total_memory += service_analysis.metrics.avg_memory_utilization
+                        metric_count += 1
 
-            # Analyze running tasks
-            for task in self._get_cluster_tasks(cluster_arn):
-                if task.get("launchType") == "FARGATE":
-                    summary.fargate_task_count += 1
-                if task.get("launchType") == "EC2":
-                    summary.ec2_task_count += 1
+                    if (
+                        service_analysis.metrics.measured
+                        and service_analysis.metrics.avg_cpu_utilization < 30
+                        and service_analysis.metrics.avg_memory_utilization < 30
+                    ):
+                        summary.underutilized_services += 1
 
-                task_analysis = self._analyze_task(task, cluster_name)
-                result.tasks.append(task_analysis)
-                # No task-level findings: AWS/ECS has no per-task utilization metric.
+                    # Generate recommendations
+                    service_recs = self._generate_service_recommendations(service_analysis)
+                    result.recommendations.extend(service_recs)
+                    result.potential_savings += sum(
+                        r.estimated_monthly_savings for r in service_recs
+                    )
+
+                    # Detect waste
+                    service_waste = self._detect_service_waste(service_analysis)
+                    if service_waste:
+                        result.waste_detected.append(service_waste)
+
+                # Analyze running tasks
+                for task in self._get_cluster_tasks(cluster_arn):
+                    try:
+                        if task.get("launchType") == "FARGATE":
+                            summary.fargate_task_count += 1
+                        if task.get("launchType") == "EC2":
+                            summary.ec2_task_count += 1
+
+                        task_analysis = self._analyze_task(task, cluster_name)
+                        result.tasks.append(task_analysis)
+                        # No task-level findings: AWS/ECS has no per-task utilization metric.
+                    except Exception as error:
+                        skip_failed_resource("ECS", task.get("taskArn"), error)
+            except Exception as error:
+                skip_failed_resource("ECS", cluster_name, error)
 
         logger.info("ECS analysis completed in %dms", (time.monotonic() - start) * 1000)
 
@@ -274,32 +287,28 @@ class ECSComprehensiveAnalyzer:
         return result
 
     def _get_all_clusters(self) -> list[dict[str, Any]]:
-        try:
-            cluster_arns: list[str] = []
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {"maxResults": 100}
-                if next_token:
-                    params["nextToken"] = next_token
-                list_response = ecs_client.list_clusters(**params)
-                cluster_arns.extend(list_response.get("clusterArns") or [])
-                next_token = list_response.get("nextToken")
-                if not next_token:
-                    break
-            if not cluster_arns:
-                return []
-
-            clusters: list[dict[str, Any]] = []
-            for start in range(0, len(cluster_arns), 100):
-                batch = cluster_arns[start : start + 100]
-                describe_response = ecs_client.describe_clusters(
-                    clusters=batch, include=["STATISTICS", "TAGS"]
-                )
-                clusters.extend(describe_response.get("clusters") or [])
-            return [cluster for cluster in clusters if cluster.get("clusterName")]
-        except Exception:
-            logger.exception("Failed to get ECS clusters")
+        cluster_arns: list[str] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"maxResults": 100}
+            if next_token:
+                params["nextToken"] = next_token
+            list_response = ecs_client.list_clusters(**params)
+            cluster_arns.extend(list_response.get("clusterArns") or [])
+            next_token = list_response.get("nextToken")
+            if not next_token:
+                break
+        if not cluster_arns:
             return []
+
+        clusters: list[dict[str, Any]] = []
+        for start in range(0, len(cluster_arns), 100):
+            batch = cluster_arns[start : start + 100]
+            describe_response = ecs_client.describe_clusters(
+                clusters=batch, include=["STATISTICS", "TAGS"]
+            )
+            clusters.extend(describe_response.get("clusters") or [])
+        return [cluster for cluster in clusters if cluster.get("clusterName")]
 
     def _analyze_cluster(self, cluster: dict[str, Any]) -> ClusterAnalysis:
         cluster_name: str = cluster["clusterName"]
@@ -352,33 +361,29 @@ class ECSComprehensiveAnalyzer:
         )
 
     def _get_cluster_services(self, cluster_arn: str) -> list[dict[str, Any]]:
-        try:
-            service_arns: list[str] = []
-            next_token: str | None = None
-            while True:
-                params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": 100}
-                if next_token:
-                    params["nextToken"] = next_token
-                list_response = ecs_client.list_services(**params)
-                service_arns.extend(list_response.get("serviceArns") or [])
-                next_token = list_response.get("nextToken")
-                if not next_token:
-                    break
-            if not service_arns:
-                return []
-
-            services: list[dict[str, Any]] = []
-            # DescribeServices accepts at most 10 services per request.
-            for i in range(0, len(service_arns), 10):
-                batch = service_arns[i : i + 10]
-                describe_response = ecs_client.describe_services(
-                    cluster=cluster_arn, services=batch, include=["TAGS"]
-                )
-                services.extend(describe_response.get("services") or [])
-            return services
-        except Exception:
-            logger.exception("Failed to get services for cluster %s", cluster_arn)
+        service_arns: list[str] = []
+        next_token: str | None = None
+        while True:
+            params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": 100}
+            if next_token:
+                params["nextToken"] = next_token
+            list_response = ecs_client.list_services(**params)
+            service_arns.extend(list_response.get("serviceArns") or [])
+            next_token = list_response.get("nextToken")
+            if not next_token:
+                break
+        if not service_arns:
             return []
+
+        services: list[dict[str, Any]] = []
+        # DescribeServices accepts at most 10 services per request.
+        for i in range(0, len(service_arns), 10):
+            batch = service_arns[i : i + 10]
+            describe_response = ecs_client.describe_services(
+                cluster=cluster_arn, services=batch, include=["TAGS"]
+            )
+            services.extend(describe_response.get("services") or [])
+        return services
 
     def _analyze_service(self, service: dict[str, Any], cluster_name: str) -> ServiceAnalysis:
         service_name: str = service["serviceName"]
@@ -459,41 +464,37 @@ class ECSComprehensiveAnalyzer:
     def _get_cluster_tasks(
         self, cluster_arn: str, max_tasks: int | None = None
     ) -> list[dict[str, Any]]:
-        try:
-            task_arns: list[str] = []
-            next_token: str | None = None
-            while True:
-                page_size = 100
-                if max_tasks is not None:
-                    remaining = max_tasks - len(task_arns)
-                    if remaining <= 0:
-                        break
-                    page_size = min(100, remaining)
-                params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": page_size}
-                if next_token:
-                    params["nextToken"] = next_token
-                list_response = ecs_client.list_tasks(**params)
-                task_arns.extend(list_response.get("taskArns") or [])
-                next_token = list_response.get("nextToken")
-                if not next_token:
+        task_arns: list[str] = []
+        next_token: str | None = None
+        while True:
+            page_size = 100
+            if max_tasks is not None:
+                remaining = max_tasks - len(task_arns)
+                if remaining <= 0:
                     break
-            if not task_arns:
-                return []
-
-            tasks: list[dict[str, Any]] = []
-            for start in range(0, len(task_arns), 100):
-                batch = task_arns[start : start + 100]
-                describe_response = ecs_client.describe_tasks(
-                    cluster=cluster_arn, tasks=batch, include=["TAGS"]
-                )
-                batch_tasks = describe_response.get("tasks") or []
-                for task in batch_tasks:
-                    record_identity(id=task.get("taskArn"), tags=task.get("tags"))
-                tasks.extend(batch_tasks)
-            return tasks
-        except Exception:
-            logger.exception("Failed to get tasks for cluster %s", cluster_arn)
+                page_size = min(100, remaining)
+            params: dict[str, Any] = {"cluster": cluster_arn, "maxResults": page_size}
+            if next_token:
+                params["nextToken"] = next_token
+            list_response = ecs_client.list_tasks(**params)
+            task_arns.extend(list_response.get("taskArns") or [])
+            next_token = list_response.get("nextToken")
+            if not next_token:
+                break
+        if not task_arns:
             return []
+
+        tasks: list[dict[str, Any]] = []
+        for start in range(0, len(task_arns), 100):
+            batch = task_arns[start : start + 100]
+            describe_response = ecs_client.describe_tasks(
+                cluster=cluster_arn, tasks=batch, include=["TAGS"]
+            )
+            batch_tasks = describe_response.get("tasks") or []
+            for task in batch_tasks:
+                record_identity(id=task.get("taskArn"), tags=task.get("tags"))
+            tasks.extend(batch_tasks)
+        return tasks
 
     def _analyze_task(self, task: dict[str, Any], cluster_name: str) -> TaskAnalysis:
         task_arn: str = task["taskArn"]
@@ -551,48 +552,40 @@ class ECSComprehensiveAnalyzer:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=7)
 
-        try:
-            cpu_util = self._get_metric_statistics(cluster_name, "CPUUtilization", start_time, end_time)
-            mem_util = self._get_metric_statistics(
-                cluster_name, "MemoryUtilization", start_time, end_time
-            )
-            cpu_res = self._get_metric_statistics(cluster_name, "CPUReservation", start_time, end_time)
-            mem_res = self._get_metric_statistics(
-                cluster_name, "MemoryReservation", start_time, end_time
-            )
-            return ClusterMetrics(
-                avg_cpu_utilization=_calculate_average(cpu_util),
-                max_cpu_utilization=_js_max(_maxima(cpu_util)),
-                avg_memory_utilization=_calculate_average(mem_util),
-                max_memory_utilization=_js_max(_maxima(mem_util)),
-                avg_cpu_reservation=_calculate_average(cpu_res),
-                avg_memory_reservation=_calculate_average(mem_res),
-            )
-        except Exception as error:
-            logger.warning("Failed to get metrics for cluster %s: %r", cluster_name, error)
-            return ClusterMetrics()
+        cpu_util = self._get_metric_statistics(cluster_name, "CPUUtilization", start_time, end_time)
+        mem_util = self._get_metric_statistics(
+            cluster_name, "MemoryUtilization", start_time, end_time
+        )
+        cpu_res = self._get_metric_statistics(cluster_name, "CPUReservation", start_time, end_time)
+        mem_res = self._get_metric_statistics(
+            cluster_name, "MemoryReservation", start_time, end_time
+        )
+        return ClusterMetrics(
+            avg_cpu_utilization=_calculate_average(cpu_util),
+            max_cpu_utilization=_js_max(_maxima(cpu_util)),
+            avg_memory_utilization=_calculate_average(mem_util),
+            max_memory_utilization=_js_max(_maxima(mem_util)),
+            avg_cpu_reservation=_calculate_average(cpu_res),
+            avg_memory_reservation=_calculate_average(mem_res),
+        )
 
     def _get_service_metrics(self, cluster_name: str, service_name: str) -> ServiceMetricsData:
         end_time = datetime.now(timezone.utc)
         start_time = end_time - timedelta(days=7)
 
-        try:
-            cpu_util = self._get_metric_statistics(
-                cluster_name, "CPUUtilization", start_time, end_time, service_name
-            )
-            mem_util = self._get_metric_statistics(
-                cluster_name, "MemoryUtilization", start_time, end_time, service_name
-            )
-            return ServiceMetricsData(
-                avg_cpu_utilization=_calculate_average(cpu_util),
-                max_cpu_utilization=_js_max(_maxima(cpu_util)),
-                avg_memory_utilization=_calculate_average(mem_util),
-                max_memory_utilization=_js_max(_maxima(mem_util)),
-                measured=bool(cpu_util) and bool(mem_util),
-            )
-        except Exception as error:
-            logger.warning("Failed to get metrics for service %s: %r", service_name, error)
-            return ServiceMetricsData()
+        cpu_util = self._get_metric_statistics(
+            cluster_name, "CPUUtilization", start_time, end_time, service_name
+        )
+        mem_util = self._get_metric_statistics(
+            cluster_name, "MemoryUtilization", start_time, end_time, service_name
+        )
+        return ServiceMetricsData(
+            avg_cpu_utilization=_calculate_average(cpu_util),
+            max_cpu_utilization=_js_max(_maxima(cpu_util)),
+            avg_memory_utilization=_calculate_average(mem_util),
+            max_memory_utilization=_js_max(_maxima(mem_util)),
+            measured=bool(cpu_util) and bool(mem_util),
+        )
 
     def _get_metric_statistics(
         self,
@@ -606,68 +599,59 @@ class ECSComprehensiveAnalyzer:
         if service_name:
             dimensions.append({"Name": "ServiceName", "Value": service_name})
 
-        try:
-            response = cloudwatch_client.get_metric_statistics(
-                Namespace="AWS/ECS",
-                MetricName=metric_name,
-                Dimensions=dimensions,
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=3600,  # 1 hour
-                Statistics=["Average", "Maximum"],
-            )
-            return list(response.get("Datapoints") or [])
-        except Exception as error:
-            logger.warning("No metrics available for %s: %r", metric_name, error)
-            return []
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/ECS",
+            MetricName=metric_name,
+            Dimensions=dimensions,
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=3600,  # 1 hour
+            Statistics=["Average", "Maximum"],
+        )
+        return list(response.get("Datapoints") or [])
 
     def _get_service_auto_scaling(self, service_arn: str) -> AutoScalingConfig | None:
-        try:
-            resource_id = self._extract_resource_id_from_arn(service_arn)
-            response = auto_scaling_client.describe_scalable_targets(
-                ServiceNamespace="ecs", ResourceIds=[resource_id]
+        resource_id = self._extract_resource_id_from_arn(service_arn)
+        response = auto_scaling_client.describe_scalable_targets(
+            ServiceNamespace="ecs", ResourceIds=[resource_id]
+        )
+        targets = response.get("ScalableTargets") or []
+        target = targets[0] if targets else None
+        if not target:
+            return AutoScalingConfig(enabled=False)
+
+        # Get scaling policies
+        policies_response = auto_scaling_client.describe_scaling_policies(
+            ServiceNamespace="ecs", ResourceId=resource_id
+        )
+        policies = policies_response.get("ScalingPolicies") or []
+
+        def tracking(policy: dict[str, Any]) -> dict[str, Any]:
+            return policy.get("TargetTrackingScalingPolicyConfiguration") or {}
+
+        def find(metric_type: str) -> dict[str, Any] | None:
+            return next(
+                (
+                    p
+                    for p in policies
+                    if (tracking(p).get("PredefinedMetricSpecification") or {}).get(
+                        "PredefinedMetricType"
+                    )
+                    == metric_type
+                ),
+                None,
             )
-            targets = response.get("ScalableTargets") or []
-            target = targets[0] if targets else None
-            if not target:
-                return AutoScalingConfig(enabled=False)
 
-            # Get scaling policies
-            policies_response = auto_scaling_client.describe_scaling_policies(
-                ServiceNamespace="ecs", ResourceId=resource_id
-            )
-            policies = policies_response.get("ScalingPolicies") or []
+        cpu_policy = find("ECSServiceAverageCPUUtilization")
+        memory_policy = find("ECSServiceAverageMemoryUtilization")
 
-            def tracking(policy: dict[str, Any]) -> dict[str, Any]:
-                return policy.get("TargetTrackingScalingPolicyConfiguration") or {}
-
-            def find(metric_type: str) -> dict[str, Any] | None:
-                return next(
-                    (
-                        p
-                        for p in policies
-                        if (tracking(p).get("PredefinedMetricSpecification") or {}).get(
-                            "PredefinedMetricType"
-                        )
-                        == metric_type
-                    ),
-                    None,
-                )
-
-            cpu_policy = find("ECSServiceAverageCPUUtilization")
-            memory_policy = find("ECSServiceAverageMemoryUtilization")
-
-            return AutoScalingConfig(
-                enabled=True,
-                min_capacity=target.get("MinCapacity"),
-                max_capacity=target.get("MaxCapacity"),
-                target_cpu=tracking(cpu_policy).get("TargetValue") if cpu_policy else None,
-                target_memory=tracking(memory_policy).get("TargetValue") if memory_policy else None,
-            )
-        except Exception as error:
-            # Unknown is not "disabled": no auto-scaling advice for this service.
-            logger.warning("Failed to get auto-scaling for service %s: %r", service_arn, error)
-            return None
+        return AutoScalingConfig(
+            enabled=True,
+            min_capacity=target.get("MinCapacity"),
+            max_capacity=target.get("MaxCapacity"),
+            target_cpu=tracking(cpu_policy).get("TargetValue") if cpu_policy else None,
+            target_memory=tracking(memory_policy).get("TargetValue") if memory_policy else None,
+        )
 
     @staticmethod
     def _extract_resource_id_from_arn(service_arn: str) -> str:
@@ -677,12 +661,8 @@ class ECSComprehensiveAnalyzer:
         return service_arn.split(":")[-1]
 
     def _get_task_definition(self, task_definition_arn: str) -> dict[str, Any] | None:
-        try:
-            response = ecs_client.describe_task_definition(taskDefinition=task_definition_arn)
-            return response.get("taskDefinition") or None
-        except Exception as error:
-            logger.warning("Failed to get task definition %s: %r", task_definition_arn, error)
-            return None
+        response = ecs_client.describe_task_definition(taskDefinition=task_definition_arn)
+        return response.get("taskDefinition") or None
 
     def _fargate_size(
         self, service: dict[str, Any]

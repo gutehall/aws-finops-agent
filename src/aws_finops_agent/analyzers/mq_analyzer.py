@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from aws_finops_agent.analyzers.partial_failures import skip_failed_resource
 from aws_finops_agent.aws.scan_scope import regional_client
 from aws_finops_agent.models import OptimizationRecommendation
 
@@ -42,8 +43,8 @@ def analyze_mq_brokers() -> list[OptimizationRecommendation]:
             details = _get_broker_details(broker_id)
             metrics = _get_mq_metrics(details) if details else None
             recommendations.extend(_analyze_mq_broker(details, metrics))
-        except Exception:
-            logger.exception("Error analyzing MQ broker %s", broker_id)
+        except Exception as error:
+            skip_failed_resource("MQ", broker_id, error)
 
     logger.info("Generated %d Amazon MQ recommendations", len(recommendations))
     return recommendations
@@ -64,13 +65,9 @@ def _get_all_mq_brokers() -> list[dict[str, Any]]:
     return brokers
 
 
-def _get_broker_details(broker_id: str) -> dict[str, Any] | None:
-    try:
-        response: dict[str, Any] = mq_client.describe_broker(BrokerId=broker_id)
-        return response
-    except Exception:
-        logger.warning("Could not get MQ broker details for %s", broker_id)
-        return None
+def _get_broker_details(broker_id: str) -> dict[str, Any]:
+    response: dict[str, Any] = mq_client.describe_broker(BrokerId=broker_id)
+    return response
 
 
 def _metric_brokers(broker: dict[str, Any]) -> list[str]:
@@ -84,28 +81,24 @@ def _metric_brokers(broker: dict[str, Any]) -> list[str]:
 
 
 def _get_mq_metrics(broker: dict[str, Any]) -> MqMetrics | None:
-    """Connection counts, or None when unknown (unknown engine, no datapoints, or an error)."""
+    """Connection counts, or None when unknown (unknown engine or no datapoints)."""
     metric = _CONNECTION_METRIC.get((broker.get("EngineType") or "").upper())
     if not metric:
         return None
     end_time = datetime.now(timezone.utc)
     start_time = end_time - timedelta(days=7)
     points: list[dict[str, Any]] = []
-    try:
-        for dimension in _metric_brokers(broker):
-            response = cloudwatch_client.get_metric_statistics(
-                Namespace="AWS/AmazonMQ",
-                MetricName=metric,
-                Dimensions=[{"Name": "Broker", "Value": dimension}],
-                StartTime=start_time,
-                EndTime=end_time,
-                Period=3600,
-                Statistics=["Maximum"],
-            )
-            points.extend(response.get("Datapoints") or [])
-    except Exception as error:
-        logger.warning("Could not fetch MQ metrics for %s: %r", broker.get("BrokerId"), error)
-        return None
+    for dimension in _metric_brokers(broker):
+        response = cloudwatch_client.get_metric_statistics(
+            Namespace="AWS/AmazonMQ",
+            MetricName=metric,
+            Dimensions=[{"Name": "Broker", "Value": dimension}],
+            StartTime=start_time,
+            EndTime=end_time,
+            Period=3600,
+            Statistics=["Maximum"],
+        )
+        points.extend(response.get("Datapoints") or [])
     if not points:
         return None
     return MqMetrics(max_connections=max(dp.get("Maximum") or 0 for dp in points))
